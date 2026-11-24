@@ -930,6 +930,7 @@ capsulad-cli -data-dir build/demo wifi connect 'Home Wi-Fi' -password-stdin -sec
 capsulad-cli -data-dir build/demo wifi forget 'Home Wi-Fi'
 capsulad-cli platform inspect -root /path/to/extracted/rootfs
 capsulad-cli platform ledtest -ring
+capsulad-cli platform fatcal                 # Fat-only: sweep public LED channels 1..39; read EV_SW raw values
 ```
 
 Global flags precede the command: `-data-dir DIR`, `-socket PATH`, `-security-dir DIR`,

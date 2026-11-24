@@ -189,6 +189,26 @@ rm -rf "$tmp"
 5. **Optional AW2013 ioctl.** Confirm AW2013 misc-device ABI only if the public LED class path
    cannot deliver confirmed requirements.
 
+## Administrative calibration (Fat only)
+
+`capsulad-cli platform fatcal` sweeps public LED class channels `led1`..`led39`
+one at a time (no assumed mapping) and reads `EV_SW` raw values via the public
+`EVIOCGSW` ioctl. It requires an exact Fat stock board, exclusive output
+ownership (refuses if `capsulad` or `voice-agent` is running; never stops them),
+bounded brightness and duration, and blanks and disables triggers on cancellation or error (triggers are not restored to prior state).
+Switch reads are read-only. See `docs/HARDWARE.md` and `docs/VERIFICATION.md`.
+### Safe ownership procedure
+
+There is no automated safe handoff on Fat today: the stock `voice-agent` and
+`sysmon` own the LED node and the watchdog, and this tool never stops them or
+the feeder. `S99btctl.sh stop` does not restore the vendor stack and leaves the
+watchdog feeder running for its 5-minute handback window; `start` should be run
+as soon as calibration finishes to avoid expiry and shared-hardware contention.
+If the service is already stopped and the vendor stack is running, do not stop
+anything further. Use `total` <= the feeder window. For LED calibration
+exclusive ownership is required; for `-switch` (read-only EV_SW) it is not, and
+that mode can run on stock without disrupting services.
+
 ## Reuse and public interface recommendations
 
 - **Do not** reuse Mini's WS2812B path (`/dev/topleds`, `LEDS_WS2812B_IOCTL_MULTI_SET`,

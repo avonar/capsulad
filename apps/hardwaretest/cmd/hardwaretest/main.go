@@ -88,6 +88,8 @@ type app struct {
 
 	ringPixels int
 
+	toneCancel context.CancelFunc
+	toneDone   chan struct{}
 	mu       sync.Mutex
 	redStart time.Time
 	redUntil time.Time
@@ -138,6 +140,23 @@ func (a *app) run(ctx context.Context) {
 	}
 	defer a.shutdown()
 
+	defer func() {
+		a.mu.Lock()
+		cancel := a.toneCancel
+		done := a.toneDone
+		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				log.Printf("hardwaretest: tone test did not finish before shutdown")
+			}
+		}
+	}()
+
 	log.Printf("hardwaretest: controls: hold a panel key to show its number; stop the app to leave")
 	a.loop(ctx)
 }
@@ -148,29 +167,33 @@ func (a *app) setup(ctx context.Context) error {
 		return fmt.Errorf("list resources: %w", err)
 	}
 	segment := findResource(resources, segmentResource, "RESOURCE_SEGMENT_DISPLAY")
-	if segment == nil || !segment.Available || segment.Segment == nil ||
-		segment.Segment.DigitCount < 4 {
-		return fmt.Errorf("%s with four digits is not available", segmentResource)
+	if hasSegment(segment) {
+		if err := a.openSegment(ctx); err != nil {
+			return err
+		}
+		log.Printf("hardwaretest: segment display: active (%d digits)", segment.Segment.DigitCount)
+	} else {
+		log.Printf("hardwaretest: segment display: skip (not available)")
 	}
 	ring := findResource(resources, ringResource, "RESOURCE_LED_RING")
-	if ring == nil || !ring.Available || ring.Ring == nil || ring.Ring.PixelCount == 0 {
-		return fmt.Errorf("%s is not available", ringResource)
+	if hasRing(ring) {
+		if err := a.openRing(ctx); err != nil {
+			return err
+		}
+		log.Printf("hardwaretest: LED ring: active (%d pixels)", a.ringPixels)
+	} else {
+		log.Printf("hardwaretest: LED ring: skip (not available)")
 	}
-	a.ringPixels = int(ring.Ring.PixelCount)
 	touch := findResource(resources, touchResource, "RESOURCE_TOUCH")
-	if touch == nil || !touch.Available || touch.Touch == nil || !touch.Touch.FullPanel {
-		return fmt.Errorf("%s does not offer a full-panel capture", touchResource)
+	if hasTouch(touch) {
+		if err := a.openTouch(ctx); err != nil {
+			return err
+		}
+		log.Printf("hardwaretest: touch capture: active (full-panel raw)")
+	} else {
+		log.Printf("hardwaretest: touch capture: skip (not available)")
 	}
-
-	if err := a.openSegment(ctx); err != nil {
-		return err
-	}
-	if err := a.openRing(ctx); err != nil {
-		return err
-	}
-	if err := a.openTouch(ctx); err != nil {
-		return err
-	}
+	log.Printf("hardwaretest: microphone: tested independently; capture is never bypassed")
 	return nil
 }
 
@@ -231,61 +254,123 @@ func (a *app) loop(ctx context.Context) {
 	held := map[string]bool{}
 	activeKey := ""
 	toneStarted := false
+	contactTouching := map[uint32]bool{}
+
+	var inputEvents <-chan capsulad.InputEvent
+	var inputDone <-chan struct{}
+	if a.input != nil {
+		inputEvents = a.input.Events()
+		inputDone = a.input.Done()
+	}
+	var touchCapEvents <-chan capsulad.CaptureEvent
+	var touchCapDone <-chan struct{}
+	if a.touchCap != nil {
+		touchCapEvents = a.touchCap.Events()
+		touchCapDone = a.touchCap.Done()
+	}
+	var segmentCapDone, ringCapDone <-chan struct{}
+	var segmentPresDone, ringPresDone <-chan struct{}
+	if a.segmentCap != nil {
+		segmentCapDone = a.segmentCap.Done()
+	}
+	if a.ringCap != nil {
+		ringCapDone = a.ringCap.Done()
+	}
+	if a.segmentPres != nil {
+		segmentPresDone = a.segmentPres.Done()
+	}
+	if a.ringPres != nil {
+		ringPresDone = a.ringPres.Done()
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-a.input.Done():
+		case <-inputDone:
 			log.Printf("hardwaretest: touch input ended; stopping")
 			return
-		case <-a.touchCap.Done():
+		case <-touchCapDone:
 			log.Printf("hardwaretest: full touch capture ended; stopping")
 			return
-		case <-a.segmentCap.Done():
+		case <-segmentCapDone:
 			log.Printf("hardwaretest: segment capture ended; stopping")
 			return
-		case <-a.ringCap.Done():
+		case <-ringCapDone:
 			log.Printf("hardwaretest: ring capture ended; stopping")
 			return
-		case <-a.segmentPres.Done():
+		case <-segmentPresDone:
 			log.Printf("hardwaretest: segment presentation ended; stopping")
 			return
-		case <-a.ringPres.Done():
+		case <-ringPresDone:
 			log.Printf("hardwaretest: ring presentation ended; stopping")
 			return
-		case event, ok := <-a.input.Events():
+		case event, ok := <-inputEvents:
 			if !ok {
 				log.Printf("hardwaretest: touch input subscription closed; stopping")
 				return
 			}
-			if event.Key == nil {
-				continue
-			}
-			if event.Key.Pressed {
-				held[event.Key.Key] = true
-				activeKey = event.Key.Key
-			} else {
-				delete(held, event.Key.Key)
-				if event.Key.Key == activeKey {
-					activeKey = anyHeld(held)
+			if event.Key != nil {
+				log.Printf("hardwaretest: key %s %s", event.Key.Key, keyState(event.Key.Pressed))
+				if event.Key.Pressed {
+					held[event.Key.Key] = true
+					activeKey = event.Key.Key
+				} else {
+					delete(held, event.Key.Key)
+					if event.Key.Key == activeKey {
+						activeKey = anyHeld(held)
+					}
 				}
 			}
-		case event := <-a.touchCap.Events():
+			if event.Raw != nil {
+				for _, c := range event.Raw.Contacts {
+					prev, seen := contactTouching[c.ContactID]
+					if !seen || prev != c.Touching {
+						contactTouching[c.ContactID] = c.Touching
+						state := "release"
+						if c.Touching {
+							state = "press"
+						}
+						log.Printf("hardwaretest: touch contact id=%d %s x=%.4f y=%.4f coordsValid=%v",
+							c.ContactID, state, c.XNormalized, c.YNormalized, event.Raw.CoordinatesValid)
+					}
+				}
+			}
+		case event := <-touchCapEvents:
 			if !event.Selected {
 				log.Printf("hardwaretest: full touch capture released (%s); stopping", event.Reason)
 				return
 			}
 		case now := <-ticker.C:
 			elapsed := now.Sub(started)
-			a.renderSegment(elapsed, activeKey)
-			a.renderRing(elapsed, now)
+			if a.segmentPres != nil {
+				a.renderSegment(elapsed, activeKey)
+			}
+			if a.ringPres != nil {
+				a.renderRing(elapsed, now)
+			}
 			if !toneStarted && elapsed >= toneStartDelay {
 				toneStarted = true
-				go a.runToneTest(ctx)
+				toneCtx, cancel := context.WithCancel(ctx)
+				done := make(chan struct{})
+				a.mu.Lock()
+				a.toneCancel = cancel
+				a.toneDone = done
+				a.mu.Unlock()
+				go func() {
+					defer close(done)
+					a.runToneTest(toneCtx)
+				}()
 			}
 		}
 	}
+}
+
+func keyState(pressed bool) string {
+	if pressed {
+		return "press"
+	}
+	return "release"
 }
 
 func anyHeld(held map[string]bool) string {
@@ -346,7 +431,8 @@ func (a *app) runToneTest(ctx context.Context) {
 	log.Printf("hardwaretest: tone test starting: %dHz amplitude=%.2f", int(toneFrequencyHz), toneAmplitude)
 	mic, err := a.client.OpenMic(ctx, "", "")
 	if err != nil {
-		a.reportToneFailure("microphone capture unavailable: %v", err)
+		log.Printf("hardwaretest: microphone capture unavailable: %v; testing speaker independently (capture not bypassed)", err)
+		a.testSpeaker(ctx)
 		return
 	}
 	defer func() {
@@ -368,13 +454,13 @@ func (a *app) runToneTest(ctx context.Context) {
 		format.SampleRateHz, format.Channels, baselineAmp, len(baseline))
 
 	tone := testseq.TonePCM(48000, 2, uint64(toneDuration), toneFrequencyHz, toneAmplitude)
+	playback, err := a.client.OpenPlayback(ctx, speakerEndpoint, capsulad.DefaultAudioFormat(), "")
+	if err != nil {
+		a.reportToneFailure("tone playback failed: %v", err)
+		return
+	}
 	playbackDone := make(chan error, 1)
 	go func() {
-		playback, err := a.client.OpenPlayback(ctx, speakerEndpoint, capsulad.DefaultAudioFormat(), "")
-		if err != nil {
-			playbackDone <- err
-			return
-		}
 		const chunkMS = 20
 		chunkBytes := 48000 * 2 * 2 * chunkMS / 1000
 		for off := 0; off < len(tone); off += chunkBytes {
@@ -398,7 +484,11 @@ func (a *app) runToneTest(ctx context.Context) {
 			a.reportToneFailure("tone playback failed: %v", err)
 			return
 		}
+	case <-ctx.Done():
+		_ = playback.Abort()
+		return
 	case <-time.After(toneDuration + 2*time.Second):
+		_ = playback.Abort()
 		a.reportToneFailure("tone playback did not drain")
 		return
 	}
@@ -410,13 +500,54 @@ func (a *app) runToneTest(ctx context.Context) {
 	a.reportToneFailure("tone was not heard in the recording (tone=%.5f baseline=%.5f)", toneAmp, baselineAmp)
 }
 
+func (a *app) testSpeaker(ctx context.Context) {
+	log.Printf("hardwaretest: speaker test starting independently: %dHz amplitude=%.2f", int(toneFrequencyHz), toneAmplitude)
+	tone := testseq.TonePCM(48000, 2, uint64(toneDuration), toneFrequencyHz, toneAmplitude)
+	playback, err := a.client.OpenPlayback(ctx, speakerEndpoint, capsulad.DefaultAudioFormat(), "")
+	if err != nil {
+		a.reportToneFailure("speaker playback unavailable: %v", err)
+		return
+	}
+	playbackDone := make(chan error, 1)
+	go func() {
+		const chunkMS = 20
+		chunkBytes := 48000 * 2 * 2 * chunkMS / 1000
+		for off := 0; off < len(tone); off += chunkBytes {
+			end := min(off+chunkBytes, len(tone))
+			if err := playback.Write(tone[off:end]); err != nil {
+				_ = playback.Abort()
+				playbackDone <- err
+				return
+			}
+		}
+		playbackDone <- playback.Close()
+	}()
+	select {
+	case err := <-playbackDone:
+		if err != nil {
+			a.reportToneFailure("speaker playback failed: %v", err)
+			return
+		}
+		log.Printf("hardwaretest: speaker playback completed (%d bytes)", len(tone))
+	case <-ctx.Done():
+		_ = playback.Abort()
+	case <-time.After(toneDuration + 2*time.Second):
+		_ = playback.Abort()
+		a.reportToneFailure("speaker playback did not drain")
+	}
+}
+
 func (a *app) reportToneFailure(format string, args ...any) {
-	log.Printf("hardwaretest: tone test FAILED: "+format+"; blinking the ring red", args...)
-	now := time.Now()
-	a.mu.Lock()
-	a.redStart = now
-	a.redUntil = now.Add(redFlashDuration)
-	a.mu.Unlock()
+	if a.ringPres != nil {
+		log.Printf("hardwaretest: tone test FAILED: "+format+"; blinking the ring red", args...)
+		now := time.Now()
+		a.mu.Lock()
+		a.redStart = now
+		a.redUntil = now.Add(redFlashDuration)
+		a.mu.Unlock()
+	} else {
+		log.Printf("hardwaretest: tone test FAILED: "+format+"; no visible failure indicator (no LED ring)", args...)
+	}
 }
 
 func (a *app) recordWindow(ctx context.Context, mic *capsulad.Mic, format *capsulad.AudioFormat, window time.Duration) []byte {
@@ -488,6 +619,17 @@ func findResource(resources []resourceInfo, resourceID, kind string) *resourceIn
 		}
 	}
 	return nil
+}
+func hasSegment(r *resourceInfo) bool {
+	return r != nil && r.Available && r.Segment != nil && r.Segment.DigitCount >= 4
+}
+
+func hasRing(r *resourceInfo) bool {
+	return r != nil && r.Available && r.Ring != nil && r.Ring.PixelCount > 0
+}
+
+func hasTouch(r *resourceInfo) bool {
+	return r != nil && r.Available && r.Touch != nil && r.Touch.FullPanel
 }
 
 

@@ -154,6 +154,7 @@ Commands:
   platform inspect -root DIR     inspect an extracted firmware tree offline (detects
                                  rockchip-stock, amlogic-stock or amlogic-alpine)
   platform ledtest [flags]       drive the display channels directly (bring-up)
+  platform fatcal [flags]        Fat-only calibration: sweep public LED channels 1..39 and read EV_SW raw values
   dev <wakeword|gesture|key|raw|state>  simulator injection (development)
 
 Deploy flags: -platform rockchip-stock|amlogic-stock|amlogic-alpine, -init-script PATH,
@@ -1022,8 +1023,11 @@ func runPlatform(args []string, jsonOut bool) error {
 	if len(args) > 0 && args[0] == "ledtest" {
 		return runLEDTest(args[1:], jsonOut)
 	}
+	if len(args) > 0 && args[0] == "fatcal" {
+		return runFatCal(args[1:], jsonOut)
+	}
 	if len(args) == 0 || args[0] != "inspect" {
-		return fmt.Errorf("usage: capsulad-cli platform inspect -root DIR\n       capsulad-cli platform ledtest [flags]")
+		return fmt.Errorf("usage: capsulad-cli platform inspect -root DIR\n       capsulad-cli platform ledtest [flags]\n       capsulad-cli platform fatcal [flags]")
 	}
 	fs := flag.NewFlagSet("platform inspect", flag.ContinueOnError)
 	root := fs.String("root", "", "extracted firmware rootfs")
