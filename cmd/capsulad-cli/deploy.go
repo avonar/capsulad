@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"runtime"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -25,6 +26,7 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/backend/profile"
+	"capsulad/internal/backend/rockchip"
 	"capsulad/internal/ids"
 	"capsulad/internal/logbus"
 	"capsulad/internal/registry"
@@ -87,8 +89,9 @@ var bundleLimits = artifact.Limits{
 // bundle format is identical on every target; only the boot service, the hook
 // name and the free-space floors differ.
 var deployProfiles = map[string]profile.Profile{
-	"rockchip-stock": profile.RK3308Rev4Stock,
-	"rockchip":       profile.RK3308Rev4Stock,
+	"rockchip-stock":    profile.RK3308Rev4Stock,
+	"rockchip":          profile.RK3308Rev4Stock,
+	"fat-capsula-stock": profile.RK3308FatStock,
 	"amlogic-stock":  profile.AmlogicA113XStock,
 	"amlogic-alpine": profile.AmlogicA113XAlpine,
 }
@@ -96,10 +99,90 @@ var deployProfiles = map[string]profile.Profile{
 // selectDeployProfile points the package-level deployment contract at one
 // target. It is called once per deployment from runDeploy, so a process that
 // deploys one bundle always works from one profile.
+// checkLiveBoard refuses a platform selection that contradicts the board the
+// CLI is running on. It only applies when the device-tree compatible file is
+// present (i.e. a live device); local/offline staging and host tests have no
+// such file and are left untouched.
+// checkLiveBoard refuses a platform selection that contradicts the board the
+// CLI is running on. It only applies when the device-tree compatible file is
+// present (i.e. a live device); local/offline staging and host tests have no
+// such file and are left untouched. An unreadable compatible file on a live
+// device fails closed.
+// liveDeployment reports whether this invocation targets a live device rather than
+// a local/offline fixture. Dry runs are never live; non-Linux hosts are never
+// live; canonical device paths or a non-"never" restart policy mark a live run.
+var runtimeGOOS = runtime.GOOS
+
+func liveDeployment(platform, initScript, dataDir, restart string, dryRun bool) bool {
+	if dryRun {
+		return false
+	}
+	if runtimeGOOS != "linux" {
+		return false
+	}
+	if isCanonicalInitScript(initScript) || isCanonicalDataDir(dataDir) {
+		return true
+	}
+	return restart != "never"
+}
+
+func isCanonicalInitScript(path string) bool {
+	switch path {
+	case "/etc/init.d/S99btctl.sh", "/etc/init.d/S99sysmon.sh", "/etc/init.d/capsulad":
+		return true
+	}
+	return false
+}
+
+func isCanonicalDataDir(path string) bool {
+	switch path {
+	case "/data/capsdemo", "/data/local/capsulad", "/var/lib/capsulad":
+		return true
+	}
+	return false
+}
+
+// guardLiveBoard validates a live deployment's board. Offline/dry-run
+// invocations are accepted unchanged.
+func guardLiveBoard(platform, initScript, dataDir, restart string, dryRun bool) error {
+	if !liveDeployment(platform, initScript, dataDir, restart, dryRun) {
+		return nil
+	}
+	data, err := os.ReadFile("/proc/device-tree/compatible")
+	if err != nil {
+		return fmt.Errorf("read device-tree compatible: %w", err)
+	}
+	compat := strings.ToLower(string(data))
+	compat = strings.ReplaceAll(compat, "\x00", " ")
+	if err := rockchip.BoardCompatible(platform, ""); err != nil {
+		return err
+	}
+	return boardFamilyMismatch(platform, compat)
+}
+
+func boardFamilyMismatch(platform, compat string) error {
+	if strings.Contains(compat, "rk3308") || strings.Contains(compat, "rockchip") {
+		if platform != "rockchip-stock" && platform != "rockchip" && platform != "fat-capsula-stock" {
+			return fmt.Errorf("-platform %s does not match this Rockchip board", platform)
+		}
+	}
+	if strings.Contains(compat, "amlogic") || strings.Contains(compat, "a113x") || strings.Contains(compat, "meson") {
+		if platform != "amlogic-stock" && platform != "amlogic-alpine" {
+			return fmt.Errorf("-platform %s does not match this Amlogic board", platform)
+		}
+	}
+	return nil
+}
+
+
+
+
+
+
 func selectDeployProfile(platform string) (profile.Profile, error) {
 	p, ok := deployProfiles[platform]
 	if !ok {
-		return profile.Profile{}, fmt.Errorf("-platform must be rockchip-stock, amlogic-stock or amlogic-alpine, got %q", platform)
+		return profile.Profile{}, fmt.Errorf("-platform must be rockchip-stock, fat-capsula-stock, amlogic-stock or amlogic-alpine, got %q", platform)
 	}
 	dep := p.Deploy
 	deployProfile = dep
@@ -196,7 +279,7 @@ func runDeploy(args []string, dataDir, socket string) error {
 		if deployProfile.DataPartitionMiB > 0 {
 			dataPartition = fmt.Sprintf("the %.1f MiB data partition", deployProfile.DataPartitionMiB)
 		}
-		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform rockchip-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
+		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
 
 PATH is a bundle directory or a .tar.gz containing:
   capsulad              daemon binary (installed as <data-dir>/capsulad, 0755)
@@ -224,7 +307,7 @@ Flags:
 		return err
 	}
 	if len(positional) != 1 {
-		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
+		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
 	}
 	// The parsed value is authoritative; the pre-scan only seeded the defaults.
 	if _, err := selectDeployProfile(*platformName); err != nil {
@@ -237,6 +320,9 @@ Flags:
 	}
 
 	resolvedDataDir, err := filepath.Abs(resolveDataDir(dataDir))
+	if err := guardLiveBoard(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun); err != nil {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("resolve data directory: %w", err)
 	}

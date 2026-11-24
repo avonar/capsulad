@@ -20,6 +20,7 @@ type Platform string
 const (
 	PlatformSimulator     Platform = "simulator"
 	PlatformRockchipStock Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
+	PlatformFatCapsulaStock Platform = "FAT_CAPSULA_STOCK"
 	// The Amlogic A113X board family shares one wire platform per userland:
 	// the jailbroken stock Buildroot image and Alpine Linux.
 	PlatformAmlogicStock  Platform = "CAPSULA_MINI_AMLOGIC_STOCK"
@@ -187,6 +188,14 @@ type KeyEvent struct {
 	Pressed bool
 }
 
+// SwitchEvent is one latched EV_SW state report. Code is the evdev switch
+// code (e.g. SW_MICROPHONE_INSERT). Value is the raw kernel value; polarity
+// is intentionally not interpreted here.
+type SwitchEvent struct {
+	Code  int
+	Value int
+}
+
 // GestureEvent is a gesture a backend recognizes itself (stock bridge or
 // driver). Framework-recognized gestures arrive as contacts.
 type GestureEvent struct {
@@ -203,8 +212,13 @@ type InputEvent struct {
 	// the backend has no usable kernel timestamp and read time is authoritative.
 	EventAgeNS uint64
 	Key        *KeyEvent
+	Switch     *SwitchEvent
 	Report     *RawReport
 	Gesture    *GestureEvent
+	// ContactsCancelled marks a synthetic release report emitted on an
+	// evdev SYN_DROPPED overflow: previously active contacts are ended
+	// explicitly and must not be interpreted as taps or swipes.
+	ContactsCancelled bool
 }
 
 type TouchDevice interface {

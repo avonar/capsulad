@@ -49,8 +49,9 @@ var (
 // Platform identifiers reported by the inspector. An image without a marker is
 // reported as unknown rather than assumed to be the Rockchip board.
 const (
-	PlatformRockchipStock = "rockchip-stock"
-	PlatformAmlogicStock  = "amlogic-stock"
+	PlatformRockchipStock  = "rockchip-stock"
+	PlatformFatCapsulaStock = "fat-capsula-stock"
+	PlatformAmlogicStock   = "amlogic-stock"
 	PlatformAmlogicAlpine = "amlogic-alpine"
 	PlatformUnknown       = "unknown"
 )
@@ -60,6 +61,12 @@ const (
 // the rootfs, so the init scripts and the package manager are the evidence
 // available offline.
 func detectPlatform(root string) string {
+	if data, err := os.ReadFile(filepath.Join(root, "proc/device-tree/compatible")); err == nil {
+		compat := strings.ToLower(strings.ReplaceAll(string(data), "\x00", " "))
+		if strings.Contains(compat, "rk3308-evb-dmic-pdm-v13") {
+			return PlatformFatCapsulaStock
+		}
+	}
 	switch {
 	case exists(filepath.Join(root, "etc/alpine-release")) || exists(filepath.Join(root, "sbin/openrc-run")):
 		return PlatformAmlogicAlpine
@@ -116,6 +123,14 @@ func Inspect(root string) (*Report, error) {
 			r.Model = profile.RK3308Rev4Stock.Model.ImageModelFallback
 		}
 		r.Evidence = append(r.Evidence, "kernel from boot partition: Linux 4.4.167 aarch64 (Buildroot)")
+	case PlatformFatCapsulaStock:
+		r.SoC = profile.RK3308FatStock.Model.SoC
+		if r.Model == "" {
+			r.Model = profile.RK3308FatStock.Model.ImageModelFallback
+		}
+		r.Evidence = append(r.Evidence,
+			"exact device-tree compatible rockchip,rk3308-evb-dmic-pdm-v13 (not inferred from shared Rockchip markers)",
+			"no Capsula Mini /dev/topleds or IS31FL3236 segment path is claimed")
 	default:
 		r.SoC = "unknown"
 		if r.Model == "" {
@@ -201,12 +216,31 @@ func Inspect(root string) (*Report, error) {
 		r.Statuses = amlogicAlpineStatuses(r)
 	case PlatformRockchipStock:
 		r.Statuses = rockchipStatuses(r)
+	case PlatformFatCapsulaStock:
+		r.Statuses = fatCapsulaStockStatuses(r)
 	default:
 		r.Statuses = []backend.SubsystemStatus{
 			{Subsystem: "platform", Status: backend.Unverified, Detail: "rootfs does not match the Rockchip stock, Amlogic stock or Amlogic Alpine image markers"},
 		}
 	}
 	return r, nil
+}
+
+func fatCapsulaStockStatuses(r *Report) []backend.SubsystemStatus {
+	return []backend.SubsystemStatus{
+		{Subsystem: "ring", BackendID: "rockchip.unmeasured", Status: backend.Unverified,
+			Detail: "no /dev/topleds on this board; ring geometry and channel map are not inferred from Capsula Mini"},
+		{Subsystem: "segment", BackendID: "rockchip.unmeasured", Status: backend.Unavailable,
+			Detail: "no segment display present; the Capsula Mini 4x7 map is not applicable"},
+		{Subsystem: "audio", BackendID: "rockchip.pulseaudio", Status: backend.Partial,
+			Detail: "PulseAudio system mode; master sink and speex source from device.pa"},
+		{Subsystem: "touch", BackendID: "rockchip.evdev", Status: backend.Partial,
+			Detail: "evdev input under /dev/input; raw coordinate availability must be probed"},
+		{Subsystem: "wakeword", BackendID: "rockchip.vendor", Status: backend.Unverified,
+			Detail: "stock voice-agent model exists; no documented engine ABI"},
+		{Subsystem: "mic_gate", BackendID: "rockchip.gpio", Status: backend.Unavailable,
+			Detail: "no microphone hardware-gate GPIO is exported; Capsula Mini pin 21 is not reused"},
+	}
 }
 
 func rockchipStatuses(r *Report) []backend.SubsystemStatus {

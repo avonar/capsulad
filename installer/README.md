@@ -85,8 +85,10 @@ core `release.json` for compatibility with older combined releases.
    and press Enter or Space); ADB itself cannot authenticate the peer.
 5. **Discovery and backup** — after connecting, the installer reads
    `/etc/os-release`, `/proc/device-tree/compatible` and `uname -m`, maps them to
-   `rockchip-stock`, `amlogic-stock` or `amlogic-alpine`, and refuses a
-   contradiction with the firmware you chose.
+   `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`, and refuses a
+   contradiction with the firmware you chose. Fat Capsula requires the exact compatible
+   `rockchip,rk3308-evb-dmic-pdm-v13` before the generic `rockchip,rk3308`; it is jailbroken
+   stock firmware only (no Alpine path) and is not yet part of a published release.
    * Stock: the vendor userspace is streamed to the host as tar before any
      change and gzipped on the host, so the stored backup is `.tar.gz`. The
      archive holds `/data` (excluding `/data/lost+found`, `/data/capsdemo`, and

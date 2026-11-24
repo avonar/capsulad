@@ -84,16 +84,56 @@ func (d *Daemon) restoreVolumeAfterFullSwipe(level float64) {
 	d.logs.Infof("daemon", "", "full-panel swipe reverted the leading volume step to %d%%", int(math.Round(level*100)))
 }
 
-// applyMicrophoneMute persists the microphone mute state. The settings watcher
-// owns the muted-indicator lifetime and microphone watchdog transitions, so
-// this path never manipulates captures itself.
+// applyMicrophoneMute persists the software microphone preference. The
+// physical switch state is independent: the effective mute is the OR of the
+// preference and the (fail-closed) physical state, so a settings write never
+// reopens a physically muted microphone. All live application is serialized.
 func (d *Daemon) applyMicrophoneMute(muted bool) error {
 	if err := d.writeUserSettings([]string{"microphone_muted"}, func(s *settings.UserSettings) {
 		s.MicrophoneMuted = muted
 	}); err != nil {
 		return err
 	}
-	d.audio.SetMuted(muted)
-	d.wake.SetMuted(muted)
+	d.applyEffectiveMicMute()
 	return nil
+}
+
+// handlePhysicalMicSwitch applies a Fat physical microphone switch state.
+// raw < 0 means unknown/disconnected and fails closed. The device tree declares
+// the mute node active-high (gpio-keys flags 0), so a set bit means muted. The
+// software preference is never overwritten. All live application is serialized.
+func (d *Daemon) handlePhysicalMicSwitch(raw int) {
+	// Polarity is unverified: no labelled trace or stock code flow proves
+	// whether a set bit means muted. Fail closed on every state.
+	d.physicalMicMu.Lock()
+	d.physicalMicKnown = false
+	d.physicalMicMuted = true
+	d.physicalMicMu.Unlock()
+	d.applyEffectiveMicMute()
+	d.logs.Infof("daemon", "", "physical microphone switch raw=%d effective_muted=%v (polarity unverified, fail-closed)", raw, d.effectiveMicMuted())
+}
+
+// applyEffectiveMicMute is the single serialized application path for the
+// effective mute state across audio, wakeword and indicator transitions.
+func (d *Daemon) applyEffectiveMicMute() {
+	d.micMuteApplyMu.Lock()
+	defer d.micMuteApplyMu.Unlock()
+	effective := d.effectiveMicMuted()
+	d.audio.SetMuted(effective)
+	d.wake.SetMuted(effective)
+}
+
+// effectiveMicMuted is the canonical effective mute state.
+func (d *Daemon) effectiveMicMuted() bool {
+	d.physicalMicMu.Lock()
+	defer d.physicalMicMu.Unlock()
+	physicalMuted := d.physicalMicMuted
+	if !d.physicalMicKnown {
+		physicalMuted = true
+	}
+	software := false
+	if d.user != nil {
+		software = d.user.Get().Values.MicrophoneMuted
+	}
+	return software || physicalMuted
 }

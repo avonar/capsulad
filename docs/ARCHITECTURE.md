@@ -73,22 +73,22 @@ registered name.
 
 ## Board profiles and backends
 
-Three hardware configurations are supported. The Capsula Mini rev 4 runs the stock Rockchip
+Four hardware configurations are supported. The Capsula Mini rev 4 runs the stock Rockchip
 firmware (RK3308, aarch64 glibc 2.33); the Capsula Mini on Amlogic A113X runs either its
-jailbroken stock Buildroot image (aarch64 glibc 2.28) or Alpine Linux (aarch64 musl). Board
-specifics are inert data in `internal/backend/profile`; the backends and deployment layers
-(`internal/backend/rockchip`, `internal/backend/amlogic`, `deploy/rockchip-stock`,
-`deploy/amlogic-stock`, `deploy/amlogic-alpine`) apply them, and hardware-agnostic packages take
-the values they need from the composition root. Device knowledge that is not a knob is shared by
-both boards through `internal/backend/linuxdev` and `internal/backend/syswatchdog`. A complete
-virtual backend (`-platform simulator`, neutral profile) implements the same contracts for
-development and tests.
+jailbroken stock Buildroot image (aarch64 glibc 2.28) or Alpine Linux (aarch64 musl). The Fat
+Capsula (RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`) runs jailbroken stock firmware only
+(aarch64 glibc 2.33); Capsule-14 is observed and Capsule-15 is hardware-match gated. Board
+specifics are inert data in `internal/backend/profile`; the backends and deployment layers apply
+them, and hardware-agnostic packages take the values they need from the composition root. Device
+knowledge that is not a knob is shared through `internal/backend/linuxdev` and
+`internal/backend/syswatchdog`. A complete virtual backend (`-platform simulator`, neutral
+profile) implements the same contracts for development and tests.
 
-Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine`
+Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine|fat-capsula-stock`
 (`rockchip` is an alias for `rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
-unrecovered and is reported `UNVERIFIED` rather than guessed. See [HARDWARE.md](HARDWARE.md) for
-the measured hardware facts and [DEVELOPMENT.md](DEVELOPMENT.md#amlogic-a113x-targets) for the
-Amlogic build recipes.
+unrecovered and is reported `UNVERIFIED` rather than guessed. Fat Capsula has no Alpine path,
+no segment display and no mic GPIO gate; LED mapping and mute polarity remain unverified.
+See [HARDWARE.md](HARDWARE.md) for the measured hardware facts.
 
 ## Output, input and audio
 

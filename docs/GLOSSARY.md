@@ -40,8 +40,8 @@ role; framework services are the only supported way for an app to affect the dev
 defaults, Bluetooth policy, …) owned by `SettingsService`, distinct from an app's settings.
 
 **Target platform** — the backend family declared at startup: `simulator`, `rockchip-stock`
-(`rockchip` is accepted as an alias), `amlogic-stock` or `amlogic-alpine`. Any other value is
-rejected as an unknown platform. A backend advertises only the resources and capabilities it
+(`rockchip` is accepted as an alias), `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`.
+Any other value is rejected as an unknown platform. A backend advertises only the resources and capabilities it
 implements; unsupported subsystems fail explicitly instead of being faked. The
 `CAPSULA_MINI_AMLOGIC_*` wire enum values are reported by the corresponding Amlogic backends.
 

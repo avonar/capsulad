@@ -1884,3 +1884,46 @@ func TestWaitDaemonStoppedRequiresThePIDToBeGone(t *testing.T) {
 		t.Fatalf("stale pid: %v", err)
 	}
 }
+
+
+func TestGuardLiveBoardPolicy(t *testing.T) {
+	old := runtimeGOOS
+	runtimeGOOS = "linux"
+	defer func() { runtimeGOOS = old }()
+
+	// Live missing DT is rejected.
+	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", false); err == nil {
+		t.Fatal("live missing DT accepted")
+	}
+	// Dry-run is always safe.
+	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", true); err != nil {
+		t.Fatalf("dry-run rejected: %v", err)
+	}
+	// Explicit noncanonical offline paths with restart=never are safe.
+	if err := guardLiveBoard("rockchip-stock", "/tmp/S99btctl.sh", "/tmp/data", "never", false); err != nil {
+		t.Fatalf("offline safe rejected: %v", err)
+	}
+}
+
+
+func TestBoardFamilyMismatch(t *testing.T) {
+	cases := []struct {
+		name, platform, compat string
+		fail                  bool
+	}{
+		{"fat on amlogic", "fat-capsula-stock", "amlogic,a113x", true},
+		{"amlogic on rockchip", "amlogic-stock", "rockchip,rk3308", true},
+		{"fat on fat", "fat-capsula-stock", "rockchip,rk3308-evb-dmic-pdm-v13", false},
+		{"rockchip on rockchip", "rockchip-stock", "rockchip,rk3308", false},
+		{"amlogic on amlogic", "amlogic-stock", "amlogic,a113x", false},
+	}
+	for _, c := range cases {
+		err := boardFamilyMismatch(c.platform, c.compat)
+		if c.fail && err == nil {
+			t.Fatalf("%s: expected refusal", c.name)
+		}
+		if !c.fail && err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+	}
+}

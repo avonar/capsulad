@@ -714,6 +714,7 @@ Platform selection:
 | `rockchip-stock` (alias `rockchip`) | RK3308 stock backend | hardware profile; the stock watchdog opener is wired by `cmd/capsulad` |
 | `amlogic-stock` | Amlogic A113X stock backend | stock Buildroot, glibc 2.28; the clock panel's vendor ABI is unrecovered and reports `UNVERIFIED` |
 | `amlogic-alpine` | Amlogic A113X Alpine backend | Alpine, musl; the panel and ring are probed, not assumed |
+| `fat-capsula-stock` | Fat Capsula stock backend | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, jailbroken stock only, glibc 2.33; no Alpine path, no segment display, no mic GPIO gate; LED/mute polarity unverified |
 
 Any other `-platform` value fails with `unknown platform ... (simulator, rockchip-stock,
 amlogic-stock, amlogic-alpine)`. See [Amlogic A113X targets](#amlogic-a113x-targets) for the

@@ -551,3 +551,33 @@ func TestADBCheckedExitMarker(t *testing.T) {
 		t.Fatalf("crlf split = %q, %d, %v", body, code, ok)
 	}
 }
+
+
+func TestMapPlatformFatExact(t *testing.T) {
+	cases := []struct {
+		name, osr, compat string
+		want              Platform
+		fail              bool
+	}{
+		{"fat exact nul", `ID=buildroot`, "rockchip,rk3308-capsula-mini\x00rockchip,rk3308-evb-dmic-pdm-v13\x00", PlatformFatCapsulaStock, false},
+		{"fat exact first", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13\x00rockchip,rk3308-capsula-mini\x00", PlatformFatCapsulaStock, false},
+		{"fat similar rejected", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13-extra\x00", "", true},
+		{"fat alpine rejected", `ID=alpine`, "rockchip,rk3308-evb-dmic-pdm-v13\x00", "", true},
+		{"generic rk3308 stays mini", `ID=buildroot`, "rockchip,rk3308\x00", PlatformRockchipStock, false},
+	}
+	for _, c := range cases {
+		got, err := MapPlatform(c.osr, c.compat)
+		if c.fail {
+			if err == nil {
+				t.Fatalf("%s: expected an error, got %s", c.name, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got != c.want {
+			t.Fatalf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+}

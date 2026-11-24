@@ -112,7 +112,9 @@ endif
 # on every target; only the boot hook file differs. `capsulad-cli deploy
 # -platform <target>` must be given the matching value.
 DEPLOY_PLATFORM ?= rockchip-stock
-ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
+ifeq ($(DEPLOY_PLATFORM),fat-capsula-stock)
+BOOT_HOOK_SRC := deploy/fat-capsula-stock/S99btctl.sh
+else ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
 BOOT_HOOK_SRC := deploy/amlogic-stock/S99sysmon.sh
 else ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
 BOOT_HOOK_SRC := deploy/amlogic-alpine/capsulad
@@ -283,7 +285,7 @@ capsulad-cli-host:
 # by the app build targets (`make dumbassistant`, `make product-apps`); assembly only
 # copies the ready-made .tar.gz files, so nothing is ever packaged for or on the
 # device.
-# DEPLOY_PLATFORM selects the boot hook (rockchip-stock, amlogic-stock or
+# DEPLOY_PLATFORM selects the boot hook (rockchip-stock, fat-capsula-stock, amlogic-stock or
 # amlogic-alpine); pass the same value to `capsulad-cli deploy -platform`.
 # Native runtime symlinks are rebuilt from capsulad-native.json during deploy;
 # the bundle carries only the regular runtime files so its tarball is extractable.

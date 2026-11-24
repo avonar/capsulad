@@ -4,6 +4,14 @@ The physical-speaker contract of Capsula Mini: clock/timers/alarms, input, assis
 mute/volume/brightness, ring ownership, Bluetooth feedback, and app start/stop. It binds every layer
 from routing to driver submission; acoustics and photons are separate, explicitly marked gates.
 
+## Fat Capsula notes
+
+Fat Capsula has no segment display. The Clock app runs in headless mode: timers, alarms and
+stopwatch remain available without a `display.segment.front` provider where feasible. There is
+no `/dev/topleds` and no mic GPIO gate; physical mute is a latched EV_SW state that must fail
+closed when unknown. LED mapping, mute polarity and several controls remain unverified, and
+Capsule-15 radio/boot behavior is unverified.
+
 ## Interaction contract
 
 - **Idle baseline.** The selected clock/ring provider supplies the baseline. Choosing no provider

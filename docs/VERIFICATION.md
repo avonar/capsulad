@@ -386,13 +386,27 @@ device, acoustic or optical gate.
     migration/token, jingle choice) and the ADB identity-mismatch abort path. The host suites and a
     read-only detect/backup run pass; no full install through the TUI is recorded.
 
-## Fat Capsula (read-only stock probe, unsupported)
+## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 
-A separate RK3308 `evb-dmic-pdm-v13` unit was probed read-only for future support.
-It is not a supported target and does not change the Mini capability matrix or
-behavior/certification claims. Evidence:
+A separate RK3308 `evb-dmic-pdm-v13` unit is being brought up as a supported
+target on jailbroken stock firmware only. It does not change the Mini capability
+matrix or behavior/certification claims. Capsule-14 is observed; Capsule-15 is
+user-reported as nearly identical and hardware-match gated, not device-verified.
+No device writes or published release are claimed. Reconciled limits: partial
+support, headless clock, MT-B raw slot API, physical mute polarity unknown (effective
+mute for both raw switch positions, blocking capture/wakeword and visual ring), DT
+logical assertion of mute EV_SW code 4 = mute, fail-closed unknown, LED/top
+indicator not advertised (static ABI evidence only), supervised capture/assistants/
+wakeword blocked by framework privacy, audio output host-tested only, wrong stock
+or missing compatibility refused. Observed host checks (concrete):
+- `go test -race -ldflags '-linkmode=external' ./internal/daemon ./internal/input -run 'Fat|Platform|Panel|Primary|ClockStopwatch'` passed.
+- Linux ARM64 container: `CGO_ENABLED=0 go test ./internal/backend/linuxdev ./internal/backend/rockchip` passed after review fixes.
+- Web device-headline fixture passed; built local simulator Web UI loaded and signed in.
+- CLI and installer final smoke in flight at handoff.
+
+Physical gates remain open. Evidence:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)
 - Input evidence: [fat-capsula-input.md](hardware/fat-capsula-input.md)
 - LED/display evidence: [fat-capsula-lights.md](hardware/fat-capsula-lights.md)
-- Hardware index: [HARDWARE.md](HARDWARE.md#fat-capsula-read-only-stock-probe-unsupported)
+- Hardware index: [HARDWARE.md](HARDWARE.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open)

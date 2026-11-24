@@ -7,9 +7,10 @@ import "fmt"
 type Platform string
 
 const (
-	PlatformRockchipStock Platform = "rockchip-stock"
-	PlatformAmlogicStock  Platform = "amlogic-stock"
-	PlatformAmlogicAlpine Platform = "amlogic-alpine"
+	PlatformRockchipStock   Platform = "rockchip-stock"
+	PlatformAmlogicStock    Platform = "amlogic-stock"
+	PlatformAmlogicAlpine   Platform = "amlogic-alpine"
+	PlatformFatCapsulaStock Platform = "fat-capsula-stock"
 )
 
 // Firmware is the user-facing firmware choice; the board is discovered.
@@ -25,6 +26,8 @@ func (p Platform) DataDir() string {
 	switch p {
 	case PlatformRockchipStock:
 		return "/data/capsdemo"
+	case PlatformFatCapsulaStock:
+		return "/data/capsdemo"
 	case PlatformAmlogicStock:
 		return "/data/local/capsulad"
 	case PlatformAmlogicAlpine:
@@ -35,13 +38,13 @@ func (p Platform) DataDir() string {
 
 // Stock reports whether the platform is a jailbroken vendor image.
 func (p Platform) Stock() bool {
-	return p == PlatformRockchipStock || p == PlatformAmlogicStock
+	return p == PlatformRockchipStock || p == PlatformAmlogicStock || p == PlatformFatCapsulaStock
 }
 
 // Valid reports whether p is a supported target.
 func (p Platform) Valid() bool {
 	switch p {
-	case PlatformRockchipStock, PlatformAmlogicStock, PlatformAmlogicAlpine:
+	case PlatformRockchipStock, PlatformAmlogicStock, PlatformAmlogicAlpine, PlatformFatCapsulaStock:
 		return true
 	}
 	return false
@@ -52,6 +55,8 @@ func (p Platform) Label() string {
 	switch p {
 	case PlatformRockchipStock:
 		return "Jailbroken stock (Rockchip RK3308)"
+	case PlatformFatCapsulaStock:
+		return "Jailbroken stock (Fat Capsula RK3308)"
 	case PlatformAmlogicStock:
 		return "Jailbroken stock (Amlogic A113X)"
 	case PlatformAmlogicAlpine:
@@ -88,7 +93,7 @@ func (p Platform) Rollback() string {
 // SessionFile is the stock voice-agent session file Marusia can migrate.
 func (p Platform) SessionFile() string {
 	switch p {
-	case PlatformRockchipStock, PlatformAmlogicStock:
+	case PlatformRockchipStock, PlatformFatCapsulaStock, PlatformAmlogicStock:
 		return "/data/voice-agent/session.json"
 	}
 	return ""

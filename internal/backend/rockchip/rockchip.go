@@ -72,6 +72,8 @@ type Config struct {
 	InputEventDir         string
 	InputEventPrefix      string
 	InputKeymapCompatible string
+	// Platform is the backend platform identity reported by Info()/Platform().
+	Platform backend.Platform
 	// Warnf and Infof receive backend diagnostics so the daemon can route them
 	// into its log bus (rotated log file and Web UI). Both are optional: a nil
 	// hook discards the message, so a Config built for offline inspection or a
@@ -106,6 +108,12 @@ func ConfigFor(p profile.Profile) Config {
 		InputEventDir:         p.Input.EventDir,
 		InputEventPrefix:      p.Input.EventPrefix,
 		InputKeymapCompatible: p.Input.KeymapCompatible,
+		Platform: func() backend.Platform {
+			if p.Platform == "fat-capsula-stock" {
+				return backend.PlatformFatCapsulaStock
+			}
+			return backend.PlatformRockchipStock
+		}(),
 	}
 }
 
@@ -123,6 +131,13 @@ type Backend struct {
 }
 
 func New(cfg Config) (*Backend, error) {
+	platform := "rockchip-stock"
+	if cfg.Platform == backend.PlatformFatCapsulaStock {
+		platform = "fat-capsula-stock"
+	}
+	if err := BoardCompatible(platform, cfg.RootPrefix); err != nil {
+		return nil, err
+	}
 	def := DefaultConfig()
 	if cfg.AudioSink == "" {
 		cfg.AudioSink = def.AudioSink
@@ -136,9 +151,9 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.AudioCaptureFormat.RateHz <= 0 || cfg.AudioCaptureFormat.Channels <= 0 {
 		cfg.AudioCaptureFormat = def.AudioCaptureFormat
 	}
-	if cfg.MicEnableGPIO <= 0 {
-		cfg.MicEnableGPIO = def.MicEnableGPIO
-	}
+	// MicEnableGPIO is profile-owned: 0 means "no hardware gate" (Fat) and must
+	// not be replaced with the Capsula Mini pin.
+
 	if cfg.ModelFallback == "" {
 		cfg.ModelFallback = def.ModelFallback
 	}
@@ -154,12 +169,10 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.KernelFallback == "" {
 		cfg.KernelFallback = def.KernelFallback
 	}
-	if cfg.LEDTopPath == "" {
-		cfg.LEDTopPath = def.LEDTopPath
-	}
-	if cfg.LEDMultiCtrlPath == "" {
-		cfg.LEDMultiCtrlPath = def.LEDMultiCtrlPath
-	}
+	// LED char-device paths are profile-owned: an empty path means the device
+	// is absent (Fat Capsula has neither /dev/topleds nor a segment display)
+	// and must not fall back to the Capsula Mini vendor nodes.
+
 	if cfg.LEDSysfsClassDir == "" {
 		cfg.LEDSysfsClassDir = def.LEDSysfsClassDir
 	}
@@ -190,14 +203,25 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.InputKeymapCompatible == "" {
 		cfg.InputKeymapCompatible = def.InputKeymapCompatible
 	}
+	if cfg.Platform == "" {
+		cfg.Platform = def.Platform
+	}
 	// S50mic-enable is the authoritative source for the gate GPIO on this
 	// firmware; an explicit non-default Config value still wins.
-	if gpio, ok := probeMicEnableGPIO(cfg.RootPrefix); ok && cfg.MicEnableGPIO == def.MicEnableGPIO {
+	if gpio, ok := probeMicEnableGPIO(cfg.RootPrefix); ok && cfg.MicEnableGPIO == 0 {
 		cfg.MicEnableGPIO = gpio
 	}
 	b := &Backend{cfg: cfg}
 	b.info = b.probeInfo()
 	dt := probeLEDDeviceTree(cfg.RootPrefix)
+	// Fat Capsula has neither the Capsula Mini ring nor a segment display, and
+	// its device tree happens to expose an IS31FL3236 plus 39 mono LEDs.
+	// Clear any probed nodes so no Mini geometry, in-memory fake or sysfs
+	// fallback is instantiated for this board.
+	if cfg.Platform == backend.PlatformFatCapsulaStock {
+		dt.Ring = nil
+		dt.Segment = nil
+	}
 	// The live device tree is authoritative. When it is unavailable (offline
 	// inspection or an unusual boot), the observed vendor geometry is used so
 	// an existing char device is still driven with the recovered ABI.
@@ -225,7 +249,7 @@ func New(cfg Config) (*Backend, error) {
 			ringErr = err
 		}
 	}
-	if b.ring == nil && len(ringLEDs) > 0 {
+	if cfg.Platform != backend.PlatformFatCapsulaStock && b.ring == nil && len(ringLEDs) > 0 {
 		if cfg.RootPrefix == "" {
 			for _, led := range ringLEDs {
 				linuxdev.ClaimLED(led)
@@ -269,7 +293,7 @@ func New(cfg Config) (*Backend, error) {
 			segmentErr = err
 		}
 	}
-	if b.seg == nil && len(monoLEDs) >= cfg.LEDSegmentsPerDigit {
+	if cfg.Platform != backend.PlatformFatCapsulaStock && b.seg == nil && len(monoLEDs) >= cfg.LEDSegmentsPerDigit {
 		if cfg.RootPrefix == "" {
 			for _, led := range monoLEDs {
 				linuxdev.ClaimLED(led)
@@ -414,7 +438,7 @@ func (b *Backend) probeInfo() backend.DeviceInfo {
 	}
 	return backend.DeviceInfo{
 		DeviceID: serial, Model: model, BoardRevision: b.cfg.BoardRevision, SoC: soc, Kernel: kernel,
-		Firmware: firmware, Platform: backend.PlatformRockchipStock,
+		Firmware: firmware, Platform: b.cfg.Platform,
 	}
 }
 

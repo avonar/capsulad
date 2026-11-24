@@ -142,14 +142,14 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 		d.builtins.ring.setDeviceTimezone(v.Timezone)
 	}
 	timezoneChanged := prev != nil && prev.Timezone != v.Timezone
-	d.audio.SetMuted(v.MicrophoneMuted)
+	d.applyEffectiveMicMute()
 	d.applyBluetoothSettings(v)
 	d.forgetBluetoothGain()
 	// This snapshot may be older than a direct key/Bluetooth/AirPlay change
 	// already committed; apply the durable master, not this queued field.
 	d.applyLatestMasterVolume()
 	d.wake.SetEnabled(v.WakewordEnabled)
-	d.wake.SetMuted(v.MicrophoneMuted)
+	d.applyEffectiveMicMute()
 	// Per-word enablement and binding are settings, not engine state: applying
 	// them refreshes the advertised models only, so a toggle takes effect on the
 	// next activation without a re-subscribe or a warm-up.
@@ -160,12 +160,12 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	// must apply immediately; waiting for the next toggle would leave the old
 	// lifetime (for example an indication that never hides, or a stale timer)
 	// in effect for the whole mute period.
-	muteChanged := v.MicrophoneMuted != d.lastMuted
+	muteChanged := d.effectiveMicMuted() != d.lastMuted
 	indicatorChanged := prev != nil &&
 		(prev.MutedIndicator != v.MutedIndicator || prev.MutedIndicatorDelayMS != v.MutedIndicatorDelayMS)
-	if muteChanged || (indicatorChanged && v.MicrophoneMuted) {
-		d.lastMuted = v.MicrophoneMuted
-		d.updateMicIndicator(v.MicrophoneMuted)
+	if muteChanged || (indicatorChanged && d.effectiveMicMuted()) {
+		d.lastMuted = d.effectiveMicMuted()
+		d.updateMicIndicator(d.effectiveMicMuted())
 	}
 	// The cue follows the durable transition, not the boot snapshot: restoring a
 	// muted device at startup is not a user action and stays silent. Both the

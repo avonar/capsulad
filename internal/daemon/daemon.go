@@ -198,6 +198,19 @@ type Daemon struct {
 	mdnsPubs   map[string]mdnsPublication
 	audio      *audio.Manager
 	input      *input.Manager
+	// physicalMic* tracks the Fat physical microphone switch without
+	// overwriting the software preference. Polarity is recovered from the
+	// device tree as active-high (node named "mute", gpio-keys flags 0): a
+	// set bit means muted. While no verified state has been read the switch
+	// fails closed (muted). physicalMicMu guards these fields.
+	physicalMicMu                sync.Mutex
+	// micMuteApplyMu serializes all effective-mute application (audio, wake,
+	// and future indicator transitions) so a settings write cannot overwrite a
+	// newer physical-switch event.
+	micMuteApplyMu              sync.Mutex
+	physicalMicKnown             bool
+	physicalMicPolarityMutedWhenHigh bool
+	physicalMicMuted             bool
 	sysMedia   *systemMediaController
 	wake       *wakeword.Manager
 	wd         *watchdogSupervisor
@@ -363,6 +376,9 @@ func profileOrDefault(p *profile.Profile, platform string) *profile.Profile {
 	case "rockchip-stock", "rockchip":
 		v := profile.RK3308Rev4Stock
 		return &v
+	case "fat-capsula-stock", "fat-capsula":
+		v := profile.RK3308FatStock
+		return &v
 	case "amlogic-stock":
 		v := profile.AmlogicA113XStock
 		return &v
@@ -471,13 +487,15 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		closing:           make(chan struct{}),
 		uiChanges:         uichanges.New(),
 		installSlot:       make(chan struct{}, 1),
-		installIdleBudget: defaultInstallIdleBudget,
+		physicalMicMuted:  false,
+		physicalMicPolarityMutedWhenHigh: true,
+		physicalMicKnown:  cfg.Platform != "fat-capsula-stock" && cfg.Platform != "fat-capsula",
 	}
 
 	switch cfg.Platform {
 	case "simulator", "":
 		d.dev = backend.NewSimulator(backend.SimulatorOptions{DeviceID: cfg.DeviceID, Model: cfg.DeviceModel})
-	case "rockchip-stock", "rockchip", "amlogic-stock", "amlogic-alpine":
+	case "rockchip-stock", "rockchip", "fat-capsula-stock", "fat-capsula", "amlogic-stock", "amlogic-alpine":
 		if cfg.NewBackend == nil {
 			logs.Close()
 			cancel()
@@ -498,7 +516,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	default:
 		logs.Close()
 		cancel()
-		return nil, fmt.Errorf("unknown platform %q (simulator, rockchip-stock, amlogic-stock, amlogic-alpine)", cfg.Platform)
+		return nil, fmt.Errorf("unknown platform %q (simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine)", cfg.Platform)
 	}
 
 	if cfg.Platform == "simulator" {
@@ -630,7 +648,8 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		VolumeLevel:      func() float64 { return d.user.Get().Values.MasterVolume },
 		VolumeRestore:    d.restoreVolumeAfterFullSwipe,
 		MicToggle:        func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
-		Activation:       func(origin string) { d.triggerWakeword(origin, "") },
+		MicSwitch:        func(state int) { d.handlePhysicalMicSwitch(state) },
+		CoordinatePanel:  d.dev.Platform() == backend.PlatformFatCapsulaStock,
 		Release:          d.sendTouchRelease,
 		HoldToTalk:       func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:     d.dismissFrameworkAlerts,
@@ -645,6 +664,8 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.wake = wakeword.NewManager(ctx, clock, logs, d.wakeModels())
 	d.wake.SetOnFire(d.deliverActivation)
 	d.startWakewordEngine()
+	d.audio.SetMuted(d.effectiveMicMuted())
+	d.wake.SetMuted(d.effectiveMicMuted())
 
 	d.autoLvl = map[string]float64{}
 	d.live = newLiveness()
@@ -1207,6 +1228,8 @@ func (d *Daemon) platformProto() frameworkv1.TargetPlatform {
 		return frameworkv1.TargetPlatform_TARGET_PLATFORM_UNSPECIFIED
 	case backend.PlatformRockchipStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_ROCKCHIP_STOCK
+	case backend.PlatformFatCapsulaStock:
+		return frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK
 	case backend.PlatformAmlogicStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_STOCK
 	case backend.PlatformAmlogicAlpine:

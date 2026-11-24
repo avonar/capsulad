@@ -344,6 +344,96 @@ var RK3308Rev4Stock = Profile{
 	VendorProcesses: []string{"sysmon", "voice-agent"},
 }
 
+// RK3308FatStock is the Fat VK Capsula (RK3308 evb-dmic-pdm-v13) on the
+// jailbroken stock Buildroot image. It is deliberately inert: no microphone
+// gate GPIO, no segment display, no Mini ring path. Shared Rockchip audio,
+// sensors and watchdog helpers are reused; vendor IPC is not.
+var RK3308FatStock = Profile{
+	ID:       "rk3308-fat-capsula-stock",
+	Platform: "fat-capsula-stock",
+
+	Model: Model{
+		BoardRevision:      "Capsule-14",
+		ModelFallback:      "Fat Capsula (RK3308, from stock image metadata)",
+		SoC:                "Rockchip RK3308",
+		SoCMatch:           "rk3308",
+		KernelFallback:     "unknown",
+		ImageModelFallback: "Fat Capsula (RK3308, from stock image metadata)",
+	},
+	Serial: Serial{
+		Path:   "/proc/cpuinfo",
+		Fields: []string{"Serial", "Serial Number"},
+	},
+	Audio: Audio{
+		Sink:             "master",
+		Source:           "speex",
+		MicEnableGPIO:    0,
+		PlaybackFormat:   s16le,
+		PlaybackRateHz:   48000,
+		PlaybackChannels: 2,
+		CaptureFormat:    s16le,
+		CaptureRateHz:    16000,
+		CaptureChannels:  1,
+	},
+	LED: LED{
+		TopLEDsPath:       "",
+		MultiCtrlPath:     "",
+		SysfsClassDir:     "/sys/class/leds",
+		DefaultPath:       "",
+		WS2812Channels:    0,
+		WS2812Pixels:      0,
+		MultiCtrlChannels: 0,
+		SegmentDigits:     0,
+		SegmentsPerDigit:  0,
+		Gamma:             2.2,
+	},
+	Input: Input{
+		EventDir:         "/dev/input",
+		EventPrefix:      "event",
+		KeymapCompatible: "gpio-keys",
+	},
+	Watchdog: Watchdog{
+		Path:           "/dev/watchdog",
+		DefaultTimeout: 30 * time.Second,
+		StatusID:       "rockchip.syswatchdog",
+		Nowayout:       false,
+	},
+	Wifi: Wifi{
+		StockConfigPaths: []string{
+			"/etc/wpa_supplicant.conf",
+			"/etc/wpa_supplicant/wpa_supplicant.conf",
+		},
+		StockCtrlDirs:     []string{"/var/run/wpa_supplicant", "/run/wpa_supplicant"},
+		RestoreConfigPath: "/etc/wpa_supplicant.conf",
+		AdoptStock:        true,
+	},
+	Deploy: Deploy{
+		InitScript:          "/etc/init.d/S99btctl.sh",
+		BootHookName:        "S99btctl.sh",
+		StagingReserveBytes: 26 << 20,
+		DataReserveBytes:    8 << 20,
+		ExtractionRatio:     2,
+		BundleMaxFileBytes:  64 << 20,
+		BundleMaxTotalBytes: 128 << 20,
+		BundleMaxEntries:    8192,
+		DataPartitionMiB:    78.5,
+		DaemonBinaryMiB:     40,
+	},
+	Architecture: Architecture{
+		Target:      "aarch64",
+		Accepted:    []string{"aarch64", "arm64"},
+		ABIContains: "linux",
+		MaxGLIBC:    "2.33",
+	},
+	Memory: Memory{
+		PhysicalMiB: 240,
+		HeapLimitMB: 80,
+		GCPercent:   50,
+	},
+	Brightness: RK3308Rev4Stock.Brightness,
+	VendorProcesses: []string{"sysmon", "voice-agent"},
+}
+
 // Simulator is the neutral development profile. It keeps the same display
 // geometry, PCM formats, memory envelope and brightness curve so the simulator
 // renders and mixes like the device, but it has no device paths, no stock

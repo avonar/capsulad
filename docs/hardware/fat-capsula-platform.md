@@ -11,20 +11,37 @@ Proof levels used below: **probe** (kernel/device state), **backend inference**
 (what a future backend would derive), **digital output** (captured stream), and
 **unverified** (electrical/optical/behavior not measured).
 
-## Do not install or deploy on this unit
+## Support status for this unit (jailbroken stock firmware only)
 
-`installer/internal/device/detect.go` (lines 61-70, static code inference, not a
-test) maps any compatible string containing `rockchip` or `rk3308` to the Mini
-`rockchip-stock` profile. That match would include this stock unit. The current
-Rockchip fallback also reintroduces Mini microphone GPIO 21 when
-`MicEnableGPIO <= 0` and may infer a segment display from the AW2013 misc node.
-Therefore:
+Fat Capsula support is scoped to jailbroken stock firmware only. The exact
+device-tree compatible `rockchip,rk3308-evb-dmic-pdm-v13` must be matched
+before the generic `rockchip,rk3308` fallback; otherwise this board would be
+misdetected as Capsula Mini `rockchip-stock`. The Mini fallback also reintroduces
+Mini microphone GPIO 21 when `MicEnableGPIO <= 0` and may infer a segment
+display from the AW2013 misc node, so Fat needs explicit absent-output and
+absent-gate handling (no mic GPIO, no segment display, no `/dev/topleds`).
 
-- Do not run the installer, deploy bundle, boot hook or capsulad on this unit.
-- Do not reuse the Mini profile "as-is" for this board.
-- Before any future support claim, add exact-board rejection/detection and
-  explicit absent-output/absent-gate handling (no mic GPIO, no segment display,
-  no `/dev/topleds`).
+Current state:
+
+- No capsulad binary, app package or `libcapsulad.so` has been loaded or
+  executed on this unit; service start, app launch, audio and LED output remain
+  unverified. Host-side and read-only evidence only.
+- Reconciled limits: the platform does not advertise microphone or LED outputs,
+  so framework privacy blocks supervised microphone capture, assistants and
+  wakeword enrollment despite PulseAudio endpoints. Clock runs headless (no
+  segment provider). Physical mute polarity is not inferred from the active-high
+  GPIO field; with unknown polarity the effective state stays muted for both raw
+  switch positions until verified, blocking capture/wakeword and the visual
+  ring. Audio output remains and is host-tested only. DT logical assertion of
+  `mute` EV_SW code 4 = mute; missing or unknown state fails closed. Marked
+  positions and electrical gating remain unverified. Boards are explicitly
+  refused on wrong stock or missing compatibility.
+- No device writes, uploads, service stops, watchdog opens or credential
+  collection were performed during probing or support work.
+- Capsule-15 is reported by users as nearly identical but is not device-verified;
+  it is hardware-match gated with no guessed variant mapping.
+- No Alpine Linux path exists for Fat Capsula; stock firmware only.
+- No version bump or published release is claimed for this support yet.
 - Reusable pieces are limited to inert profile/shared backend helpers and
   public BlueZ/ALSA/PulseAudio routing conventions; vendor IPC reliance is not
   acceptable.
@@ -56,6 +73,13 @@ been repeated on a Capsule-15. The active Broadcom SDIO device (`02D0:A9BF`)
 corroborates the Capsule-14 identification against the
 [LibreCapsula revision table](https://librecapsula.org/devices/capsula/#модели-и-ревизии).
 
+Capsule-14 and Capsule-15 are both RK3308 units per that third-party listing.
+Capsule-14 uses Broadcom BCM43456 Wi-Fi/BT; Capsule-15 uses Realtek RTL8821CS.
+This distinction supports leaving public BlueZ and WLAN device probes in charge
+rather than hard-coding radio assumptions, and Capsule-15 radio/boot behavior
+must be treated as unverified. The listing supports shared LEDs/HY461x on both
+revisions but does not prove per-unit wiring.
+
 **ABI observations, not loadability.** The unit is aarch64 with glibc 2.33 and the
 same loader as the RK3308 stock profile (`Architecture.MaxGLIBC` 2.33). That makes
 the same ELF ABI class plausible, but no capsulad binary, app package or
@@ -76,6 +100,12 @@ ownership do not make boot, overlay-pivot or detach semantics interchangeable;
 those paths must be validated on this board before reuse. Partitions and mount
 layout match the Mini stock image (`/rom` squashfs, `/data` ext2, overlay on
 `/`).
+
+Live Capsule-14 probes add: `/rom/S99btctl.sh` is an inert stub saying control
+is held by `voice-agent`; `S99sysmon.sh` is the standard wrapper; `S59` disables
+all LED triggers; there is no `S50mic-enable`; `/data` had 81648 KiB available.
+Stock boot handoff must preserve rollback and one watchdog owner and must not
+reuse Mini-only GPIO or IRQ assumptions.
 
 Vendor IPC sockets present: `/tmp/stereoctl.sock`, `/tmp/okcall.sock`,
 `/tmp/telemetry.sock`, plus `/tmp/tgclient` (22 MB). `/tmp/voice-assets` was

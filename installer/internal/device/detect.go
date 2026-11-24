@@ -58,11 +58,28 @@ func Detect(ctx context.Context, dev Device) (Detection, error) {
 
 // MapPlatform is the pure firmware mapping. It refuses an unsupported board
 // rather than guessing a data directory or boot hook.
+func hasExactCompat(compat, token string) bool {
+	for _, f := range strings.Fields(compat) {
+		if f == token {
+			return true
+		}
+	}
+	return false
+}
+
 func MapPlatform(osRelease, compatible string) (Platform, error) {
 	osr := strings.ToLower(osRelease)
 	compat := strings.ToLower(compatible)
+	compat = strings.ReplaceAll(compat, "\x00", " ")
 	alpine := osReleaseField(osr, "id") == "alpine" || strings.Contains(osr, "alpine")
 	switch {
+	case hasExactCompat(compat, "rockchip,rk3308-evb-dmic-pdm-v13") || hasExactCompat(compat, "rk3308-evb-dmic-pdm-v13"):
+		if alpine {
+			return "", fmt.Errorf("device reports a Fat Capsula board running Alpine; only the jailbroken stock image is supported")
+		}
+		return PlatformFatCapsulaStock, nil
+	case strings.Contains(compat, "rk3308-evb-dmic"):
+		return "", fmt.Errorf("unsupported Fat Capsula compatible %q", compatible)
 	case strings.Contains(compat, "rockchip") || strings.Contains(compat, "rk3308"):
 		if alpine {
 			return "", fmt.Errorf("device reports a Rockchip board running Alpine; only the jailbroken stock image is supported on RK3308")
