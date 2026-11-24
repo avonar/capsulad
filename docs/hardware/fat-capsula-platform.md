@@ -41,6 +41,21 @@ Therefore:
 | RAM | 241220 kB | probe |
 | Storage | `/rom` SquashFS 33.5 M (100% full), `/data` ext2 80 M, tmpfs `/tmp` 117.8 M | probe |
 
+**Product revision on stock firmware.** The vendor `devinfo` utility reports
+the product revision in its `PLATFORM` field. The probed unit returned
+`PLATFORM=Capsule-14`. Read only that field over ADB; the full output contains
+other device identifiers:
+
+```sh
+adb -s "$FAT_ADB_SERIAL" shell 'devinfo | grep -xE "PLATFORM=Capsule-(14|15)"'
+```
+
+The `v13` in the device-tree compatible is not the product revision. A missing
+or unrecognized `PLATFORM` value leaves the revision unknown; the probe has not
+been repeated on a Capsule-15. The active Broadcom SDIO device (`02D0:A9BF`)
+corroborates the Capsule-14 identification against the
+[LibreCapsula revision table](https://librecapsula.org/devices/capsula/#модели-и-ревизии).
+
 **ABI observations, not loadability.** The unit is aarch64 with glibc 2.33 and the
 same loader as the RK3308 stock profile (`Architecture.MaxGLIBC` 2.33). That makes
 the same ELF ABI class plausible, but no capsulad binary, app package or
