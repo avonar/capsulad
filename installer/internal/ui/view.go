@@ -496,6 +496,9 @@ func (m *model) viewReview(width int) string {
 	b.WriteString("\n")
 	b.WriteString(selectedStyle.Render("▸ "+m.cat.installAction) + subtitleStyle.Render("   "+m.cat.installActionHint) + "\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)))
+	if m.usbTransport && m.firmware == device.FirmwareStock {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.usbClockNote)) + "\n")
+	}
 	if det.Platform == device.PlatformFatCapsulaStock {
 		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
 	}

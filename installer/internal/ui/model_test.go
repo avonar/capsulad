@@ -899,3 +899,53 @@ func TestUSBDiscoveryErrorCanRetryOrReturnToTransport(t *testing.T) {
 		t.Fatalf("back went to screen %v", m.screen)
 	}
 }
+
+func TestUSBReplacementAfterPreparationStopsBeforeWrites(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "calls")
+	replaced := filepath.Join(dir, "replaced")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "-t 41 get-state") if [ -e "$ADB_REPLACED" ]; then echo 'device not found' >&2; exit 1; fi; echo device ;;
+  "-s same get-state") echo device ;;
+  *) echo unexpected >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	t.Setenv("ADB_REPLACED", replaced)
+	adb, err := device.NewUSBADB(adbPath, "same").BindUSBTransport("41")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := install.New(adb, nil, device.PlatformRockchipStock, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replaced, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(Options{})
+	m.ctx = context.Background()
+	m.inst = inst
+	msg := m.deployCmd()().(opDoneMsg)
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "rediscover") {
+		t.Fatalf("expected actionable reprepare error, got %v", msg.err)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if line != "-t 41 get-state" {
+			t.Fatalf("unexpected command after replacement: %s", calls)
+		}
+	}
+}

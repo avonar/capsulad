@@ -184,6 +184,67 @@ core `release.json` for compatibility with older combined releases.
     temporary USB tunnel is already closed. The summary also includes the
     fingerprint, Wi-Fi state, app results, backup and rollback command.
 
+### Recovering a USB install with an epoch-dated certificate
+
+After the device and identity are checked and you confirm Install, the stock
+USB installer compares the device's UTC clock with the host. If the difference
+exceeds 60 seconds it sets the device clock from the host and reads it back;
+failure stops the install before credentials or the daemon are changed. Ensure
+the host clock is correct. Network ADB and SSH clocks are not changed. This
+sets the running clock, not the timezone or persistent time service; an offline
+device without a working RTC can need correction again after a reboot.
+The installer binds the selected `adb devices -l` transport ID before reading
+the board or identity or making the backup, and keeps that binding through the
+review and pre-launch writes. If the transport disappears, rediscover the
+device and prepare a new review; a replacement with the same serial is not
+used for the previous review. If adb cannot report a transport ID, install
+current Android platform-tools and rediscover. After detached launch the
+installer uses the serial again for the existing reconnect and identity checks.
+
+An earlier failed attempt can already have deployed and started the daemon
+with a certificate generated in 1970. `auth init` keeps an existing certificate,
+so retrying health or reinstalling alone cannot repair it. The installer refuses
+an existing expired or not-yet-valid USB certificate without replacing it or
+changing the password. Certificate renewal changes its fingerprint: previously
+trusted browsers and clients must remove the old trust and import the new
+certificate. Review the existing certificate names and supply any additional
+network IP SANs required by your clients; renewal does not preserve custom SANs
+unless supplied again.
+
+For a Rockchip/Fat Capsula already deployed through USB, connect the same
+device, confirm its serial and board, and run the following **on the host**
+after checking the host's UTC date. Replace `<serial>` and `<hostname>` with
+the selected device's values. Do not run the renewal for a valid certificate
+whose existing trust you want to retain:
+
+```sh
+adb devices -l
+date -u
+adb -s <serial> shell date -u
+adb -s <serial> shell date -u -s @"$(date -u +%s)"
+adb -s <serial> shell date -u
+adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert status
+adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert renew -hostname <hostname>
+adb -s <serial> shell /etc/init.d/S99btctl.sh restart
+```
+
+For Amlogic stock use `/data/local/capsulad/capsulad-cli -data-dir
+/data/local/capsulad` in both certificate commands instead, and restart with
+`adb -s <serial> shell /etc/init.d/S99sysmon.sh restart`. Confirm the detected
+platform before choosing a path; these commands are not for Alpine.
+
+If the installed CLI is absent but the failed install's staging directory still
+exists, use `/tmp/capsulad-installer/capsulad-cli` with the same `-data-dir`
+instead. If neither exists, extract the root `capsulad-cli` from the matching
+device's release bundle on the host, push it to a temporary device path with
+`adb -s <serial> push`, and make it executable with `chmod 755`; use that path
+for `cert status` and `cert renew`. Do not execute the device binary on the host.
+The renewal changes only the certificate/key, not the admin password; the
+service restart is required to load the new certificate. Check the printed
+fingerprint and reimport the new certificate before reconnecting. For an
+installation not yet deployed, renew using the staged CLI and then retry the
+installer; there is no installed service to restart yet.
+
 Every step keeps a running log, and back/retry is available where returning is
 safe. The interface is bilingual: English (UK) and Russian are chosen on the
 first screen. Each screen has a fixed header showing the current step, a body

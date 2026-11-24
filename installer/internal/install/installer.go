@@ -468,6 +468,10 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		}
 		return DeployResult{CredentialsApplied: credentialsApplied}, errors.New(msg)
 	}
+	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+		// Only the deliberately detached deployment may disconnect ADB.
+		adb.AllowReconnect()
+	}
 
 	log, exit, err := i.waitDeploy(ctx)
 	result := DeployResult{
@@ -660,6 +664,90 @@ func (i *Installer) VerifyIdentity(ctx context.Context, expected device.Identity
 		return fmt.Errorf("device identity changed after reconnect (was %q, now %q); refusing to send further credentials", expected.Serial, got.Serial)
 	}
 	i.logf("device identity confirmed: %s", got)
+	return nil
+}
+
+// PrepareUSBInstall runs only after confirmation and identity verification.
+// Network ADB and SSH devices retain their existing clock policy and trust.
+func (i *Installer) PrepareUSBInstall(ctx context.Context) error {
+	adb, ok := i.Dev.(*device.ADB)
+	if !ok || !adb.USB || !i.Platform.Stock() {
+		return nil
+	}
+	return i.prepareUSBInstall(ctx)
+}
+
+func (i *Installer) prepareUSBInstall(ctx context.Context) error {
+	if err := i.prepareClock(ctx); err != nil {
+		return err
+	}
+	return i.checkExistingCertificate(ctx)
+}
+
+func (i *Installer) prepareClock(ctx context.Context) error {
+	const tolerance = 60 * time.Second
+	read := func() (time.Time, error) {
+		res, err := i.run(ctx, device.Command{Args: []string{"date", "-u", "+%s"}, MaxStdout: 128})
+		if err != nil {
+			return time.Time{}, err
+		}
+		seconds, err := strconv.ParseInt(strings.TrimSpace(string(res.Stdout)), 10, 64)
+		if err != nil || seconds < 0 {
+			return time.Time{}, fmt.Errorf("invalid device UTC timestamp %q", strings.TrimSpace(string(res.Stdout)))
+		}
+		return time.Unix(seconds, 0), nil
+	}
+	host := i.now()
+	if host.Year() < 2020 || host.Year() >= 2100 {
+		return fmt.Errorf("host clock is not plausible; correct it before installing")
+	}
+	deviceTime, err := read()
+	if err != nil {
+		return fmt.Errorf("read device clock: %w", err)
+	}
+	skew := host.Sub(deviceTime)
+	if skew >= -tolerance && skew <= tolerance {
+		return nil
+	}
+	i.logf("correcting the USB device UTC clock from the installer host")
+	if _, err := i.run(ctx, device.Command{Args: []string{"date", "-u", "-s", "@" + strconv.FormatInt(host.Unix(), 10)}}); err != nil {
+		return fmt.Errorf("set device clock; installation was not started: %w", err)
+	}
+	deviceTime, err = read()
+	if err != nil {
+		return fmt.Errorf("verify device clock; installation was not started: %w", err)
+	}
+	skew = i.now().Sub(deviceTime)
+	if skew < -tolerance || skew > tolerance {
+		return fmt.Errorf("device clock readback differs from host by %s; installation was not started", skew)
+	}
+	return nil
+}
+
+func (i *Installer) checkExistingCertificate(ctx context.Context) error {
+	certPath := path.Join(i.DataDir, "security", "server.crt")
+	res, err := i.Dev.Run(ctx, device.Command{Args: []string{"test", "-e", certPath}})
+	if err != nil {
+		return fmt.Errorf("check existing certificate: %w", err)
+	}
+	if res.ExitCode == 1 {
+		return nil
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("check existing certificate: exit %d", res.ExitCode)
+	}
+	data, err := i.ReadServerCert(ctx)
+	if err != nil {
+		return err
+	}
+	_, cert, err := certificatePool(data)
+	if err != nil {
+		return fmt.Errorf("existing device certificate is malformed; see installer README certificate recovery before retrying: %w", err)
+	}
+	now := i.now()
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return fmt.Errorf("existing device certificate is not valid at the current time (%s to %s); it was not replaced and the password was not changed. See installer README certificate recovery to renew it explicitly and reimport trust", cert.NotBefore.UTC().Format(time.RFC3339), cert.NotAfter.UTC().Format(time.RFC3339))
+	}
 	return nil
 }
 

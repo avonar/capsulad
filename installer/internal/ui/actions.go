@@ -132,6 +132,7 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 						m.addrInput.SetValue("")
 					}
 					m.usbSerial = ""
+					m.usbTransportID = ""
 					m.usbTransport = false
 				} else {
 					m.usbTransport = true
@@ -194,6 +195,7 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		case "enter":
 			if m.usbIx >= 0 && m.usbIx < len(m.usbDevices) {
 				m.usbSerial = m.usbDevices[m.usbIx].Serial
+				m.usbTransportID = m.usbDevices[m.usbIx].TransportID
 				return true, m.startOp(opPrepare)
 			}
 		case "esc":
@@ -806,6 +808,7 @@ func (m *model) prepareCmd() tea.Cmd {
 	opts := m.opts
 	firmware := m.firmware
 	usbTransport := m.usbTransport && m.firmware == device.FirmwareStock
+	usbTransportID := m.usbTransportID
 	addr := strings.TrimSpace(m.addrInput.Value())
 	if usbTransport {
 		addr = m.usbSerial
@@ -902,8 +905,13 @@ func (m *model) prepareCmd() tea.Cmd {
 		default:
 			var adb *device.ADB
 			if usbTransport {
-				adb = device.NewUSBADB(opts.ADBPath, addr)
-				logf("ADB USB transport %s", addr)
+				bound, err := device.NewUSBADB(opts.ADBPath, addr).BindUSBTransport(usbTransportID)
+				if err != nil {
+					res.err = err
+					return res
+				}
+				adb = bound
+				logf("ADB USB transport %s (transport ID %s)", addr, usbTransportID)
 			} else {
 				adb = device.NewADB(opts.ADBPath, addr)
 				logf("ADB network transport to %s", adb.Addr())
@@ -1028,17 +1036,39 @@ func (m *model) deployCmd() tea.Cmd {
 
 	return func() tea.Msg {
 		res := opDoneMsg{kind: opDeploy}
+		if adb, ok := inst.Dev.(*device.ADB); ok && adb.USB {
+			if !adb.USBTransportBound() {
+				res.err = errors.New("USB session is no longer bound to the reviewed device; go back, rediscover it and prepare a new installation review")
+				return res
+			}
+			if err := adb.Connect(ctx); err != nil {
+				res.err = fmt.Errorf("reviewed USB transport is no longer available; go back, rediscover it and prepare a new installation review: %w", err)
+				return res
+			}
+			detected, err := device.Detect(ctx, adb)
+			if err != nil {
+				res.err = fmt.Errorf("recheck USB board before installation; if disconnected, rediscover the device and prepare a new review: %w", err)
+				return res
+			}
+			if detected.Platform != inst.Platform {
+				res.err = fmt.Errorf("USB board changed before installation: expected %s, got %s", inst.Platform, detected.Platform)
+				return res
+			}
+		}
+		// ADB has no cryptographic transport identity; check before writes.
+		if err := inst.VerifyIdentity(ctx, expectedIdentity); err != nil {
+			res.err = err
+			return res
+		}
+		if err := inst.PrepareUSBInstall(ctx); err != nil {
+			res.err = err
+			return res
+		}
 		if configured && mode == passKeep {
 			if err := inst.VerifyKeptCredentials(ctx); err != nil {
 				res.err = err
 				return res
 			}
-		}
-		// Confirm the peer before sending the admin password; ADB has no
-		// cryptographic transport identity.
-		if err := inst.VerifyIdentity(ctx, expectedIdentity); err != nil {
-			res.err = err
-			return res
 		}
 		// Credentials are created before the detached launch: a fresh daemon
 		// only opens its HTTPS listener when they exist at startup.
@@ -1216,6 +1246,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.usbIx = 0
 		if len(msg.usbDevices) == 1 && msg.usbDevices[0].State == device.ADBConnected {
 			m.usbSerial = msg.usbDevices[0].Serial
+			m.usbTransportID = msg.usbDevices[0].TransportID
 			return m, m.startOp(opPrepare)
 		}
 		for i, d := range m.usbDevices {

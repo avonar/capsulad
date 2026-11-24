@@ -46,7 +46,7 @@ func PinnedTLSConfigForName(certPEM []byte, serverName string) (*tls.Config, err
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: certs, ServerName: serverName}, nil
 }
 
-func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) {
+func certificatePool(certPEM []byte) (*x509.CertPool, *x509.Certificate, error) {
 	pool := x509.NewCertPool()
 	var leaf *x509.Certificate
 	rest := certPEM
@@ -61,7 +61,7 @@ func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) 
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, "", fmt.Errorf("parse server certificate: %w", err)
+			return nil, nil, fmt.Errorf("parse server certificate: %w", err)
 		}
 		pool.AddCert(cert)
 		if leaf == nil {
@@ -69,7 +69,15 @@ func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) 
 		}
 	}
 	if leaf == nil {
-		return nil, "", fmt.Errorf("no PEM certificate in the device's server.crt")
+		return nil, nil, fmt.Errorf("no PEM certificate in the device's server.crt")
+	}
+	return pool, leaf, nil
+}
+
+func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) {
+	pool, leaf, err := certificatePool(certPEM)
+	if err != nil {
+		return nil, "", err
 	}
 	host := hostOnly(address)
 	if err := leaf.VerifyHostname(host); err == nil {

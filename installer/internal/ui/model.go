@@ -166,6 +166,7 @@ type model struct {
 	usbDevices   []device.ADBDevice
 	usbIx        int
 	usbSerial    string
+	usbTransportID string
 	sshUserInput  textinput.Model
 	sshPassInput  textinput.Model
 	sshKeyInput   textinput.Model

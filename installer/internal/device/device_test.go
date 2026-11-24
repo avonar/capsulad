@@ -707,3 +707,53 @@ func TestADBNetworkTransportStillConnectsExplicitAddress(t *testing.T) {
 		t.Fatalf("network adb calls = %q", got)
 	}
 }
+
+func TestUSBTransportBindingRejectsSameSerialReplacement(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "log")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "devices -l") echo 'same device usb:1-1 transport_id:41' ;;
+  "-t 41 get-state") if [ -e "$ADB_REPLACED" ]; then echo 'device not found' >&2; exit 1; fi; echo device ;;
+  "-s same get-state") echo device ;;
+  "-t 41 shell "*) echo 'device not found' >&2; exit 1 ;;
+  "-s same shell "*) echo 'replacement was selected'; exit 0 ;;
+esac
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	replaced := filepath.Join(dir, "replaced")
+	t.Setenv("ADB_REPLACED", replaced)
+	ctx := context.Background()
+	devices, err := ListADBDevices(ctx, adbPath)
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("discovery = %v, %v", devices, err)
+	}
+	bound, err := NewUSBADB(adbPath, "same").BindUSBTransport(devices[0].TransportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bound.Connect(ctx); err != nil {
+		t.Fatalf("preparation transport: %v", err)
+	}
+	if err := os.WriteFile(replaced, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bound.Connect(ctx); err == nil {
+		t.Fatal("confirmation must reject replacement with the same serial")
+	}
+	if _, err := bound.Run(ctx, Command{Args: []string{"date", "-u", "-s", "@1795564800"}}); err == nil {
+		t.Fatal("disconnected transport must fail, not select its replacement")
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "-t 41 shell ") || strings.Contains(string(log), "-s same shell ") {
+		t.Fatalf("unexpected adb calls: %s", log)
+	}
+}

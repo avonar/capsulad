@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,12 @@ type fakeDevice struct {
 	settingsFail   map[string]bool
 	serial         string
 	addr           string
+	clock          int64
+	clockSetExit   int
+	clockReadExit  int
+	clockReads     int
+	clockReadFailAt int
+	clockNoSet     bool
 }
 
 func newFakeDevice(t *testing.T, certPEM []byte) *fakeDevice {
@@ -109,6 +116,26 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 	}
 
 	switch cmd.Args[0] {
+	case "date":
+		if len(cmd.Args) == 3 {
+			f.clockReads++
+			if f.clockReadFailAt == f.clockReads {
+				return device.Result{ExitCode: 1}, nil
+			}
+			return device.Result{ExitCode: f.clockReadExit, Stdout: []byte(strconv.FormatInt(f.clock, 10) + "\n")}, nil
+		}
+		if f.clockSetExit != 0 {
+			return device.Result{ExitCode: f.clockSetExit}, nil
+		}
+		if !f.clockNoSet {
+			f.clock, _ = strconv.ParseInt(strings.TrimPrefix(cmd.Args[3], "@"), 10, 64)
+		}
+		return device.Result{}, nil
+	case "test":
+		if len(f.certPEM) == 0 {
+			return device.Result{ExitCode: 1}, nil
+		}
+		return device.Result{}, nil
 	case "cat":
 		p := cmd.Args[1]
 		switch {
@@ -917,5 +944,117 @@ func TestFakeFlowIdentityUnavailable(t *testing.T) {
 	}
 	if err := fx.inst.VerifyIdentity(context.Background(), id); err != nil {
 		t.Fatalf("unavailable identity should only warn: %v", err)
+	}
+}
+
+func TestUSBClockBootstrap(t *testing.T) {
+	host := time.Unix(1795564800, 0)
+	for _, tc := range []struct {
+		name string
+		clock int64
+		setExit, readExit int
+		noSet, wantSet, wantError bool
+	}{
+		{"epoch", 0, 0, 0, false, true, false},
+		{"within tolerance", host.Unix()-60, 0, 0, false, false, false},
+		{"set fails", 0, 1, 0, false, true, true},
+		{"read fails", 0, 0, 1, false, false, true},
+		{"readback differs", 0, 0, 0, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := newFakeDevice(t, nil)
+			dev.clock, dev.clockSetExit, dev.clockReadExit, dev.clockNoSet = tc.clock, tc.setExit, tc.readExit, tc.noSet
+			inst := &Installer{Dev: dev, Now: func() time.Time { return host }}
+			err := inst.prepareClock(context.Background())
+			if (err != nil) != tc.wantError {
+				t.Fatalf("prepareClock error = %v", err)
+			}
+			set := false
+			for _, call := range dev.calls {
+				if len(call.Args) == 4 && call.Args[0] == "date" {
+					set = true
+					if call.Args[3] != "@1795564800" {
+						t.Fatalf("date set = %v", call.Args)
+					}
+				}
+			}
+			if set != tc.wantSet {
+				t.Fatalf("clock set = %v, want %v", set, tc.wantSet)
+			}
+		})
+	}
+}
+
+func TestExistingCertificateValidityDoesNotChangeCredentials(t *testing.T) {
+	cert := selfSignedCert(t)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	for _, tc := range []struct {
+		name string
+		now time.Time
+		wantError bool
+	}{
+		{"valid", cert.Leaf.NotBefore.Add(time.Minute), false},
+		{"expired", cert.Leaf.NotAfter.Add(time.Second), true},
+		{"not yet valid", cert.Leaf.NotBefore.Add(-time.Second), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := newFakeDevice(t, certPEM)
+			inst := &Installer{Dev: dev, DataDir: "/data/capsdemo", Now: func() time.Time { return tc.now }}
+			err := inst.checkExistingCertificate(context.Background())
+			if (err != nil) != tc.wantError {
+				t.Fatalf("certificate check error = %v", err)
+			}
+			for _, call := range dev.calls {
+				if strings.HasSuffix(call.Args[0], "capsulad-cli") {
+					t.Fatalf("certificate check changed credentials: %v", call.Args)
+				}
+			}
+		})
+	}
+	t.Run("non-certificate PEM before leaf", func(t *testing.T) {
+		prefix := pem.EncodeToMemory(&pem.Block{Type: "OTHER", Bytes: []byte("ignored")})
+		dev := newFakeDevice(t, append(prefix, certPEM...))
+		inst := &Installer{Dev: dev, DataDir: "/data/capsdemo", Now: func() time.Time { return cert.Leaf.NotBefore.Add(time.Minute) }}
+		if err := inst.checkExistingCertificate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestClockPreparationPrecedesCredentialsAndLaunch(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.certPEM = nil
+	fx.inst.Now = func() time.Time { return time.Unix(1795564800, 0) }
+	ctx := context.Background()
+	if err := fx.inst.prepareUSBInstall(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := fx.inst.Deploy(ctx, false, func(ctx context.Context) error {
+		return fx.inst.ApplyPassword(ctx, "valid-password-123", "capsula-mini", "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOrder(t, fx.dev.calls, []wantCall{
+		{"read clock", func(c recordedCall) bool { return strings.Join(c.Args, " ") == "date -u +%s" }},
+		{"set clock", func(c recordedCall) bool { return strings.Join(c.Args, " ") == "date -u -s @1795564800" }},
+		{"verify clock", func(c recordedCall) bool { return strings.Join(c.Args, " ") == "date -u +%s" }},
+		{"check certificate", func(c recordedCall) bool { return firstArgIs(c, "test") }},
+		{"auth init", func(c recordedCall) bool { return cliHas(c, "auth", "init") }},
+		{"launch", func(c recordedCall) bool { return firstArgIs(c, "start-stop-daemon") }},
+	})
+}
+
+func TestClockReadbackFailureStopsPreparation(t *testing.T) {
+	dev := newFakeDevice(t, nil)
+	dev.clockReadFailAt = 2
+	inst := &Installer{Dev: dev, Now: func() time.Time { return time.Unix(1795564800, 0) }}
+	if err := inst.prepareUSBInstall(context.Background()); err == nil {
+		t.Fatal("expected readback failure")
+	}
+	for _, call := range dev.calls {
+		if call.Args[0] != "date" {
+			t.Fatalf("continued after failed clock readback: %v", call.Args)
+		}
 	}
 }

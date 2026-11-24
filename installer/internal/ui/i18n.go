@@ -144,6 +144,7 @@ type catalog struct {
 	installAction         string
 	installActionHint     string
 	deployDetachedNote    string
+	usbClockNote          string
 
 	// Working state.
 	opPrepare        string
@@ -422,6 +423,7 @@ var enCatalog = catalog{
 	installAction:         "Install capsulad",
 	installActionHint:     "press enter",
 	deployDetachedNote:    "Deploy is detached: ADB/SSH drops while the daemon stops, then reconnects.",
+	usbClockNote:          "For USB, a device clock over 60 seconds out will be set from this computer. An invalid existing certificate is never replaced automatically; follow the recovery instructions and reimport it.",
 
 	opPrepare:        "Connecting to the device and preparing the installation",
 	opDiscoverUSB:     "Discovering USB ADB devices",
@@ -700,6 +702,7 @@ var ruCatalog = catalog{
 	installAction:         "Установить capsulad",
 	installActionHint:     "нажмите enter",
 	deployDetachedNote:    "Развёртывание выполняется отдельно: ADB/SSH отключится, пока демон перезапускается, затем подключение восстановится.",
+	usbClockNote:          "При подключении по USB часы устройства с отклонением более 60 секунд будут установлены по часам компьютера. Недействительный сертификат не заменяется автоматически: следуйте инструкции восстановления и импортируйте новый сертификат.",
 
 	opPrepare:        "Подключение к устройству и подготовка установки",
 	opDiscoverUSB:     "Поиск USB-устройств ADB",

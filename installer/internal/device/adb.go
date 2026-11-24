@@ -34,6 +34,7 @@ type ADB struct {
 	Log      func(string, ...any)
 	Interval time.Duration
 	execOut  *bool
+	transportID string
 }
 
 // NewADB returns a network ADB transport. An empty path resolves adb from PATH.
@@ -65,6 +66,7 @@ type ADBDevice struct {
 	Serial string
 	State  ADBState
 	USB    bool
+	TransportID string
 }
 
 // ListADBDevices reads attached transports without connecting to any device.
@@ -103,7 +105,9 @@ func ParseADBDevices(out string) []ADBDevice {
 		for _, field := range fields[2:] {
 			if strings.HasPrefix(field, "usb:") {
 				row.USB = true
-				break
+			}
+			if strings.HasPrefix(field, "transport_id:") {
+				row.TransportID = strings.TrimPrefix(field, "transport_id:")
 			}
 		}
 		if row.USB {
@@ -111,6 +115,41 @@ func ParseADBDevices(out string) []ADBDevice {
 		}
 	}
 	return devices
+}
+
+// BindUSBTransport pins a copy to the ID from the user's USB discovery result.
+// A disconnected transport cannot select a replacement with the same serial.
+func (a *ADB) BindUSBTransport(id string) (*ADB, error) {
+	if !a.USB {
+		return nil, errors.New("cannot bind a non-USB adb transport")
+	}
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil || n == 0 {
+		return nil, fmt.Errorf("USB device %s has no valid adb transport ID; install current Android platform-tools and rediscover the device", a.Address)
+	}
+	bound := *a
+	bound.transportID = id
+	bound.execOut = nil
+	return &bound, nil
+}
+
+// USBTransportBound reports whether preparation is still tied to its original
+// transport; an unbound session needs a fresh discovery and review.
+func (a *ADB) USBTransportBound() bool {
+	return a.USB && a.transportID != ""
+}
+
+// AllowReconnect releases the temporary transport binding after detached launch.
+func (a *ADB) AllowReconnect() {
+	a.transportID = ""
+	a.execOut = nil
+}
+
+func (a *ADB) selectTransport(args []string) []string {
+	if a.transportID != "" && len(args) >= 2 && args[0] == "-s" && args[1] == a.Address {
+		args[0], args[1] = "-t", a.transportID
+	}
+	return args
 }
 
 // ForwardArgs creates a host-side TCP forward for the selected device only.
@@ -431,6 +470,7 @@ func (a *ADB) Push(ctx context.Context, local, remote string) error {
 }
 
 func (a *ADB) exec(ctx context.Context, args []string) (string, error) {
+	args = a.selectTransport(args)
 	cctx, cancel := context.WithTimeout(ctx, a.timeout())
 	defer cancel()
 	out := &limitedBuffer{limit: MaxTextRead}
@@ -452,6 +492,7 @@ func (a *ADB) exec(ctx context.Context, args []string) (string, error) {
 }
 
 func (a *ADB) run(ctx context.Context, args []string, cmd Command) (Result, error) {
+	args = a.selectTransport(args)
 	c := exec.CommandContext(ctx, a.Path, args...)
 	if len(cmd.Stdin) > 0 {
 		c.Stdin = bytes.NewReader(cmd.Stdin)
