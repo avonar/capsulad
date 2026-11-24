@@ -320,9 +320,9 @@ func (m *model) viewDevice() string {
 	b.WriteString(m.firstRow(0, m.lang == langEN, m.cat.langEnglish, "") + "\n")
 	b.WriteString(m.firstRow(1, m.lang == langRU, m.cat.langRussian, "") + "\n\n")
 	b.WriteString(labelStyle.Render(m.cat.deviceLabel) + "\n")
-	b.WriteString(m.firstRow(2, false, m.cat.deviceOriginal, m.cat.notSupported) + "\n")
+	b.WriteString(m.firstRow(2, m.fatCapsula, m.cat.deviceOriginal, m.cat.supported) + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.originalNote, 4)) + "\n\n")
-	b.WriteString(m.firstRow(3, true, m.cat.deviceMini, m.cat.supported) + "\n")
+	b.WriteString(m.firstRow(3, !m.fatCapsula, m.cat.deviceMini, m.cat.supported) + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.miniNote, 4)) + "\n\n")
 	return b.String()
 }
@@ -332,8 +332,13 @@ func (m *model) viewFirmware() string {
 	b.WriteString(titleStyle.Render(m.cat.firmwareHeading) + "\n\n")
 	b.WriteString(radio(m.firmwareIx == 0, m.cat.firmwareStock, "") + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareStockNote, 4)) + "\n\n")
-	b.WriteString(radio(m.firmwareIx == 1, m.cat.firmwareAlpine, "") + "\n")
-	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 4)) + "\n\n")
+	if !m.fatCapsula {
+		b.WriteString(radio(m.firmwareIx == 1, m.cat.firmwareAlpine, "") + "\n")
+		b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 4)) + "\n\n")
+	}
+	if m.fatCapsula {
+		b.WriteString(warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
+	}
 	return b.String()
 }
 
@@ -451,6 +456,9 @@ func (m *model) viewReview(width int) string {
 	b.WriteString("\n")
 	b.WriteString(selectedStyle.Render("▸ "+m.cat.installAction) + subtitleStyle.Render("   "+m.cat.installActionHint) + "\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)))
+	if det.Platform == device.PlatformFatCapsulaStock {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
+	}
 	return b.String()
 }
 

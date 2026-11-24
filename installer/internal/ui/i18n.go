@@ -61,10 +61,9 @@ type catalog struct {
 	deviceOriginal           string
 	deviceMini               string
 	supported                string
-	notSupported             string
 	originalNote             string
 	miniNote                 string
-	statusCapsulaUnsupported string
+	fatLimitations           string
 
 	// Step 2.
 	firmwareHeading    string
@@ -328,13 +327,12 @@ var enCatalog = catalog{
 	langEnglish:              "English (UK)",
 	langRussian:              "Русский",
 	deviceLabel:              "Device",
-	deviceOriginal:           "Capsula (fat)",
+	deviceOriginal:           "Capsula (Fat Capsula)",
 	deviceMini:               "Capsula Mini",
-	supported:                "soon",
-	notSupported:             "not supported",
-	originalNote:             "For now capsulad does not support the fat Capsula.",
+	supported:                "supported",
+	originalNote:             "Jailbroken stock firmware only. The currently published core release has no Fat Capsula bundle; installation needs an offline tree containing the matching bundle.",
 	miniNote:                 "Jailbroken Rockchip or Amlogic with Alpine Linux or stock software.",
-	statusCapsulaUnsupported: "The original Capsula is not supported by capsulad.",
+	fatLimitations:            "Known limitations: LED-ring output and microphone capture are unsupported; LED, mute and control mappings are unverified.",
 
 	firmwareHeading:    "What software is your device running?",
 	firmwareStock:      "Jailbroken stock (capsula-jb)",
@@ -542,9 +540,10 @@ var enCatalog = catalog{
 	errSSIDControl:          "SSID contains a control character",
 
 	platformLabels: map[device.Platform]string{
-		device.PlatformRockchipStock: "Jailbroken stock (Rockchip RK3308)",
-		device.PlatformAmlogicStock:  "Jailbroken stock (Amlogic A113X)",
-		device.PlatformAmlogicAlpine: "Alpine Linux (Amlogic A113X)",
+		device.PlatformRockchipStock:   "Jailbroken stock (Rockchip RK3308)",
+		device.PlatformFatCapsulaStock: "Jailbroken stock (Fat Capsula RK3308)",
+		device.PlatformAmlogicStock:    "Jailbroken stock (Amlogic A113X)",
+		device.PlatformAmlogicAlpine:   "Alpine Linux (Amlogic A113X)",
 	},
 }
 
@@ -591,13 +590,13 @@ var ruCatalog = catalog{
 	langEnglish:              "English (UK)",
 	langRussian:              "Русский",
 	deviceLabel:              "Устройство",
-	deviceOriginal:           "Капсула (большая)",
+	deviceOriginal:           "Капсула (Fat Capsula)",
 	deviceMini:               "Капсула Мини",
+
 	supported:                "поддерживается",
-	notSupported:             "скоро",
-	originalNote:             "На данный момент capsulad не поддерживает большую Капсулу.",
-	miniNote:                 "Прошитая Rockchip или Amlogic с Alpine Linux или стоковой прошивкой.",
-	statusCapsulaUnsupported: "Оригинальная Capsula не поддерживается capsulad.",
+	originalNote:             "Только взломанная стоковая прошивка. В опубликованном основном релизе сейчас нет пакета Fat Capsula; используйте офлайн-каталог с подходящим пакетом.",
+	miniNote:                 "Взломанные Rockchip или Amlogic с Alpine Linux либо стоковой прошивкой.",
+	fatLimitations:            "Известные ограничения: вывод на световое кольцо и захват микрофона не поддерживаются; соответствия LED, mute и кнопок не проверены.",
 
 	firmwareHeading:    "Какая прошивка сейчас на вашем устройстве?",
 	firmwareStock:      "Взломанная стоковая (capsula-jb)",
@@ -806,6 +805,7 @@ var ruCatalog = catalog{
 
 	platformLabels: map[device.Platform]string{
 		device.PlatformRockchipStock: "Взломанная заводская (Rockchip RK3308)",
+		device.PlatformFatCapsulaStock: "Взломанная заводская (Fat Capsula RK3308)",
 		device.PlatformAmlogicStock:  "Взломанная заводская (Amlogic A113X)",
 		device.PlatformAmlogicAlpine: "Alpine Linux (Amlogic A113X)",
 	},

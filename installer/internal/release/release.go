@@ -1,6 +1,6 @@
-// Package release describes, discovers, downloads and stages Capsula Mini
-// release artifacts: one deployment bundle and a set of app archives per
-// firmware platform.
+// Package release describes, discovers, downloads and stages Capsula release
+// artifacts: one deployment bundle and a set of app archives per firmware
+// platform.
 //
 // A release is a JSON manifest plus files addressed relative to it. The same
 // manifest shape is produced by cmd/stage-release, served by GitHub Releases

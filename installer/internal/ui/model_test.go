@@ -1,8 +1,12 @@
 package ui
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,33 +15,110 @@ import (
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
+	"capsulad/installer/internal/release"
 )
 
-func TestNavigationAndDisabledCapsula(t *testing.T) {
+func TestFatCapsulaSelectionRouteAndMiniFirmware(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 
-	// The original Capsula is refused with a reason, not silently skipped.
 	m.firstIx = 2
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenDevice {
-		t.Fatalf("Capsula should stay on the device screen, got %v", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	if !strings.Contains(m.status, "not supported") {
-		t.Fatalf("status = %q", m.status)
+	firmwareView := m.View()
+	if !strings.Contains(firmwareView, m.cat.firmwareStock) || strings.Contains(firmwareView, m.cat.firmwareAlpine) {
+		t.Fatalf("Fat firmware choices must be stock-only: %q", firmwareView)
+	}
+	if !strings.Contains(firmwareView, "microphone") || !strings.Contains(firmwareView, "ring") {
+		t.Fatalf("Fat limitations must be shown before install: %q", firmwareView)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 0 {
+		t.Fatalf("Fat firmware cursor = %d, want stock only", m.firmwareIx)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
+		t.Fatalf("Fat firmware selection: screen=%v firmware=%v", m.screen, m.firmware)
+	}
+	if !strings.Contains(m.View(), "<address>:5555") {
+		t.Fatal("Fat Capsula should use the stock ADB address path")
 	}
 
+	m.setLanguage(langRU)
+	if !strings.Contains(m.View(), "Адрес устройства") {
+		t.Fatal("Russian address translation was not applied")
+	}
+	m.screen = screenDevice
+	m.firstIx = 2
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("Russian Fat Capsula route: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	}
+	if !strings.Contains(m.View(), "Известные ограничения") || !strings.Contains(m.View(), "микрофона") {
+		t.Fatalf("Russian Fat limitations are missing: %q", m.View())
+	}
+	m.screen = screenDevice
 	m.firstIx = 3
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware {
-		t.Fatalf("screen = %v, want firmware", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || m.fatCapsula {
+		t.Fatalf("select Mini: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	m.firmwareIx = 1
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress {
-		t.Fatalf("screen = %v, want address", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 1 {
+		t.Fatalf("Mini firmware cursor = %d, want Alpine option", m.firmwareIx)
 	}
-	if m.firmware != device.FirmwareAlpine {
-		t.Fatalf("firmware = %v", m.firmware)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareAlpine {
+		t.Fatalf("Mini Alpine route: screen=%v firmware=%v", m.screen, m.firmware)
 	}
 }
+
+func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
+	m := newModel(Options{ConfigDir: t.TempDir()})
+	m.width, m.height = 100, 40
+	m.firstIx = 2
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
+		t.Fatalf("select Fat stock: screen=%v firmware=%v", m.screen, m.firmware)
+	}
+	inst, err := install.New(noopDevice{}, nil, device.PlatformFatCapsulaStock, m.opts.ConfigDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := install.SpaceCheck{AvailableBytes: 1 << 30, RequiredBytes: 8 << 20, OK: true}
+	if _, _ = m.Update(opDoneMsg{
+		kind: opPrepare, inst: inst, space: &space,
+		det:      device.Detection{Platform: device.PlatformFatCapsulaStock, Arch: "aarch64"},
+		auth:     install.AuthState{Configured: false, Known: true},
+		host:     "capsula-fat",
+		identity: device.Identity{Serial: "FAT12345", Hostname: "capsula-fat"},
+	}); m.screen != screenConfirm {
+		t.Fatalf("prepare -> %v, want options", m.screen)
+	}
+	m.formIx = len(m.formRows()) - 1
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
+		t.Fatalf("continue -> %v, want installation summary", m.screen)
+	}
+	view := m.View()
+	if !strings.Contains(view, "Fat Capsula") || !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
+		t.Fatalf("Fat limitations missing before install: %q", view)
+	}
+}
+func TestFatCapsulaRequiresARealReleaseBundle(t *testing.T) {
+	manifest := &release.Manifest{
+		Firmwares: map[string]release.Platform{
+			"rockchip-stock": {},
+		},
+	}
+	if err := requireFatCapsulaBundle(true, manifest); err == nil {
+		t.Fatal("Fat Capsula must not proceed when the selected release has no bundle")
+	}
+	manifest.Firmwares[string(device.PlatformFatCapsulaStock)] = release.Platform{}
+	if err := requireFatCapsulaBundle(true, manifest); err != nil {
+		t.Fatalf("Fat Capsula bundle in manifest rejected: %v", err)
+	}
+	if err := requireFatCapsulaBundle(false, manifest); err != nil {
+		t.Fatalf("Mini route should not require a Fat Capsula bundle: %v", err)
+	}
+}
+
 
 func TestCustomPasswordEditing(t *testing.T) {
 	m := newModel(Options{})
@@ -116,6 +197,78 @@ func (noopDevice) Push(context.Context, string, string) error { return nil }
 func (noopDevice) Addr() string                               { return "192.168.1.20:5555" }
 func (noopDevice) Kind() string                               { return "adb" }
 func (noopDevice) Close() error                               { return nil }
+
+type uiReleaseProvider struct {
+	bundle release.Artifact
+}
+
+func (p *uiReleaseProvider) Version() string { return "test" }
+func (p *uiReleaseProvider) Bundle(context.Context, string) (release.Artifact, error) {
+	return p.bundle, nil
+}
+func (p *uiReleaseProvider) App(context.Context, string, string) (release.Artifact, error) {
+	return release.Artifact{}, errors.New("unexpected app fetch")
+}
+func (p *uiReleaseProvider) Apps(string) ([]release.AppRef, error) { return nil, nil }
+
+type stockPreflightDevice struct{ noopDevice }
+
+func (stockPreflightDevice) Run(_ context.Context, cmd device.Command) (device.Result, error) {
+	if len(cmd.Args) > 0 && cmd.Args[0] == "df" {
+		return device.Result{Stdout: []byte("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/data 1000000 100 900000 1% /data\n")}, nil
+	}
+	return device.Result{}, nil
+}
+
+func TestMissingOptionalAppsManifestFallsBackToCoreProviderForStockPreflight(t *testing.T) {
+	bundlePath := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	file, err := os.Create(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(file)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "capsulad", Typeflag: tar.TypeReg, Mode: 0o755, Size: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("daemon")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	core := &uiReleaseProvider{bundle: release.Artifact{Path: bundlePath}}
+	appsErr := errors.New("optional app manifest unavailable")
+	provider, err := selectAppProvider(core, nil, appsErr, false)
+	if err != nil {
+		t.Fatalf("optional app manifest error: %v", err)
+	}
+	if provider != core {
+		t.Fatal("missing optional app manifest should retain the core provider")
+	}
+	if got, err := selectAppProvider(core, nil, appsErr, true); err != appsErr || got != nil {
+		t.Fatalf("explicit app channel error = (%v, %v), want (nil, original error)", got, err)
+	}
+
+	inst, err := install.New(stockPreflightDevice{}, provider, device.PlatformRockchipStock, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	space, err := inst.PreflightStock(context.Background())
+	if err != nil {
+		t.Fatalf("stock preflight with core provider fallback: %v", err)
+	}
+	if !space.OK || space.StagedDaemon != 6 {
+		t.Fatalf("stock preflight = %+v", space)
+	}
+}
 
 func TestOpDoneTransitions(t *testing.T) {
 	m := newModel(Options{ConfigDir: t.TempDir()})

@@ -166,9 +166,9 @@ type model struct {
 	wifiSSIDInput textinput.Model
 	wifiPassInput textinput.Model
 	marusiaToken  textinput.Model
-
-	firmware   device.Firmware
-	firmwareIx int
+	firmware       device.Firmware
+	firmwareIx     int
+	fatCapsula      bool
 
 	inst             *install.Installer
 	det              device.Detection

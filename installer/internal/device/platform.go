@@ -13,6 +13,14 @@ const (
 	PlatformFatCapsulaStock Platform = "fat-capsula-stock"
 )
 
+// Product is the enclosure selected by the user before firmware discovery.
+type Product string
+
+const (
+	ProductMini       Product = "mini"
+	ProductFatCapsula Product = "fat-capsula"
+)
+
 // Firmware is the user-facing firmware choice; the board is discovered.
 type Firmware string
 
@@ -20,6 +28,24 @@ const (
 	FirmwareStock  Firmware = "stock"
 	FirmwareAlpine Firmware = "alpine"
 )
+
+// CheckProduct refuses a detected board that does not match the product the
+// user selected. Fat Capsula is supported only by its exact mapped platform.
+func CheckProduct(selected Product, detected Platform) error {
+	switch selected {
+	case ProductMini:
+		if !detected.Valid() || detected == PlatformFatCapsulaStock {
+			return fmt.Errorf("you selected Capsula Mini, but the device reports %s (%s); go back and choose the matching product", detected.Label(), detected)
+		}
+	case ProductFatCapsula:
+		if detected != PlatformFatCapsulaStock {
+			return fmt.Errorf("you selected Fat Capsula, but the device reports %s (%s); go back and choose the matching product", detected.Label(), detected)
+		}
+	default:
+		return fmt.Errorf("unknown product selection %q", selected)
+	}
+	return nil
+}
 
 // DataDir is the framework data directory for this platform.
 func (p Platform) DataDir() string {

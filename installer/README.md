@@ -1,11 +1,11 @@
 # capsulad-installer
 
 `capsulad-installer` is the cross-platform (macOS, Linux, Windows) terminal
-installer for a Capsula Mini. It talks to the device over ADB on the jailbroken
-stock images and over SSH on Alpine Linux, discovers the firmware rather than
-trusting a menu choice, backs up the vendor userspace before changing anything,
-deploys the release bundle detached, configures Wi-Fi and the administrator
-password, and installs the first-party apps you select.
+installer for a Capsula Mini or the original Fat Capsula. It talks to the device
+over ADB on jailbroken stock images and over SSH on Alpine Linux, discovers
+firmware rather than trusting a menu choice, backs up the vendor userspace
+before changing anything, deploys the release bundle detached, configures Wi-Fi
+and the administrator password, and installs the first-party apps you select.
 
 The installer is its own Go module (`capsulad/installer`, Go 1.22). It never
 changes the device-side build outputs in the root module.
@@ -20,10 +20,10 @@ changes the device-side build outputs in the root module.
 | Network access to GitHub Releases, or an offline release tree | obtaining artifacts |
 | The deployer's 8 MiB data-partition reserve plus any daemon growth | the deployment; the installer reports the exact floor before starting |
 
-The Capsula Mini must be reachable on the same network as the computer running
-the installer. On stock, the device asks you to allow USB/network debugging; the
-installer waits for that prompt. On Alpine, the first SSH connection shows a
-SHA-256 host-key fingerprint and asks you to trust it.
+The selected Capsula must be reachable on the same network as the computer
+running the installer. On stock, the device asks you to allow USB/network
+debugging; the installer waits for that prompt. On Alpine, the first SSH
+connection shows a SHA-256 host-key fingerprint and asks you to trust it.
 
 ## Build and run
 
@@ -69,11 +69,18 @@ core `release.json` for compatibility with older combined releases.
 ## What the interface does
 
 1. **Language and device** — the first screen selects English (UK) or Russian
-   and switches the whole interface immediately. Capsula Mini is offered; the
-   original Capsula is disabled with the reason that no maintained firmware
-   image exists.
-2. **Firmware** — *Jailbroken stock (capsula-jb)* over ADB, or *Alpine Linux*
-   over SSH. The board (Rockchip or Amlogic) is discovered, not chosen.
+   and switches the whole interface immediately. It offers Capsula Mini and the
+   original Fat Capsula. Fat Capsula is supported only on jailbroken stock
+   firmware. The latest published core release has no Fat Capsula bundle, so a
+   matching bundle must currently be supplied in an offline release tree; the
+   installer does not invent or substitute firmware packages.
+2. **Firmware** — Capsula Mini can use *Jailbroken stock (capsula-jb)* over ADB,
+   or *Alpine Linux* over SSH. Fat Capsula offers stock over ADB only. The
+   board is discovered, not chosen, and is checked against the selected product
+   before identity reads or any backup/deployment operation. Fat Capsula's
+   LED-ring output and microphone capture are unsupported; LED, mute and control
+   mappings are unverified. These limitations appear in the firmware screen and
+   installation summary before the install action.
 3. **Address** — ADB connects to `<address>:5555`; SSH defaults to `root` and
    accepts a hidden password, a private key, or both.
 4. **Identity** — the installer reads `/proc/device-tree/serial-number`, then
@@ -86,9 +93,9 @@ core `release.json` for compatibility with older combined releases.
 5. **Discovery and backup** — after connecting, the installer reads
    `/etc/os-release`, `/proc/device-tree/compatible` and `uname -m`, maps them to
    `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`, and refuses a
-   contradiction with the firmware you chose. Fat Capsula requires the exact compatible
-   `rockchip,rk3308-evb-dmic-pdm-v13` before the generic `rockchip,rk3308`; it is jailbroken
-   stock firmware only (no Alpine path) and is not yet part of a published release.
+   contradiction with the selected firmware or product before backup. Fat Capsula requires
+   the exact compatible `rockchip,rk3308-evb-dmic-pdm-v13` before the generic
+   `rockchip,rk3308`; it is jailbroken stock firmware only (no Alpine path).
    * Stock: the vendor userspace is streamed to the host as tar before any
      change and gzipped on the host, so the stored backup is `.tar.gz`. The
      archive holds `/data` (excluding `/data/lost+found`, `/data/capsdemo`, and
@@ -249,8 +256,8 @@ musl__org.capsulad.simon-1.1.0.tar.gz
 ```
 
 Every `path` is relative to its channel root, uses forward slashes and may not
-escape it. `firmwares` may carry any subset of the three platform keys. Both
-manifests reject an unknown schema, an empty version, duplicate app IDs,
+escape it. `firmwares` may carry any subset of the four known platform keys.
+Both manifests reject an unknown schema, an empty version, duplicate app IDs,
 malformed hashes and unsafe paths before fetching anything. The app archive is
 downloaded only after the core bundle; a missing app channel falls back to the
 core manifest's app list for compatibility.

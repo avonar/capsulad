@@ -91,10 +91,11 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 				m.setLanguage(langEN)
 			case 1:
 				m.setLanguage(langRU)
-			case 2:
-				m.status = m.cat.statusCapsulaUnsupported
-			case 3:
+			case 2, 3:
+				m.fatCapsula = m.firstIx == 2
+				m.firmwareIx = 0
 				m.screen = screenFirmware
+				m.status = ""
 			}
 		case "esc", "q":
 			return true, tea.Quit
@@ -106,10 +107,12 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		case "up", "k":
 			m.firmwareIx = 0
 		case "down", "j":
-			m.firmwareIx = 1
+			if !m.fatCapsula {
+				m.firmwareIx = 1
+			}
 		case "enter":
 			m.firmware = device.FirmwareStock
-			if m.firmwareIx == 1 {
+			if !m.fatCapsula && m.firmwareIx == 1 {
 				m.firmware = device.FirmwareAlpine
 			}
 			m.screen = screenAddress
@@ -714,6 +717,29 @@ func (m *model) opLabel(kind opKind) string {
 	return m.cat.opWorking
 }
 
+func selectAppProvider(core release.Provider, apps release.AppsProvider, appsErr error, explicit bool) (release.Provider, error) {
+	if appsErr != nil {
+		if explicit {
+			return nil, appsErr
+		}
+		return core, nil
+	}
+	return release.NewCombinedProvider(core, apps), nil
+}
+
+func requireFatCapsulaBundle(selected bool, manifest *release.Manifest) error {
+	if !selected {
+		return nil
+	}
+	if manifest == nil {
+		return errors.New("Fat Capsula requires a release manifest with a fat-capsula-stock bundle")
+	}
+	if _, ok := manifest.Firmwares[string(device.PlatformFatCapsulaStock)]; !ok {
+		return errors.New("the selected release has no Fat Capsula bundle; use an offline release tree that includes fat-capsula-stock")
+	}
+	return nil
+}
+
 func (m *model) prepareCmd() tea.Cmd {
 	opts := m.opts
 	firmware := m.firmware
@@ -721,6 +747,7 @@ func (m *model) prepareCmd() tea.Cmd {
 	user := m.sshUserInput.Value()
 	pass := m.sshPassInput.Value()
 	key := strings.TrimSpace(m.sshKeyInput.Value())
+	fatCapsula := m.fatCapsula
 	ctx := m.ctx
 	logf := m.logFunc()
 	progress := m.progressFunc()
@@ -736,6 +763,10 @@ func (m *model) prepareCmd() tea.Cmd {
 		if opts.ArtifactsDir != "" {
 			coreProvider, manifest, err := release.OfflineProvider(opts.ArtifactsDir)
 			if err != nil {
+				res.err = err
+				return res
+			}
+			if err := requireFatCapsulaBundle(fatCapsula, manifest); err != nil {
 				res.err = err
 				return res
 			}
@@ -759,24 +790,30 @@ func (m *model) prepareCmd() tea.Cmd {
 				res.err = err
 				return res
 			}
+			if err := requireFatCapsulaBundle(fatCapsula, manifest); err != nil {
+				res.err = err
+				return res
+			}
 			logf("release %s", manifest.Version)
 			coreProvider := release.NewRemoteProvider(f, manifest)
-			provider = coreProvider
 
 			appFetcher := release.NewFetcher(appsBase(opts), opts.CacheDir)
 			appFetcher.Log = logf
 			appFetcher.Progress = func(label string, done, total int64) { progress(label, done, total) }
 			logf("fetching the app channel from %s", appFetcher.AppsURL())
 			appManifest, appErr := appFetcher.FetchAppsManifest(ctx)
-			if appErr != nil {
-				if opts.AppsURL != "" || opts.AppsTag != "" {
-					res.err = appErr
-					return res
-				}
-				logf("app channel unavailable (%v); using apps embedded in the core release", appErr)
-			} else {
+			var appProvider release.AppsProvider
+			if appErr == nil {
 				logf("app channel %s", appManifest.Version)
-				provider = release.NewCombinedProvider(coreProvider, release.NewRemoteAppsProvider(appFetcher, appManifest))
+				appProvider = release.NewRemoteAppsProvider(appFetcher, appManifest)
+			}
+			provider, err = selectAppProvider(coreProvider, appProvider, appErr, opts.AppsURL != "" || opts.AppsTag != "")
+			if err != nil {
+				res.err = err
+				return res
+			}
+			if appErr != nil {
+				logf("app channel unavailable (%v); using apps embedded in the core release", appErr)
 			}
 		}
 
@@ -825,6 +862,14 @@ func (m *model) prepareCmd() tea.Cmd {
 		}
 		logf("detected %s (%s, %s)", det.Platform.Label(), det.Platform, det.Arch)
 		if err := device.CheckFirmware(firmware, det.Platform); err != nil {
+			res.err = err
+			return res
+		}
+		product := device.ProductMini
+		if fatCapsula {
+			product = device.ProductFatCapsula
+		}
+		if err := device.CheckProduct(product, det.Platform); err != nil {
 			res.err = err
 			return res
 		}

@@ -214,6 +214,30 @@ func TestFirmwareMismatch(t *testing.T) {
 	}
 }
 
+func TestCheckProduct(t *testing.T) {
+	tests := []struct {
+		product Product
+		platform Platform
+		wantErr bool
+	}{
+		{ProductMini, PlatformRockchipStock, false},
+		{ProductMini, PlatformAmlogicStock, false},
+		{ProductMini, PlatformAmlogicAlpine, false},
+		{ProductMini, PlatformFatCapsulaStock, true},
+		{ProductFatCapsula, PlatformFatCapsulaStock, false},
+		{ProductFatCapsula, PlatformRockchipStock, true},
+		{ProductFatCapsula, PlatformAmlogicStock, true},
+		{ProductFatCapsula, PlatformAmlogicAlpine, true},
+		{ProductFatCapsula, Platform("unknown"), true},
+		{Product("unknown"), PlatformRockchipStock, true},
+	}
+	for _, tc := range tests {
+		err := CheckProduct(tc.product, tc.platform)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("CheckProduct(%q, %q) error = %v, wantErr %v", tc.product, tc.platform, err, tc.wantErr)
+		}
+	}
+}
 func TestBackupPathAndCommand(t *testing.T) {
 	now := time.Date(2026, 11, 22, 12, 34, 56, 0, time.UTC)
 	if got := BackupFilename("192.168.1.20:5555", now); got != "192.168.1.20_5555-20261122T123456Z.tar.gz" {
