@@ -228,6 +228,7 @@ type deployment struct {
 	archive    bool
 	dataDir    string
 	socket     string
+	platform   string
 	initScript string
 	restart    string
 	dryRun     bool
@@ -328,6 +329,7 @@ Flags:
 	}
 	d := &deployment{
 		bundlePath: positional[0],
+		platform:   *platformName,
 		dataDir:    resolvedDataDir,
 		socket:     resolveSocket(resolvedDataDir, socket),
 		initScript: *initScript,
@@ -1036,10 +1038,44 @@ func (d *deployment) apply() error {
 	}
 	if d.needRestart {
 		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
+			if errors.Is(err, errBootServiceTimeout) {
+				// A timed-out hook may have left children running. Restoring files
+				// underneath them would race a possible watchdog handoff.
+				d.keepStaging = true
+				return fmt.Errorf("restart after deployment: %w; state is uncertain, backups retained; inspect the device before retrying", err)
+			}
 			return fail(fmt.Errorf("restart after deployment: %w", err))
 		}
 		fmt.Printf("restarted through %s restart\n", d.initScript)
 		if err := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout); err != nil {
+			// The new daemon may still be running despite failing its health
+			// gate. Never replace its executable or hook underneath it.
+			fresh := false
+			for _, a := range activated {
+				if a.target == d.daemonPath() && !a.hadBefore {
+					fresh = true
+				}
+			}
+			_, markerErr := os.Stat(filepath.Join(d.dataDir, "boot", "disabled"))
+			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot determine vendor handback state: %v; backups retained", err, markerErr)
+			}
+			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
+				// Hand the watchdog and vendor scripts back before restoring
+				// the stock no-op hook.
+				if handbackErr := runBootService(d.initScript, "handback", d.dataDir, bootServiceTimeout); handbackErr != nil {
+					d.keepStaging = true
+					return fmt.Errorf("%w; vendor handback failed: %v; backups retained, inspect the device before retrying", err, handbackErr)
+				}
+			} else if stopErr := stopViaBootService(d.initScript, d.dataDir); stopErr != nil {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot safely roll back: stopping the new stack failed: %v; backups retained", err, stopErr)
+			}
+			if stopErr := waitDaemonStoppedFn(d.socket, filepath.Join(d.dataDir, "run", daemonPIDName), 2*time.Second); stopErr != nil {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot safely roll back: %v; backups retained", err, stopErr)
+			}
 			return fail(err)
 		}
 		fmt.Println("daemon healthy")
@@ -1543,6 +1579,12 @@ func feederPIDLive(body string) (live, known bool) {
 // failure and, separately, any step that could not be undone.
 func (d *deployment) rollback(activated []activation, cause error) error {
 	var problems []string
+	freshDaemon := false
+	for _, a := range activated {
+		if a.target == d.daemonPath() && !a.hadBefore {
+			freshDaemon = true
+		}
+	}
 	for i := len(activated) - 1; i >= 0; i-- {
 		a := activated[i]
 		if err := a.restore(); err != nil {
@@ -1577,6 +1619,9 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 	if d.needRestart {
 		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
 			return fmt.Errorf("%w; %s but restart failed: %v", cause, state, err)
+		}
+		if freshDaemon {
+			return fmt.Errorf("deployment failed; %s; no previous daemon was installed, so vendor recovery is not health-checked: %w", state, cause)
 		}
 		if err := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout); err != nil {
 			return fmt.Errorf("%w; %s but the daemon is not healthy: %v", cause, state, err)
@@ -2203,30 +2248,60 @@ func bootServiceEnv(dataDir string) []string {
 	return append(env, "CAPSULAD_DATA_DIR="+dataDir)
 }
 
-// stopViaBootService stops the daemon through the boot hook. Stopping first
-// means packages are installed with nothing running: a selected provider app
-// is replaced without the daemon noticing, and the new binaries are never
-// mapped by the old process.
-func stopViaBootService(script, dataDir string) error {
-	cmd := exec.Command(script, "stop")
-	// Stock hooks fix their own data directory; exporting the chosen one keeps
-	// a non-stock hook usable without a second flag vocabulary.
-	cmd.Env = bootServiceEnv(dataDir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s stop: %v (%s)", script, err, strings.TrimSpace(string(out)))
+// Hooks write directly to the installer's streams. They must redirect any
+// long-lived children's output so those children neither keep the installer
+// transport open nor depend on a capture pipe owned by this process.
+const bootServiceTimeout = 90 * time.Second
+
+var errBootServiceTimeout = errors.New("boot service timed out")
+
+func runBootService(script, action, dataDir string, timeout time.Duration) error {
+	logPath := filepath.Join(dataDir, "boot.log")
+	var before int64
+	if info, err := os.Stat(logPath); err == nil {
+		before = info.Size()
 	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, script, action)
+	cmd.Env = bootServiceEnv(dataDir)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	detail := ""
+	if log, openErr := os.Open(logPath); openErr == nil {
+		defer log.Close()
+		if info, statErr := log.Stat(); statErr == nil {
+			// If the hook rotated/truncated the file, only its new contents
+			// can be relevant; otherwise exclude earlier boot records.
+			if info.Size() < before {
+				before = 0
+			}
+			if info.Size()-before > 8192 {
+				before = info.Size() - 8192
+			}
+			if _, seekErr := log.Seek(before, io.SeekStart); seekErr == nil {
+				if recent, readErr := io.ReadAll(io.LimitReader(log, 8192)); readErr == nil && len(recent) > 0 {
+					detail += "\n" + strings.TrimSpace(string(recent))
+				}
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s %s: %w after %s; hook children may still be running (%s)", script, action, errBootServiceTimeout, timeout, strings.TrimSpace(detail))
+	}
+	return fmt.Errorf("%s %s: %v (%s)", script, action, err, strings.TrimSpace(detail))
+}
+
+
+func stopViaBootService(script, dataDir string) error {
+	return runBootService(script, "stop", dataDir, bootServiceTimeout)
 }
 
 func restartViaBootService(script, dataDir string) error {
-	cmd := exec.Command(script, "restart")
-	cmd.Env = bootServiceEnv(dataDir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s restart: %v (%s)", script, err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return runBootService(script, "restart", dataDir, bootServiceTimeout)
 }
 
 // waitDaemonStoppedFn is the stop verification. It is a variable so tests can

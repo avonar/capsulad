@@ -145,7 +145,7 @@ wait_up() {
 # vendor_start mirrors the stock S99sysmon.sh body (non-secret), used when the
 # framework is disabled or fails its health gate.
 vendor_start() {
-    start-stop-daemon -S -x sysmon -b -- -logtosyslog 2>/dev/null && \
+    start-stop-daemon -S -x sysmon -b -- -logtosyslog >>"$BOOTLOG" 2>&1 && \
         log "started the vendor sysmon supervisor"
 }
 

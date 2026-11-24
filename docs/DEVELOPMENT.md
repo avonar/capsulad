@@ -424,6 +424,10 @@ app outputs alone. Flags:
   working; the 78.5 MiB device partition never qualifies, and `/tmp` is a separate tmpfs on
   the Capsula Mini anyway.
 - `-timeout` bounds the health gate (default 45 s).
+  Boot-service stop and restart each have a separate 90 s deadline. A timed-out
+  hook may have left children running, so the installer reports an uncertain
+  state and retains recovery backups rather than racing them with rollback.
+  Inspect the device and its watchdog owner before retrying.
 
 Nothing is staged inside `<data-dir>`. The 78.5 MiB data partition already holds the ~40 MiB
 daemon, so a second copy of it does not fit: an archive bundle is unpacked into staging, the
@@ -474,9 +478,19 @@ The steps, in order:
    API probe).
 9. On success, remove the transient backups. On failure, restore the replaced binaries and
    boot hook and restart the previous stack (package installs are not reverted); report the
-   original failure and any step that could not be undone. If a compressed backup cannot be
-   restored, the staging tree is kept and the error names the backup: it is the only remaining
-   copy of that binary.
+   original failure and any step that could not be undone. Hook stdout and
+   stderr go directly to the installer output; the error also includes new
+   boot-log records, not earlier boot history. A first install has
+   no previous daemon to health-check; restoring a vendor hook does not by itself prove
+   that the vendor assistant is healthy. If a compressed backup cannot be restored, the
+   staging tree is kept and the error names the backup: it is the only remaining copy.
+   On Fat Capsule, if a first-install hook succeeded but the CLI health gate
+   then fails, deployment first asks that hook to stop the daemon, hand the
+   watchdog back and restore/start the vendor chain. Only after that succeeds
+   does it restore the original boot hook; no disabled marker is created.
+   Custom hooks must redirect or detach long-lived children's standard streams;
+   otherwise a child can keep the installer's transport open after the hook
+   exits. The CLI does not close a child's output pipe to force completion.
 
 A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or `boot/S99btctl.sh` is
 rejected as having no actionable payload. Nothing is written outside `<data-dir>` except

@@ -51,12 +51,20 @@ preflight() {
     compat=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)
     case " $compat " in
     *" rockchip,rk3308-evb-dmic-pdm-v13 "*) ;;
-    *) return 1 ;;
+    *) echo "capsulad: incompatible device tree" >&2; return 1 ;;
     esac
-    id=$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -1 | tr -d '"')
-    [ "$id" = "buildroot" ] || return 1
-    return 0
+    id=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ID=*) id=${line#ID=}; break ;; esac
+    done < /etc/os-release
+    case "$id" in
+    buildroot|'"buildroot"'|"'buildroot'") return 0 ;;
+    *) echo "capsulad: expected Buildroot in /etc/os-release (ID=$id)" >&2; return 1 ;;
+    esac
 }
+
+# Refuse every operation before changing even the log or stopping a process.
+preflight || exit 1
 
 # Keep the boot log from becoming a second unbounded log file.
 if [ -f "$BOOTLOG" ] && [ "$(wc -c <"$BOOTLOG")" -gt 65536 ]; then
@@ -161,6 +169,7 @@ release_feeder() {
     rm -f "$FEEDER_HANDBACK"
     if [ -f "$FEEDER_PID" ]; then
         log "the watchdog feeder pid=$1 still holds the timer; it stops feeding when its window runs out"
+        return 1
     fi
 }
 
@@ -212,8 +221,10 @@ restore_vendor() {
         source="$VENDOR_STOCK/$script"
         [ -f "$source" ] || source="$VENDOR_BACKUP/$script"
         if [ -f "$source" ]; then
-            cp -p "$source" "$INITDIR/$script" 2>/dev/null || \
+            cp -p "$source" "$INITDIR/$script" 2>/dev/null || {
                 log "could not restore $INITDIR/$script"
+                return 1
+            }
         fi
     done
 }
@@ -224,18 +235,18 @@ restore_vendor() {
 # /dev/watchdog again, and leaving a feeder in place would fail its open with
 # EBUSY.
 vendor_start() {
-    release_feeder
-    restore_vendor
+    release_feeder || return 1
+    restore_vendor || return 1
     if [ -x "$VENDOR" ]; then
-        "$VENDOR" start
+        "$VENDOR" start >>"$BOOTLOG" 2>&1 || return 1
         log "started the vendor assistant fallback"
     else
         log "vendor fallback $VENDOR is missing"
+        return 1
     fi
 }
 
 start() {
-    preflight || return 1
     if [ -f "$MARKER" ]; then
         log "disabled by $MARKER; leaving the vendor chain in control"
         restore_vendor
@@ -279,8 +290,15 @@ start() {
     return 1
 }
 
+# Restore the vendor owner after a successful first takeover without creating
+# a disabled marker or moving the hook that deployment is about to restore.
+handback() {
+    [ -x "$VENDOR" ] || { echo "capsulad: vendor fallback $VENDOR is missing" >&2; return 1; }
+    stop
+    vendor_start
+}
+
 disable() {
-    preflight || return 1
     stop
     restore_vendor
     mkdir -p "$DIR/boot"
@@ -317,8 +335,9 @@ restart)
 status) probe ;;
 disable) disable ;;
 enable) enable ;;
+handback) handback ;;
 *)
-    echo "usage: $SELF {start|stop|restart|status|disable|enable}"
+    echo "usage: $SELF {start|stop|restart|status|disable|enable|handback}"
     exit 1
     ;;
 esac
