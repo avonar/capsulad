@@ -814,3 +814,88 @@ func TestManualSSIDRejectsUnsafeValue(t *testing.T) {
 		t.Fatalf("status = %q", m.status)
 	}
 }
+
+func TestUSBDiscoveryOnlyAutoSelectsOneAuthorizedDevice(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.usbTransport = true
+	m.screen = screenWorking
+	m.usbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+		{Serial: "usb-two", State: device.ADBConnected, USB: true},
+	}
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: m.usbDevices})
+	if m.screen != screenUSB || m.usbSerial != "" {
+		t.Fatalf("multiple devices selected silently: screen=%v serial=%q", m.screen, m.usbSerial)
+	}
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+		{Serial: "usb-two", State: device.ADBUnauthorized, USB: true},
+	}})
+	if m.screen != screenUSB || m.usbSerial != "" {
+		t.Fatalf("authorized and unauthorized devices require chooser: screen=%v serial=%q", m.screen, m.usbSerial)
+	}
+
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+	}})
+	if m.usbSerial != "usb-one" || m.op != opPrepare {
+		t.Fatalf("single eligible device = serial %q, op %v", m.usbSerial, m.op)
+	}
+}
+
+func TestUSBWiFiSummaryKeepsDeviceLocalCLIEndpoint(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.usbTransport = true
+	m.usbSerial = "usb-one"
+	m.inst = &install.Installer{WebURL: "https://127.0.0.1:8443", CertificateNames: []string{"capsula.local"}}
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opWiFiConnect, wifi: install.WiFi{
+		State: "connected", SSID: "Home", IPAddress: "192.168.2.4",
+	}})
+	m.screen = screenSummary
+	if m.inst.WebURL != "https://127.0.0.1:8443" {
+		t.Fatalf("device CLI endpoint changed: %q", m.inst.WebURL)
+	}
+	summary := m.viewSummary(100)
+	if !strings.Contains(summary, "https://capsula.local:8443") || strings.Contains(summary, "https://192.168.2.4:8443") || strings.Contains(summary, "https://usb-one") {
+		t.Fatalf("USB Wi-Fi summary = %q", summary)
+	}
+	m.inst.CertificateNames = []string{"192.168.2.4"}
+	if !strings.Contains(m.viewSummary(100), "https://192.168.2.4:8443") {
+		t.Fatal("matching certificate IP SAN not displayed")
+	}
+	m.inst.CertificateNames = []string{"192.168.2.99"}
+	if strings.Contains(m.viewSummary(100), "https://192.168.2.99:8443") {
+		t.Fatal("stale certificate IP must not be advertised")
+	}
+	m.inst.CertificateNames = nil // loopback-only certificate has no network SANs
+	summary = m.viewSummary(100)
+	if !strings.Contains(summary, m.cat.usbNoWebAddress) || strings.Contains(summary, "https://localhost") {
+		t.Fatalf("loopback-only certificate summary = %q", summary)
+	}
+	m.wifi = install.WiFi{}
+	summary = m.viewSummary(100)
+	if !strings.Contains(summary, m.cat.usbNoWebAddress) || strings.Contains(summary, "https://127.0.0.1:8443") {
+		t.Fatalf("USB-only summary = %q", summary)
+	}
+}
+
+func TestUSBDiscoveryErrorCanRetryOrReturnToTransport(t *testing.T) {
+	m := newModel(Options{})
+	m.showError(opDoneMsg{kind: opDiscoverUSB, err: errors.New("adb unavailable")})
+	actions := m.errorActions()
+	if len(actions) < 3 || actions[0].key != "r" || actions[len(actions)-1].key != "q" {
+		t.Fatalf("USB discovery recovery actions = %#v", actions)
+	}
+	if !m.errCanBack || m.backScreen != screenAddress {
+		t.Fatal("discovery error cannot return to transport selection")
+	}
+	m.runErrAction("b")
+	if m.screen != screenAddress {
+		t.Fatalf("back went to screen %v", m.screen)
+	}
+}

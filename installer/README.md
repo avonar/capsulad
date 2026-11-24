@@ -14,16 +14,21 @@ changes the device-side build outputs in the root module.
 
 | Need | When |
 |---|---|
-| Go 1.22 or newer | building the installer |
 | `adb` (Android platform-tools) | jailbroken stock images (Rockchip RK3308 or Amlogic A113X) |
+| Data-capable USB cable and USB debugging enabled | jailbroken stock over USB |
 | SSH reachability, root password or private key | Alpine Linux (Amlogic A113X) |
 | Network access to GitHub Releases, or an offline release tree | obtaining artifacts |
 | The deployer's 8 MiB data-partition reserve plus any daemon growth | the deployment; the installer reports the exact floor before starting |
 
-The selected Capsula must be reachable on the same network as the computer
-running the installer. On stock, the device asks you to allow USB/network
-debugging; the installer waits for that prompt. On Alpine, the first SSH
-connection shows a SHA-256 host-key fingerprint and asks you to trust it.
+Stock ADB can use either the device's network address or a direct USB cable.
+USB discovery reads `adb devices -l`, shows USB transports by serial and state,
+auto-selects only when exactly one USB device is present and authorized, and
+asks you to choose whenever several are present, including offline or
+unauthorized devices. On first use, unlock the speaker and accept the USB debugging
+prompt for this computer. The installer never runs `adb connect` for USB.
+Network ADB and Alpine SSH still require the computer and device to be
+reachable on the same network.
+For Alpine, the first SSH connection shows a SHA-256 host-key fingerprint and asks you to trust it.
 
 ## Build and run
 
@@ -81,8 +86,13 @@ core `release.json` for compatibility with older combined releases.
    LED-ring output and microphone capture are unsupported; LED, mute and control
    mappings are unverified. These limitations appear in the firmware screen and
    installation summary before the install action.
-3. **Address** — ADB connects to `<address>:5555`; SSH defaults to `root` and
-   accepts a hidden password, a private key, or both.
+3. **Address and transport** — stock ADB offers Network (`<address>:5555`) or
+   USB. USB scans `adb devices -l`, auto-selects only one present and authorized
+   USB transport, and presents a serial chooser whenever several are present. It
+   filters by USB transport metadata rather than device marketing/model text;
+   USB selection is pinned to that serial and never calls `adb connect`. SSH
+   defaults to `root` and accepts a hidden password, a private key, or both.
+   Network ADB and SSH remain unchanged.
 4. **Identity** — the installer reads `/proc/device-tree/serial-number`, then
    `getprop ro.serialno`, then `devinfo`, plus the hostname, and shows the result
    on the installation summary. After the deployment's reconnect it reads the
@@ -132,10 +142,14 @@ core `release.json` for compatibility with older combined releases.
    `capsulad-cli -data-dir <dir> deploy <bundle> -platform <platform> -staging /run -timeout 180s`
    through `start-stop-daemon -S -b -x` (falling back to `setsid`) because the
    stock daemon owns Wi-Fi, and writes `exit=N` to `deploy.log`. The installer
-   reconnects with bounded retries and reads that line. Before deploying it
-   writes `<data-dir>/startup-sound.played` when the jingle is off (creating the
-   data directory first), or removes the marker when the jingle is on; the
-   daemon's one-shot cue follows that choice on its first boot.
+   reconnects to the original network address or selected USB serial with
+   bounded retries and reads that line. For USB health it creates a temporary
+   port forward only for that serial, verifies HTTPS against the pinned device
+   certificate and its hostname SAN, then removes the forward on success,
+   failure or cancellation. A USB serial is never treated as a LAN IP. The
+   installer writes `<data-dir>/startup-sound.played` when the jingle is off
+   (creating the data directory first), or removes the marker when the jingle is
+   on; the daemon's one-shot cue follows that choice on its first boot.
 9. **Administrator password** — shown after deployment, with OSC 52 copy, a
    "change now" key that runs `auth set-password` through stdin, and a required
    "stored" confirmation. Copy it before continuing. Recovery is
@@ -158,10 +172,17 @@ core `release.json` for compatibility with older combined releases.
     `session` and `secret` is migrated into app settings; the vendor file is
     left in place. Otherwise (and on all Alpine installs) a hidden, optional VK
     access token is stored through stdin.
-13. **Summary** — Web UI URL, certificate SHA-256 fingerprint, certificate
-    downloads (`/api/cert.pem`, `/api/ca.pem`) and verification
-    (`capsulad-cli cert status`), installed apps and failures, Wi-Fi state, backup
-    path and the exact rollback command. It states that nothing was deleted.
+13. **Summary** — network installs show the entered network address. After a
+    USB install with Wi-Fi, the URL uses a non-loopback SAN from the pinned
+    certificate verified by the health check; a DNS name must resolve to the
+    speaker on the local network. The Wi-Fi IP may not appear in the certificate and must not be
+    assumed to work in a browser, even after importing the CA. To include an IP,
+    explicitly run `capsulad-cli cert renew -hostname <name> -ip <ip>` in the
+    device shell, restart capsulad and re-import the new certificate. This
+    rotates the certificate and is never performed automatically. Without Wi-Fi
+    or a usable certificate name the installer explains the limitation; the
+    temporary USB tunnel is already closed. The summary also includes the
+    fingerprint, Wi-Fi state, app results, backup and rollback command.
 
 Every step keeps a running log, and back/retry is available where returning is
 safe. The interface is bilingual: English (UK) and Russian are chosen on the
@@ -371,6 +392,11 @@ On stock, `disable` stops the daemon, restores the vendor init scripts, starts
 the vendor assistant chain and moves the hook aside. The pre-change backup is a
 host-side copy for inspection; rollback does not need it and nothing on the
 device is deleted by the installer.
+
+For USB rollback, reconnect the same cable and use the exact serial chosen by
+the installer, for example `adb -s <serial> shell /etc/init.d/S99btctl.sh disable`
+(or the Amlogic stock command above). Do not use an unqualified `adb shell`
+when multiple devices are attached.
 
 ## Known limits
 

@@ -605,3 +605,105 @@ func TestMapPlatformFatExact(t *testing.T) {
 		}
 	}
 }
+
+func fakeADB(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "devices -l")
+    printf '%s\n' 'List of devices attached' 'usb-ready device product:occam model:Nexus_4 transport_id:1 usb:32-3.1' '192.168.1.50:5555 device product:occam model:Nexus_4 transport_id:2' 'usb-unauthorized unauthorized usb:32-3.2' 'usb-offline offline usb:32-3.3'
+    ;;
+  "-s usb-ready get-state") echo device ;;
+  "-s usb-unauthorized get-state") echo unauthorized; exit 1 ;;
+  "-s usb-offline get-state") echo offline; exit 1 ;;
+  "connect 192.168.1.50:5555") echo 'connected to 192.168.1.50:5555' ;;
+  "-s 192.168.1.50:5555 get-state") echo device ;;
+  "-s usb-ready forward tcp:0 tcp:8443") echo 32123 ;;
+  "-s usb-ready forward --remove tcp:32123") echo ;;
+  *) echo "unexpected fake adb args: $*" >&2; exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	return path, logPath
+}
+
+func TestUSBADBDiscoveryAndPinnedSerialTransport(t *testing.T) {
+	path, calls := fakeADB(t)
+	ctx := context.Background()
+	list, err := ListADBDevices(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].Serial != "usb-ready" || list[0].State != ADBConnected ||
+		list[1].Serial != "usb-unauthorized" || list[1].State != ADBUnauthorized ||
+		list[2].Serial != "usb-offline" || list[2].State != ADBOffline {
+		t.Fatalf("USB devices = %#v", list)
+	}
+
+	a := NewUSBADB(path, list[0].Serial)
+	if err := a.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	port, err := a.Forward(ctx, 8443)
+	if err != nil || port != 32123 {
+		t.Fatalf("forward = %d, %v", port, err)
+	}
+	if err := a.RemoveForward(ctx, port); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range list[1:] {
+		b := NewUSBADB(path, row.Serial)
+		err := b.Connect(ctx)
+		if row.State == ADBUnauthorized && !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("%s connect = %v, want unauthorized", row.Serial, err)
+		}
+		if row.State == ADBOffline && !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("%s connect = %v, want unreachable", row.Serial, err)
+		}
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for _, want := range []string{
+		"-s usb-ready get-state",
+		"-s usb-ready forward tcp:0 tcp:8443",
+		"-s usb-ready forward --remove tcp:32123",
+		"-s usb-unauthorized get-state",
+		"-s usb-offline get-state",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("adb calls missing %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "\nconnect ") || strings.Contains(log, "192.168.1.50:5555 get-state") {
+		t.Fatalf("USB operations used a network peer:\n%s", log)
+	}
+}
+
+func TestADBNetworkTransportStillConnectsExplicitAddress(t *testing.T) {
+	path, calls := fakeADB(t)
+	a := NewADB(path, "192.168.1.50")
+	if err := a.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "connect 192.168.1.50:5555") ||
+		!strings.Contains(got, "-s 192.168.1.50:5555 get-state") {
+		t.Fatalf("network adb calls = %q", got)
+	}
+}

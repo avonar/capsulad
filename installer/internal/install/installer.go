@@ -33,9 +33,10 @@ type Installer struct {
 	DataDir  string
 	Plan     device.DeployPlan
 	CLI      string // remote pushed CLI
-
 	ConfigDir string
 	WebURL    string
+	TLSName   string // certificate DNS identity for USB-forwarded health checks
+	CertificateNames []string // network-relevant SANs from the pinned leaf
 
 	Log   func(string, ...any)
 	Now   func() time.Time
@@ -678,8 +679,13 @@ func (i *Installer) AuthInit(ctx context.Context, password, hostname, address st
 	if err := ValidatePassword(password); err != nil {
 		return err
 	}
+	authAddress := hostOnly(address)
+	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+		// A USB serial is a transport selector, not a routable or cert SAN IP.
+		authAddress = ""
+	}
 	cmd := device.Command{
-		Args:  AuthInitArgs(i.CLI, i.DataDir, hostname, hostOnly(address)),
+		Args:  AuthInitArgs(i.CLI, i.DataDir, hostname, authAddress),
 		Stdin: []byte(password + "\n"),
 	}
 	if _, err := i.runSecret(ctx, cmd, "auth init"); err != nil {
@@ -725,8 +731,26 @@ func (i *Installer) WaitHealthy(ctx context.Context) (string, error) {
 		return "", err
 	}
 	base := i.HealthBaseURL
+	var forwarded bool
+	var localPort int
 	if base == "" {
-		base = HTTPSBase(i.Dev.Addr(), 8443)
+		if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+			forwarded = true
+			localPort, err = adb.Forward(ctx, 8443)
+			if err != nil {
+				return "", err
+			}
+			base = HTTPSBase("127.0.0.1", localPort)
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				if err := adb.RemoveForward(cleanupCtx, localPort); err != nil {
+					i.logf("warning: could not remove USB health forward: %v", err)
+				}
+			}()
+		} else {
+			base = HTTPSBase(i.Dev.Addr(), 8443)
+		}
 	}
 	timeout := i.HealthTimeout
 	if timeout <= 0 {
@@ -735,7 +759,22 @@ func (i *Installer) WaitHealthy(ctx context.Context) (string, error) {
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	i.logf("polling %s%s (trust anchored to the device certificate)", base, HealthPath)
-	if err := WaitHealth(hctx, cert, base, time.Second, i.logf); err != nil {
+	if forwarded {
+		name := i.TLSName
+		if name == "" {
+			_, name, err = pinnedPool(cert, "")
+			if err != nil {
+				return "", err
+			}
+		}
+		err = WaitHealthWithName(hctx, cert, base, name, time.Second, i.logf)
+		if err == nil {
+			i.CertificateNames = browserCertificateNames(cert)
+		}
+	} else {
+		err = WaitHealth(hctx, cert, base, time.Second, i.logf)
+	}
+	if err != nil {
 		return "", err
 	}
 	fp, err := CertFingerprint(cert)

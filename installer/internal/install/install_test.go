@@ -341,6 +341,17 @@ func TestPinnedTLSAndWaitHealth(t *testing.T) {
 		t.Fatalf("WaitHealth: %v", err)
 	}
 
+	usbCtx, usbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer usbCancel()
+	if err := WaitHealthWithName(usbCtx, certPEM, srv.URL, "example.com", 20*time.Millisecond, nil); err != nil {
+		t.Fatalf("USB-forwarded health with certificate hostname: %v", err)
+	}
+	serialCtx, serialCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer serialCancel()
+	if err := WaitHealthWithName(serialCtx, certPEM, srv.URL, "USB123", 20*time.Millisecond, nil); err == nil {
+		t.Fatal("USB serial must not be accepted as the TLS certificate identity")
+	}
+
 	// A certificate from another server must not be accepted.
 	otherCert := selfSignedCert(t)
 	other := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
@@ -671,5 +682,125 @@ func TestRunReportsMergedStdoutOnFailure(t *testing.T) {
 func TestMarusiaSessionRejectsMultilineSecrets(t *testing.T) {
 	if _, ok := ParseMarusiaSession([]byte(`{"session":"a\nb","secret":"c"}`)); ok {
 		t.Fatal("a multi-line session must not migrate through the one-line stdin form")
+	}
+}
+
+func TestUSBWaitHealthyForwardsPinsHostnameAndCleansUp(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == HealthPath {
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	callPath := filepath.Join(dir, "calls")
+	adbPath := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_CALLS"
+case "$3" in
+  shell)
+    cat "$ADB_CERT"
+    printf '\n__CAPSULAD_EXIT__0\n'
+    ;;
+  forward)
+    if [ "$4" = tcp:0 ]; then echo "$ADB_PORT"; fi
+    ;;
+  *)
+    echo "unexpected fake adb command: $*" >&2
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_CALLS", callPath)
+	t.Setenv("ADB_CERT", certPath)
+	t.Setenv("ADB_PORT", fmt.Sprint(port))
+
+	dev := device.NewUSBADB(adbPath, "usb-fixed-serial")
+	inst := &Installer{Dev: dev, DataDir: "/data/capsulad", TLSName: "example.com", HealthTimeout: time.Second}
+	fp, err := inst.WaitHealthy(context.Background())
+	if err != nil {
+		t.Fatalf("WaitHealthy: %v", err)
+	}
+	if fp == "" {
+		t.Fatal("missing certificate fingerprint")
+	}
+	// Keeping an existing certificate chooses its SAN, not the loopback
+	// forwarding address, and still verifies the pinned chain and name.
+	inst.TLSName = ""
+	if _, err := inst.WaitHealthy(context.Background()); err != nil {
+		t.Fatalf("kept-certificate USB health: %v", err)
+	}
+	if len(inst.CertificateNames) != 1 || inst.CertificateNames[0] != "example.com" {
+		t.Fatalf("kept certificate network names = %q", inst.CertificateNames)
+	}
+	inst.TLSName = "wrong.example"
+	inst.HealthTimeout = 100 * time.Millisecond
+	if _, err := inst.WaitHealthy(context.Background()); err == nil {
+		t.Fatal("USB health accepted a certificate with a mismatched name")
+	}
+	calls, err := os.ReadFile(callPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(calls)
+	for _, want := range []string{
+		"-s usb-fixed-serial shell",
+		"-s usb-fixed-serial forward tcp:0 tcp:8443",
+		fmt.Sprintf("-s usb-fixed-serial forward --remove tcp:%d", port),
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("fake adb calls missing %q:\n%s", want, logText)
+		}
+	}
+	if strings.Contains(logText, "connect ") || strings.Contains(logText, "USB123") {
+		t.Fatalf("USB health selected a network or serial-as-host identity:\n%s", logText)
+	}
+}
+
+func TestBrowserCertificateNamesExcludeLoopback(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		dns  []string
+		want string
+	}{
+		{"localhost first", []string{"localhost", "capsula.local"}, "capsula.local"},
+		{"loopback only", []string{"localhost", "device.localhost"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(1),
+				NotBefore: time.Now().Add(-time.Hour),
+				NotAfter: time.Now().Add(time.Hour),
+				DNSNames: tc.dns,
+				IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+			}
+			der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names := browserCertificateNames(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+			if tc.want == "" && len(names) != 0 || tc.want != "" && (len(names) != 1 || names[0] != tc.want) {
+				t.Fatalf("browser names = %v, want %q", names, tc.want)
+			}
+			_, healthName, err := pinnedPool(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "")
+			if err != nil || healthName != "localhost" {
+				t.Fatalf("health name = %q, %v", healthName, err)
+			}
+		})
 	}
 }

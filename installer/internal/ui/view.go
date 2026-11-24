@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -104,7 +105,7 @@ func (m *model) stepLabel() string {
 		n, title = 1, m.cat.stepLanguageDevice
 	case screenFirmware:
 		n, title = 2, m.cat.stepFirmware
-	case screenAddress:
+	case screenAddress, screenUSB:
 		n, title = 3, m.cat.stepAddress
 	case screenConfirm:
 		n, title = 4, m.cat.stepOptions
@@ -157,6 +158,8 @@ func (m *model) bodyView(avail, width int) string {
 		return m.viewFirmware()
 	case screenAddress:
 		return m.viewAddress()
+	case screenUSB:
+		return m.viewUSB()
 	case screenConfirm:
 		return m.viewForm(width)
 	case screenReview:
@@ -247,6 +250,8 @@ func (m *model) hint(overflow bool, width int) string {
 		} else {
 			suffix = m.cat.hintAddressStock
 		}
+	case screenUSB:
+		suffix = m.cat.hintUSB
 	case screenConfirm:
 		if m.passEditing {
 			suffix = m.cat.hintFormEditing
@@ -345,19 +350,54 @@ func (m *model) viewFirmware() string {
 func (m *model) viewAddress() string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.addressHeading) + "\n\n")
+	if m.firmware == device.FirmwareStock {
+		b.WriteString(labelStyle.Render(m.cat.adbTransportLabel) + "\n")
+		b.WriteString(radio(!m.usbTransport, m.cat.transportNetwork, "") + "\n")
+		b.WriteString(radio(m.usbTransport, m.cat.transportUSB, "") + "\n\n")
+		if m.usbTransport {
+			b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbPrerequisite)) + "\n")
+			return b.String()
+		}
+		b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
+		b.WriteString(m.field(0, &m.addrInput) + "\n\n")
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
+		return b.String()
+	}
 	b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
 	b.WriteString(m.field(0, &m.addrInput) + "\n\n")
-	if m.firmware == device.FirmwareStock {
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
-	} else {
-		b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
-		b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
-		b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
-		b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
-		b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
-		b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
+	b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
+	b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
+	b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
+	b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
+	b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
+	b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
+	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
+	return b.String()
+}
+
+func (m *model) viewUSB() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(m.cat.usbHeading) + "\n\n")
+	if len(m.usbDevices) == 0 {
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbEmpty)) + "\n")
+		return b.String()
 	}
+	for i, d := range m.usbDevices {
+		state := m.cat.usbOffline
+		switch d.State {
+		case device.ADBConnected:
+			state = m.cat.usbAuthorized
+		case device.ADBUnauthorized:
+			state = m.cat.usbUnauthorized
+		}
+		line := fmt.Sprintf("%s  [%s]", cleanLine(d.Serial), state)
+		if i == m.usbIx {
+			b.WriteString(selectedStyle.Render("▸ "+line) + "\n")
+		} else {
+			b.WriteString("  " + itemStyle.Render(line) + "\n")
+		}
+	}
+	b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.usbSelectHint)))
 	return b.String()
 }
 
@@ -662,12 +702,32 @@ func (m *model) viewSummary(width int) string {
 		b.WriteString(okStyle.Render(m.cat.completeHeading) + "\n\n")
 	}
 	if m.inst != nil {
-		base := cleanLine(install.HTTPSBase(m.addrInput.Value(), 8443))
-		b.WriteString(m.row(m.cat.labelWebUI, valueStyle.Render(base)) + "\n")
+		base := ""
+		if m.usbTransport {
+			if m.wifi.Connected() {
+				for _, name := range m.inst.CertificateNames {
+					ip := net.ParseIP(name)
+					if ip == nil || ip.Equal(net.ParseIP(m.wifi.IPAddress)) {
+						base = install.HTTPSBase(name, 8443)
+						break
+					}
+				}
+			}
+		} else {
+			base = install.HTTPSBase(m.addrInput.Value(), 8443)
+		}
+		if base == "" {
+			b.WriteString(m.row(m.cat.labelWebUI, warnStyle.Render(m.cat.usbNoWebAddress)) + "\n")
+		} else {
+			b.WriteString(m.row(m.cat.labelWebUI, valueStyle.Render(cleanLine(base))) + "\n")
+			b.WriteString(m.row(m.cat.labelDownload, valueStyle.Render(cleanLine(base+"/api/cert.pem"))) + "\n")
+		}
+		if m.usbTransport {
+			b.WriteString(m.indent() + subtitleStyle.Render(m.wrapIndented(m.cat.usbCertAccessNote, m.cat.rowLabelWidth)) + "\n")
+		}
 		if m.fingerprint != "" {
 			b.WriteString(m.row(m.cat.labelCertFingerprint, valueStyle.Render(m.fingerprint)) + "\n")
 		}
-		b.WriteString(m.row(m.cat.labelDownload, valueStyle.Render(base+"/api/cert.pem")) + "\n")
 		b.WriteString(m.row(m.cat.labelVerify, valueStyle.Render("capsulad-cli cert status")) + "\n")
 		b.WriteString(m.indent() + subtitleStyle.Render(m.wrapIndented(m.cat.trustCertNote, m.cat.rowLabelWidth)) + "\n")
 	}

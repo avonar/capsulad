@@ -124,12 +124,43 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		return true, nil
 
 	case screenAddress:
+		if m.firmware == device.FirmwareStock {
+			switch s {
+			case "tab":
+				if m.usbTransport {
+					if m.addrInput.Value() == m.usbSerial {
+						m.addrInput.SetValue("")
+					}
+					m.usbSerial = ""
+					m.usbTransport = false
+				} else {
+					m.usbTransport = true
+				}
+				m.status = ""
+				return true, nil
+			case "enter":
+				m.status = ""
+				if m.usbTransport {
+					m.usbDevices = nil
+					return true, m.startOp(opDiscoverUSB)
+				}
+				if strings.TrimSpace(m.addrInput.Value()) == "" {
+					m.status = m.cat.statusAddressEmpty
+					return true, nil
+				}
+				return true, m.startOp(opPrepare)
+			case "esc":
+				m.screen = screenFirmware
+				return true, nil
+			}
+			return false, nil
+		}
 		if s == "enter" {
 			if strings.TrimSpace(m.addrInput.Value()) == "" {
 				m.status = m.cat.statusAddressEmpty
 				return true, nil
 			}
-			if m.firmware == device.FirmwareAlpine && m.sshPassInput.Value() == "" && strings.TrimSpace(m.sshKeyInput.Value()) == "" {
+			if m.sshPassInput.Value() == "" && strings.TrimSpace(m.sshKeyInput.Value()) == "" {
 				m.status = m.cat.statusAlpineCreds
 				return true, nil
 			}
@@ -137,12 +168,10 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			return true, m.startOp(opPrepare)
 		}
 		if s == "tab" || s == "shift+tab" {
-			if m.firmware == device.FirmwareAlpine {
-				if s == "tab" {
-					m.fieldIx = (m.fieldIx + 1) % 4
-				} else {
-					m.fieldIx = (m.fieldIx + 3) % 4
-				}
+			if s == "tab" {
+				m.fieldIx = (m.fieldIx + 1) % 4
+			} else {
+				m.fieldIx = (m.fieldIx + 3) % 4
 			}
 			return true, nil
 		}
@@ -151,6 +180,26 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			return true, nil
 		}
 		return false, nil
+
+	case screenUSB:
+		switch s {
+		case "up", "k":
+			if m.usbIx > 0 {
+				m.usbIx--
+			}
+		case "down", "j":
+			if m.usbIx < len(m.usbDevices)-1 {
+				m.usbIx++
+			}
+		case "enter":
+			if m.usbIx >= 0 && m.usbIx < len(m.usbDevices) {
+				m.usbSerial = m.usbDevices[m.usbIx].Serial
+				return true, m.startOp(opPrepare)
+			}
+		case "esc":
+			m.screen = screenAddress
+		}
+		return true, nil
 
 	case screenConfirm:
 		if m.passEditing {
@@ -670,6 +719,8 @@ func (m *model) startOp(kind opKind) tea.Cmd {
 	switch kind {
 	case opPrepare:
 		return m.prepareCmd()
+	case opDiscoverUSB:
+		return m.discoverUSBCmd()
 	case opDeploy:
 		return m.deployCmd()
 	case opWiFiStatus:
@@ -701,6 +752,8 @@ func (m *model) opLabel(kind opKind) string {
 	switch kind {
 	case opPrepare:
 		return m.cat.opPrepare
+	case opDiscoverUSB:
+		return m.cat.opDiscoverUSB
 	case opDeploy:
 		return m.cat.opDeploy
 	case opWiFiStatus:
@@ -740,10 +793,23 @@ func requireFatCapsulaBundle(selected bool, manifest *release.Manifest) error {
 	return nil
 }
 
+func (m *model) discoverUSBCmd() tea.Cmd {
+	ctx := m.ctx
+	path := m.opts.ADBPath
+	return func() tea.Msg {
+		devices, err := device.ListADBDevices(ctx, path)
+		return opDoneMsg{kind: opDiscoverUSB, usbDevices: devices, err: err}
+	}
+}
+
 func (m *model) prepareCmd() tea.Cmd {
 	opts := m.opts
 	firmware := m.firmware
+	usbTransport := m.usbTransport && m.firmware == device.FirmwareStock
 	addr := strings.TrimSpace(m.addrInput.Value())
+	if usbTransport {
+		addr = m.usbSerial
+	}
 	user := m.sshUserInput.Value()
 	pass := m.sshPassInput.Value()
 	key := strings.TrimSpace(m.sshKeyInput.Value())
@@ -834,10 +900,16 @@ func (m *model) prepareCmd() tea.Cmd {
 			dev = sshDev
 			logf("SSH to %s as %s (host key pinned on first use)", addr, user)
 		default:
-			adb := device.NewADB(opts.ADBPath, addr)
+			var adb *device.ADB
+			if usbTransport {
+				adb = device.NewUSBADB(opts.ADBPath, addr)
+				logf("ADB USB transport %s", addr)
+			} else {
+				adb = device.NewADB(opts.ADBPath, addr)
+				logf("ADB network transport to %s", adb.Addr())
+			}
 			adb.Log = logf
 			dev = adb
-			logf("ADB to %s", adb.Addr())
 		}
 
 		err := dev.Connect(ctx)
@@ -947,6 +1019,11 @@ func (m *model) deployCmd() tea.Cmd {
 		logf(m.cat.logKeepingPassword)
 	} else {
 		before = func(ctx context.Context) error { return inst.ApplyPassword(ctx, password, hostname, addr) }
+	}
+	if configured {
+		inst.TLSName = ""
+	} else {
+		inst.TLSName = hostname
 	}
 
 	return func() tea.Msg {
@@ -1134,6 +1211,20 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.kind {
+	case opDiscoverUSB:
+		m.usbDevices = msg.usbDevices
+		m.usbIx = 0
+		if len(msg.usbDevices) == 1 && msg.usbDevices[0].State == device.ADBConnected {
+			m.usbSerial = msg.usbDevices[0].Serial
+			return m, m.startOp(opPrepare)
+		}
+		for i, d := range m.usbDevices {
+			if d.State == device.ADBConnected {
+				m.usbIx = i
+				break
+			}
+		}
+		m.screen = screenUSB
 	case opPrepare:
 		m.det = msg.det
 		m.authState = msg.auth
@@ -1229,7 +1320,7 @@ func (m *model) showError(msg opDoneMsg) {
 	m.errCanSkip = false
 	m.errCanAddr = false
 	switch msg.kind {
-	case opPrepare:
+	case opPrepare, opDiscoverUSB:
 		m.backScreen = screenAddress
 		m.errCanBack = true
 	case opDeploy:
