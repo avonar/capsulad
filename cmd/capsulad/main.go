@@ -17,12 +17,49 @@ import (
 	"capsulad/internal/backend/profile"
 	"capsulad/internal/backend/rockchip"
 	"capsulad/internal/backend/syswatchdog"
+	"capsulad/internal/bootrestart"
 	"capsulad/internal/daemon"
 	"capsulad/internal/sandbox"
 	"capsulad/internal/version"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "restart" {
+		dataDir := ""
+		platform := ""
+		args := os.Args[2:]
+		for len(args) > 0 {
+			switch args[0] {
+			case "-data-dir":
+				dataDir = args[1]
+				args = args[2:]
+			case "-platform":
+				platform = args[1]
+				args = args[2:]
+			default:
+				args = args[1:]
+			}
+		}
+		script := bootrestart.InitScriptForPlatform(platform)
+		dataDirResolved := dataDir
+		if dataDirResolved == "" {
+			if v := os.Getenv("CAPSULAD_DATA_DIR"); v != "" {
+				dataDirResolved = v
+			} else {
+				dataDirResolved = ".capsulad"
+			}
+		}
+		if err := bootrestart.Eligible(dataDirResolved, script); err != nil {
+			fmt.Fprintln(os.Stderr, "capsulad:", err)
+			os.Exit(1)
+		}
+		if err := bootrestart.Restart(dataDir, script, 45*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, "capsulad:", err)
+			os.Exit(1)
+		}
+		fmt.Println("capsulad restarted")
+		os.Exit(0)
+	}
 	ignoreHangup()
 	if handled, code := sandbox.HandleHelper(os.Args); handled {
 		os.Exit(code)
@@ -31,7 +68,7 @@ func main() {
 	rk := profile.RK3308Rev4Stock
 	fs := flag.NewFlagSet("capsulad", flag.ExitOnError)
 	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, rockchip-stock, amlogic-stock, amlogic-alpine")
-	fs.StringVar(&cfg.DataDir, "data-dir", "", "durable state directory (default .capsulad; production: /var/lib/capsulad)")
+	fs.StringVar(&cfg.DataDir, "data-dir", os.Getenv("CAPSULAD_DATA_DIR"), "durable state directory (default .capsulad; production: /var/lib/capsulad)")
 	fs.StringVar(&cfg.RunDir, "run-dir", "", "runtime directory (default <data-dir>/run)")
 	fs.StringVar(&cfg.SocketPath, "socket", "", "framework Unix socket (default <run-dir>/hal.sock)")
 	fs.StringVar(&cfg.WebUIAddr, "web-addr", "127.0.0.1:8443", "HTTPS Web UI listen address; empty disables it")

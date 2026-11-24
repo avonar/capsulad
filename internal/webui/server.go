@@ -55,12 +55,15 @@ var distFS embed.FS
 const mediaService = "capsulad.contracts.media.v1.MediaPlayerService"
 
 type Server struct {
-	Addr     string
-	TLS      *tls.Config
-	Conn     *grpc.ClientConn
-	Logs     *logbus.Bus
-	Platform string
-	Auth     *websecurity.Store
+	Addr           string
+	TLS            *tls.Config
+	Conn           *grpc.ClientConn
+	Logs           *logbus.Bus
+	Platform       string
+	DataDir        string
+	restartMu      sync.Mutex
+	restartPending bool
+	Auth           *websecurity.Store
 	// Discovery applies the saved mDNS host name. Optional: a daemon without a
 	// responder still renders and persists the setting.
 	Discovery discovery.Manager
@@ -150,6 +153,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.loginSubmit)
 	mux.HandleFunc("POST /api/logout", s.sessionOnly(s.logout))
 	mux.HandleFunc("POST /api/password", s.sessionOnly(s.changePassword))
+	mux.HandleFunc("POST /api/restart", s.sessionOnly(s.restartDaemon))
 	mux.HandleFunc("GET /api/status", s.anyAuth(s.apiStatus))
 	mux.HandleFunc("GET /api/cert.pem", s.anyAuth(s.certPEM))
 	mux.HandleFunc("GET /api/ca.pem", s.anyAuth(s.caPEM))

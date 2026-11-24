@@ -196,7 +196,7 @@ pub fn deadline_to_duration(timeout_ms: u32) -> Option<Duration> {
 
 pub enum OutCommand {
     Message(Vec<u8>),
-    HalfClose,
+    HalfClose(Option<Vec<u8>>),
 }
 
 pub enum OutEvent {
@@ -227,6 +227,7 @@ pub struct OutboundCall {
     final_status: Mutex<Option<FinalStatus>>,
     finished: AtomicBool,
     half_closed: AtomicBool,
+    half_close_mu: Mutex<()>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     refs: AtomicUsize,
     playback: Mutex<Option<PlaybackState>>,
@@ -271,6 +272,7 @@ impl OutboundCall {
             final_status: Mutex::new(None),
             finished: AtomicBool::new(false),
             half_closed: AtomicBool::new(false),
+            half_close_mu: Mutex::new(()),
             task: Mutex::new(None),
             refs: AtomicUsize::new(1),
             playback: Mutex::new(None),
@@ -372,13 +374,18 @@ impl OutboundCall {
     }
 
     pub fn half_close(&self) -> SdkResult<()> {
-        if self.half_closed.swap(true, Ordering::AcqRel) {
+        let _guard = self.half_close_mu.lock().unwrap();
+        if self.half_closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        if self.routed {
-            self.queue(OutCommand::Message(dynamic::routed_half_close()?))?;
-        }
-        self.queue(OutCommand::HalfClose)
+        let command = if self.routed {
+            OutCommand::HalfClose(Some(dynamic::routed_half_close()?))
+        } else {
+            OutCommand::HalfClose(None)
+        };
+        self.queue(command)?;
+        self.half_closed.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn cancel(&self) -> SdkResult<()> {
@@ -521,7 +528,12 @@ async fn run_call(
         while let Some(command) = rx.recv().await {
             match command {
                 OutCommand::Message(bytes) => yield RawMessage(bytes),
-                OutCommand::HalfClose => break,
+                OutCommand::HalfClose(frame) => {
+                    if let Some(bytes) = frame {
+                        yield RawMessage(bytes);
+                    }
+                    break;
+                }
             }
         }
     };

@@ -72,20 +72,25 @@ divided into four coloured arcs centred on the physical keys:
 | South | `play_pause` (marked circle) | Green | 659 Hz |
 | West | `volume_down` | Blue | 784 Hz |
 
-1. The game flashes the first colour on its ring arc and plays its tone.
-2. Repeat it by pressing the matching side key. A correct press keeps that arc
+1. The game waits 1 second in the ready state (`0000`, ring off) before the
+   first sequence plays.
+2. The game flashes the first colour on its ring arc and plays its tone.
+3. Repeat it by pressing the matching side key. A correct press keeps that arc
    lit, plays the same tone briefly and increments the score.
-3. Every completed round adds one random colour and replays the whole growing
-   sequence before accepting input again. Side keys are ignored during a
-   replay, while a round-complete display is shown, and during the error
-   display; only the centre is meaningful then.
-4. A wrong side key ends the round: the whole ring flashes white, a low falling
+4. Every completed round adds one random colour and, after a full 1 second
+   pause with side keys ignored, replays the whole growing sequence before
+   accepting input again. Side keys are ignored during a replay, while a
+   round-complete display is shown, and during the error display; only the
+   centre is meaningful then.
+5. A wrong side key ends the round: the whole ring flashes white, a low falling
    tone plays, the display shows four dashes, and then the final score. Press
    any side key to retry from score zero, or hold the centre to leave.
-5. Hold the unmarked centre for about 0.8 s to exit at any time. A shorter
+6. Hold the unmarked centre for about 0.8 s to exit at any time. A shorter
    centre tap shows the hold hint and pauses a replay; releasing it resumes the
    replay where it stopped. The hold time is measured from the press, so the
    exit does not wait for the animation.
+7. On a normal exit the display shows `good` for 500 ms and then `bye` for
+   500 ms before the owned outputs return to baseline.
 
 ### Score and progress
 
@@ -109,7 +114,8 @@ so the four side keys and the centre are game input and the framework's volume,
 mute, media and assistant actions pause. All four panel keys are the game's
 symbols. The centre remains the documented way out.
 
-On exit, failure or preemption the app:
+On a normal exit the display shows `good` for 500 ms and then `bye` for 500 ms
+before the owned outputs are released; on exit, failure or preemption the app:
 
 - cancels the speaker playback stream, discarding any queued tone;
 - cancels the touch input subscription;

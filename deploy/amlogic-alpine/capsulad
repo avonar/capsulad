@@ -19,6 +19,7 @@ description="Capsula Mini appliance daemon"
 : "${CAPSULAD_DATA_DIR:=/var/lib/capsulad}"
 command="${CAPSULAD_DATA_DIR}/capsulad"
 command_args="-platform amlogic-alpine -data-dir ${CAPSULAD_DATA_DIR} -web-addr 0.0.0.0:8443"
+export CAPSULAD_DATA_DIR CAPSULAD_SERVICE_HOOK="/etc/init.d/capsulad"
 command_background=true
 pidfile="/run/capsulad.pid"
 output_log="/var/log/capsulad.log"
@@ -32,6 +33,25 @@ depend() {
 start_pre() {
     checkpath --directory --mode 0750 "${CAPSULAD_DATA_DIR}"
     checkpath --directory --mode 0750 "${CAPSULAD_DATA_DIR}/run"
+    : > "${CAPSULAD_DATA_DIR}/run/capsulad.service" 2>/dev/null || true
+
+    # Global shell environment and CLI PATH (idempotent).
+    if [ -d /etc/profile.d ]; then
+        cat > /etc/profile.d/capsulad.sh <<EOF
+# Capsula Mini environment (managed by capsulad OpenRC service)
+export CAPSULAD_DATA_DIR="${CAPSULAD_DATA_DIR}"
+case ":\$PATH:" in
+    *":${CAPSULAD_DATA_DIR}:"*) ;;
+    *) export PATH="${CAPSULAD_DATA_DIR}:\$PATH" ;;
+esac
+EOF
+        chmod 0644 /etc/profile.d/capsulad.sh 2>/dev/null || true
+    fi
+    if [ -x "${CAPSULAD_DATA_DIR}/capsulad-cli" ] && [ -d /usr/bin ]; then
+        if [ -L /usr/bin/capsulad-cli ] || [ ! -e /usr/bin/capsulad-cli ]; then
+            ln -sfn "${CAPSULAD_DATA_DIR}/capsulad-cli" /usr/bin/capsulad-cli
+        fi
+    fi
     # The image ships meson_gxbb_wdt.ko but nothing in the default runlevel pulls
     # it in; without it there is no /dev/watchdog at all.
     if ! [ -e /dev/watchdog ]; then

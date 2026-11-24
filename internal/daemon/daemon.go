@@ -851,6 +851,7 @@ func (d *Daemon) Run() error {
 			d.logs.Errorf("webui", "", "init failed: %v", err)
 		} else {
 			web.Apps = d.reg
+			web.DataDir = d.cfg.DataDir
 			web.UserSettings = d.user
 			web.Assets = d.assets
 			web.Wifi = d.wifiMgr

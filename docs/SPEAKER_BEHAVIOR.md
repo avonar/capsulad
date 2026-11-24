@@ -765,3 +765,28 @@ Proof levels, the device-observed speaker scenarios and the host-only evidence a
 [VERIFICATION.md](VERIFICATION.md#speaker-output-and-interaction); the current device,
 acoustic and optical gates are under [Open gates](VERIFICATION.md#open-gates). This page states
 the behavior; it does not duplicate the evidence record.
+
+## Packaged apps
+
+### Simon
+
+- A run waits `1000 ms` in the ready state (`0000`, ring off) before the first sequence plays, and
+  every later round waits `1000 ms` after the round-complete display before replaying the sequence.
+  Side keys are ignored during those pauses; only the centre remains meaningful.
+- A normal in-app exit shows `good` on the segment display for `500 ms`, then `bye` for `500 ms`,
+  before releasing the speaker, input subscription, captures and presentations back to baseline.
+  Audio stops at the start of that announcement; preemption cancels the wait.
+
+### Settings restart
+
+- Restart is an admin-confirmed action on a selected provider. It performs no settings mutation if
+  cancelled, distinguishes accepted from healthy, applies only to the managed service, and ordinary
+  reconnect behaviour otherwise applies. Physical restart behaviour is not yet device-tested.
+
+### Soundboard
+
+- The centre edge triggers a warmed bounded cache through the native binary QuickJS PCM path before
+  visual setup.
+- The latest press replaces any prior running sound.
+- Drain is clean on normal completion; abort or ownership loss stops promptly.
+- No acoustic zero-delay guarantee is claimed.

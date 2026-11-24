@@ -92,10 +92,6 @@ var ringBroken = false;
 var player = null;
 var playerWav = null;
 var playerOffset = 0;
-var playerChunkEnd = 0;
-var playerPiece = 0;
-var playerChunkText = "";
-var playerChunkOpen = false;
 var playerHalfClosed = false;
 var exiting = false;
 var exitReason = "";
@@ -196,6 +192,95 @@ function loadSettings() {
     log("settings: loaded sounds=" + sounds.length + " active=" + sounds[0].name);
   }
   active = 0;
+}
+var wavCache = {};
+var wavCacheOrder = [];
+var wavCacheBytes = 0;
+var WAV_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+var playerSound = null;
+var playerFeedbackShown = false;
+
+function isBusyError(err) {
+  if (!err) return false;
+  if (err.status === 13) return true;
+  if (typeof err.code === "number" && err.code === 13) return true;
+  return false;
+}
+
+function evictWavCache(neededBytes) {
+  while (wavCacheBytes + neededBytes > WAV_CACHE_MAX_BYTES && wavCacheOrder.length > 0) {
+    var victim = wavCacheOrder.shift();
+    if (victim === null || !Object.prototype.hasOwnProperty.call(wavCache, victim)) continue;
+    var entry = wavCache[victim];
+    delete wavCache[victim];
+    if (entry) wavCacheBytes -= entry.bytes;
+    if (wavCacheBytes < 0) wavCacheBytes = 0;
+  }
+}
+
+function cachedWav(sound) {
+  var path = sound.asset;
+  var revision = null;
+  try {
+    revision = capsulad.assetRevision(path);
+  } catch (err) {
+    log("cannot stat " + path + ": " + String(err && err.message || err));
+    return null;
+  }
+  if (revision === null || revision === undefined) {
+    log("cannot load " + path + ": no such asset");
+    if (Object.prototype.hasOwnProperty.call(wavCache, path)) {
+      var old = wavCache[path];
+      delete wavCache[path];
+      var idx = wavCacheOrder.indexOf(path);
+      if (idx >= 0) wavCacheOrder.splice(idx, 1);
+      if (old) wavCacheBytes -= old.bytes;
+      if (wavCacheBytes < 0) wavCacheBytes = 0;
+    }
+    return null;
+  }
+  var entry = wavCache[path];
+  if (entry && entry.revision === revision) {
+    // Refresh LRU position without rereading.
+    var pos = wavCacheOrder.indexOf(path);
+    if (pos >= 0) {
+      wavCacheOrder.splice(pos, 1);
+      wavCacheOrder.push(path);
+    }
+    return entry.wav;
+  }
+  // If revision changed, drop stale entry first.
+  if (entry) {
+    delete wavCache[path];
+    var oldPos = wavCacheOrder.indexOf(path);
+    if (oldPos >= 0) wavCacheOrder.splice(oldPos, 1);
+    wavCacheBytes -= entry.bytes;
+    if (wavCacheBytes < 0) wavCacheBytes = 0;
+  }
+  var wav = null;
+  try {
+    wav = loadWav(path);
+  } catch (err) {
+    log("cannot load " + path + ": " + String(err && err.message || err));
+    return null;
+  }
+  var size = wav.bytes.length;
+  if (size > MAX_WAV_BYTES) {
+    log("cannot load " + path + ": file is larger than " + MAX_WAV_BYTES + " bytes");
+    return null;
+  }
+  if (size <= WAV_CACHE_MAX_BYTES) {
+    evictWavCache(size);
+    wavCache[path] = { revision: revision, wav: wav, bytes: size };
+    wavCacheOrder.push(path);
+    wavCacheBytes += size;
+  }
+  return wav;
+}
+
+function warmAssets() {
+  var i;
+  for (i = 0; i < sounds.length; i++) cachedWav(sounds[i]);
 }
 
 // --- output: segment ------------------------------------------------------
@@ -357,27 +442,6 @@ function shutdownRing() {
 
 // --- playback -------------------------------------------------------------
 
-var BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-function base64FromBytes(bytes) {
-  var out = "";
-  var i;
-  for (i = 0; i + 2 < bytes.length; i += 3) {
-    var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out += BASE64.charAt((n >> 18) & 63) + BASE64.charAt((n >> 12) & 63) +
-      BASE64.charAt((n >> 6) & 63) + BASE64.charAt(n & 63);
-  }
-  var left = bytes.length - i;
-  if (left === 1) {
-    var a = bytes[i] << 16;
-    out += BASE64.charAt((a >> 18) & 63) + BASE64.charAt((a >> 12) & 63) + "==";
-  } else if (left === 2) {
-    var b = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out += BASE64.charAt((b >> 18) & 63) + BASE64.charAt((b >> 12) & 63) +
-      BASE64.charAt((b >> 6) & 63) + "=";
-  }
-  return out;
-}
 
 function readU16(bytes, offset) {
   return bytes[offset] | (bytes[offset + 1] << 8);
@@ -486,11 +550,9 @@ function clearPlayer() {
   player = null;
   playerWav = null;
   playerOffset = 0;
-  playerChunkEnd = 0;
-  playerPiece = 0;
-  playerChunkText = "";
-  playerChunkOpen = false;
   playerHalfClosed = false;
+  playerSound = null;
+  playerFeedbackShown = false;
 }
 
 function abortPlayer() {
@@ -502,50 +564,81 @@ function abortPlayer() {
 }
 
 function playSound(sound) {
-  var wav;
-  try {
-    wav = loadWav(sound.asset);
-  } catch (err) {
-    log("cannot load " + sound.asset + ": " + String(err && err.message || err));
+  var wav = cachedWav(sound);
+  if (wav === null) {
     showName("----", NAME_SHOW_MS);
     return;
   }
-  showName(sound.name, NAME_SHOW_MS);
 
   abortPlayer();
-  var call = capsulad.open(AUDIO_SERVICE, "Playback", 3, 0);
-  call.send({ open: { endpointId: SPEAKER_ENDPOINT, format: wav.info.format } });
-  var event = call.recv(10000);
-  if (event === null || !event.started) {
-    call.cancel();
-    log("speaker playback did not open");
+  var call;
+  try {
+    call = capsulad.openPlayback(SPEAKER_ENDPOINT, {
+      sampleFormat: wav.info.format.sampleFormat,
+      rateHz: wav.info.format.sampleRateHz,
+      channels: wav.info.format.channels
+    });
+  } catch (err) {
+    log("speaker playback did not open: " + String(err && err.message || err));
     return;
   }
 
-  // The colour window starts when the speaker stream is open, so the ring
-  // cannot expire before the first chunk is encoded. Chunks then stream from
-  // the input loop, which keeps the deadline and a second press responsive.
-  var ringMS = Math.max(RING_MIN_MS, Math.min(RING_MAX_MS, wav.info.durationMs));
-  showColor(colorFor(sound), ringMS);
-
   player = call;
   playerWav = wav;
+  playerSound = sound;
   playerOffset = 0;
-  playerChunkOpen = false;
   playerHalfClosed = false;
-  log("playing " + sound.name + " asset=" + sound.asset +
-    " bytes=" + wav.info.dataSize + " ms=" + Math.round(wav.info.durationMs));
+  playerFeedbackShown = false;
+
+  var info = wav.info;
+  var firstSubmitted = false;
+  if (info.dataSize > 0) {
+    var firstEnd = Math.min(PLAY_FIRST_CHUNK_BYTES, info.dataSize);
+    firstEnd -= firstEnd % info.blockAlign;
+    if (firstEnd <= 0) firstEnd = info.blockAlign;
+    if (firstEnd > info.dataSize) firstEnd = info.dataSize - (info.dataSize % info.blockAlign);
+    if (firstEnd > 0) {
+      try {
+        call.writePCM(wav.bytes.subarray(info.dataStart, info.dataStart + firstEnd));
+        playerOffset = firstEnd;
+        firstSubmitted = true;
+      } catch (err) {
+        if (!isBusyError(err)) {
+          log("speaker playback failed: " + String(err && err.message || err));
+          abortPlayer();
+          return;
+        }
+      }
+    }
+    if (player !== null && playerOffset >= info.dataSize) endPlayerStream();
+  } else {
+    if (player !== null) endPlayerStream();
+  }
+
+  if (firstSubmitted || info.dataSize === 0) {
+    showName(sound.name, NAME_SHOW_MS);
+    var ringMS = Math.max(RING_MIN_MS, Math.min(RING_MAX_MS, wav.info.durationMs));
+    showColor(colorFor(sound), ringMS);
+    playerFeedbackShown = true;
+    log("playing " + sound.name + " asset=" + sound.asset +
+      " bytes=" + wav.info.dataSize + " ms=" + Math.round(wav.info.durationMs));
+  }
 }
 
 function endPlayerStream() {
   if (player === null || playerHalfClosed) return;
+  // Keep playerWav alive until half-close succeeds so a BUSY retry can
+  // re-enter this function without losing the stream state.
+  try {
+    player.halfClose();
+  } catch (err) {
+    if (isBusyError(err)) return;
+    log("speaker half-close failed: " + String(err && err.message || err));
+    abortPlayer();
+    return;
+  }
   playerHalfClosed = true;
-  playerChunkOpen = false;
-  playerChunkText = "";
-  // The bytes are no longer needed once the final chunk is queued; the call
-  // stays alive until pumpPlayer sees the drained stream end.
   playerWav = null;
-  player.halfClose();
 }
 
 // One bounded stretch of encoding and sending. Each pass converts at most a
@@ -556,51 +649,66 @@ function pumpAudio() {
   if (player === null || playerHalfClosed || playerWav === null) return;
   var info = playerWav.info;
   var deadline = Date.now() + PLAY_PUMP_BUDGET_MS;
-  do {
-    if (!playerChunkOpen) {
-      if (playerOffset >= info.dataSize) {
-        endPlayerStream();
-        return;
-      }
-      var width = playerOffset === 0 ? PLAY_FIRST_CHUNK_BYTES : PLAY_CHUNK_BYTES;
-      var end = Math.min(playerOffset + width, info.dataSize);
-      // Keep every chunk a whole number of frames for the opened format.
-      end -= end % info.blockAlign;
-      if (end <= playerOffset) {
-        endPlayerStream();
-        return;
-      }
-      playerChunkEnd = info.dataStart + end;
-      playerPiece = info.dataStart + playerOffset;
-      playerChunkText = "";
-      playerChunkOpen = true;
+  while (Date.now() < deadline) {
+    if (playerOffset >= info.dataSize) {
+      endPlayerStream();
+      return;
     }
-    var pieceEnd = Math.min(playerPiece + PLAY_SLICE_BYTES, playerChunkEnd);
-    playerChunkText += base64FromBytes(playerWav.bytes.subarray(playerPiece, pieceEnd));
-    playerPiece = pieceEnd;
-    if (playerPiece >= playerChunkEnd) {
-      var text = playerChunkText;
-      playerChunkText = "";
-      playerChunkOpen = false;
-      playerOffset = playerChunkEnd - info.dataStart;
-      player.send({ chunk: { pcm: text } });
-      if (playerOffset >= info.dataSize) {
-        endPlayerStream();
-        return;
-      }
+    var width = PLAY_CHUNK_BYTES;
+    var end = Math.min(playerOffset + width, info.dataSize);
+    // Keep every chunk a whole number of frames for the opened format.
+    end -= end % info.blockAlign;
+    if (end <= playerOffset) {
+      endPlayerStream();
+      return;
     }
-  } while (Date.now() < deadline);
+    try {
+      player.writePCM(playerWav.bytes.subarray(info.dataStart + playerOffset,
+        info.dataStart + end));
+    } catch (err) {
+      if (isBusyError(err)) return;
+      log("speaker playback failed: " + String(err && err.message || err));
+      abortPlayer();
+      return;
+    }
+    playerOffset = end;
+    if (!playerFeedbackShown && playerSound !== null) {
+      showName(playerSound.name, NAME_SHOW_MS);
+      var ringMS = Math.max(RING_MIN_MS, Math.min(RING_MAX_MS, playerWav.info.durationMs));
+      showColor(colorFor(playerSound), ringMS);
+      playerFeedbackShown = true;
+      log("playing " + playerSound.name + " asset=" + playerSound.asset +
+        " bytes=" + playerWav.info.dataSize + " ms=" + Math.round(playerWav.info.durationMs));
+    }
+    if (playerOffset >= info.dataSize) {
+      endPlayerStream();
+      return;
+    }
+  }
 }
 
 function pumpPlayer() {
   if (player === null) return;
   for (;;) {
-    var event = player.tryRecv(0);
+    var event;
+    try {
+      event = player.tryRecv(0);
+    } catch (err) {
+      log("speaker playback recv failed: " + String(err && err.message || err));
+      abortPlayer();
+      return;
+    }
     if (event === undefined) return;
     if (event === null) {
       var call = player;
       clearPlayer();
-      call.cancel();
+      try { call.cancel(); } catch (_) {}
+      return;
+    }
+    if (event.status && (typeof event.status === "number" ? event.status : event.status.code) !== 0) {
+      var code = typeof event.status === "number" ? event.status : event.status.code;
+      log("speaker playback refused code=" + code);
+      abortPlayer();
       return;
     }
     if (event.notice) {
@@ -841,6 +949,7 @@ function main() {
 
   try {
     loadSettings();
+    warmAssets();
     var unsupported = checkSupport();
     if (unsupported !== null) {
       log("unsupported: " + unsupported);

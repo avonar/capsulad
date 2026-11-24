@@ -252,6 +252,26 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `main.py` WAV parser and protobuf helpers under CPython, and the Internet Radio and Home
   Assistant bridge suites are nested Go modules. App-package installation and runs on the unit are
   recorded separately above with their own proof level.
+- The Simon contract suite now covers the full `1000 ms` first and subsequent turn pauses, ignored
+  gameplay input during those pauses, and the normal-exit `good` then `bye` announcement with
+  `500 ms` slots and clean teardown under preemption. Host-only deterministic proof:
+  `node --test apps/simon/test/*.test.mjs` (43 tests, 0 failures).
+- Simon real-host proof (isolated Mach-O simulator, read-only): first sequence logged at
+  `+1.004 s` after ready; a centre hold of `1019 ms` produced `exit reason=centre held 1019ms`,
+  the speaker stream closed before teardown, and captures/presentations released with exit code 0.
+  Host-only; no acoustic/optical measurement.
+- Soundboard host proof: `node --test apps/soundboard/test/*.test.mjs` (15/15) under a fake
+  QuickJS host, plus a built real QuickJS host with simulator probe using a 128-byte-offset/
+  320-byte PCM `Uint8Array` subview that received actual `PCM_S16LE`/48 kHz stereo Playback
+  started and then `STREAM_CLOSED`/playback finished after half-close. This is SDK/daemon
+  lifecycle proof only; it does not measure nonzero sink samples or physical/acoustic trigger
+  latency. Restart-host evidence is held pending browser CSRF verification.
+- Soundboard actual integration (rebuilt host): configured 100 ms WAV, centre injected via dev-admin;
+  app log `playing BEEP ... bytes=3200 ms=100`, playback opened at `S16LE/16 kHz/mono` and closed via
+  successful drain. Host lifecycle evidence only.
+- Browser proof (host simulator, signed-in embedded Settings): restart modal Cancel issued 0 POSTs;
+  Confirm transmitted an authenticated POST and displayed the daemon's unmanaged-install rejection
+  (HTTP 400). No actual device restart was exercised.
 - The native SDK's transport, HTTP, remote gRPC, stream, UDP, listener, mDNS and primitive paths
   are covered on the host, including TLS verification against an embedded test CA and loopback
   sockets. Device DNS, trust-store contents and LAN reachability are unverified.

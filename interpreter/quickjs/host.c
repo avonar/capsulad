@@ -432,7 +432,12 @@ static JSValue js_half_close(JSContext *ctx, JSValueConst this_val, int argc,
   }
   int32_t status = h->api->call_half_close(arg_handle(ctx, argv[0]));
   if (status != CAPSULAD_STATUS_OK) {
-    return throw_status(ctx, h, status);
+    char err[512];
+    capsulad_host_error(h, status, err, sizeof(err));
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, err));
+    JS_SetPropertyStr(ctx, e, "status", JS_NewInt32(ctx, status));
+    return JS_Throw(ctx, e);
   }
   return JS_UNDEFINED;
 }
@@ -637,6 +642,126 @@ static JSValue js_call_status(JSContext *ctx, JSValueConst this_val, int argc,
                       capsulad_host_text_len(detail.data, detail.len)));
   h->api->buf_free(detail);
   return result;
+}
+
+
+static JSValue js_audio_playback_open(JSContext *ctx, JSValueConst this_val, int argc,
+                                      JSValueConst *argv) {
+  (void)this_val;
+  capsulad_host *h = ctx_host(ctx);
+  if (argc < 2) {
+    return JS_ThrowTypeError(ctx, "audioPlaybackOpen(endpointId, options)");
+  }
+  size_t endpoint_len = 0;
+  const char *endpoint = arg_string(ctx, argv[0], &endpoint_len);
+  if (endpoint == NULL) {
+    return JS_EXCEPTION;
+  }
+  JSValue opts = argv[1];
+  int32_t sample_format = CAPSULAD_SAMPLE_FORMAT_PCM_S16LE;
+  JSValue sf = JS_GetPropertyStr(ctx, opts, "sampleFormat");
+  if (!JS_IsUndefined(sf) && !JS_IsNull(sf)) {
+    size_t sf_len = 0;
+    const char *sf_text = arg_string(ctx, sf, &sf_len);
+    if (sf_text == NULL) {
+      JS_FreeValue(ctx, sf);
+      JS_FreeCString(ctx, endpoint);
+      return JS_EXCEPTION;
+    }
+    if (strcmp(sf_text, "PCM_S16LE") == 0) {
+      sample_format = CAPSULAD_SAMPLE_FORMAT_PCM_S16LE;
+    } else if (strcmp(sf_text, "PCM_F32LE") == 0) {
+      sample_format = CAPSULAD_SAMPLE_FORMAT_PCM_F32LE;
+    } else {
+      JS_FreeCString(ctx, sf_text);
+      JS_FreeValue(ctx, sf);
+      JS_FreeCString(ctx, endpoint);
+      return JS_ThrowTypeError(ctx, "sampleFormat must be PCM_S16LE or PCM_F32LE");
+    }
+    JS_FreeCString(ctx, sf_text);
+  }
+  JS_FreeValue(ctx, sf);
+
+  uint32_t rate_hz = 0;
+  JSValue rate = JS_GetPropertyStr(ctx, opts, "rateHz");
+  if (!JS_IsUndefined(rate) && !JS_IsNull(rate)) {
+    int64_t value = 0;
+    if (JS_ToInt64(ctx, &value, rate) != 0) {
+      JS_FreeValue(ctx, rate);
+      JS_FreeCString(ctx, endpoint);
+      return JS_EXCEPTION;
+    }
+    rate_hz = (uint32_t)value;
+  }
+  JS_FreeValue(ctx, rate);
+
+  uint32_t channels = 0;
+  JSValue ch = JS_GetPropertyStr(ctx, opts, "channels");
+  if (!JS_IsUndefined(ch) && !JS_IsNull(ch)) {
+    int64_t value = 0;
+    if (JS_ToInt64(ctx, &value, ch) != 0) {
+      JS_FreeValue(ctx, ch);
+      JS_FreeCString(ctx, endpoint);
+      return JS_EXCEPTION;
+    }
+    channels = (uint32_t)value;
+  }
+  JS_FreeValue(ctx, ch);
+
+  capsulad_pcm_format format = {sample_format, rate_hz, channels, 0};
+  capsulad_handle call = CAPSULAD_HANDLE_INVALID;
+  int32_t status = h->api->audio_playback_open(
+      h->client, endpoint, endpoint_len, &format, 0, "", 0, &call);
+  JS_FreeCString(ctx, endpoint);
+  if (status != CAPSULAD_STATUS_OK) {
+    char err[512];
+    capsulad_host_error(h, status, err, sizeof(err));
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, err));
+    JS_SetPropertyStr(ctx, e, "status", JS_NewInt32(ctx, status));
+    return JS_Throw(ctx, e);
+  }
+  return JS_NewInt64(ctx, (int64_t)call);
+}
+
+static JSValue js_audio_playback_write(JSContext *ctx, JSValueConst this_val, int argc,
+                                       JSValueConst *argv) {
+  (void)this_val;
+  capsulad_host *h = ctx_host(ctx);
+  if (argc < 2) {
+    return JS_ThrowTypeError(ctx, "audioPlaybackWrite(call, bytes)");
+  }
+  uint64_t call = arg_handle(ctx, argv[0]);
+  if (JS_GetTypedArrayType(argv[1]) != JS_TYPED_ARRAY_UINT8) {
+    JS_ThrowTypeError(ctx, "expected a Uint8Array");
+    return JS_EXCEPTION;
+  }
+  size_t byte_offset = 0, byte_length = 0, bytes_per_element = 0;
+  JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[1], &byte_offset,
+                                         &byte_length, &bytes_per_element);
+  if (JS_IsException(buffer)) {
+    return JS_EXCEPTION;
+  }
+  size_t buf_size = 0;
+  uint8_t *base = JS_GetArrayBuffer(ctx, &buf_size, buffer);
+  JS_FreeValue(ctx, buffer);
+  if (base == NULL && byte_length > 0) {
+    return JS_ThrowTypeError(ctx, "invalid typed array backing store");
+  }
+  if (byte_offset > buf_size || byte_length > buf_size - byte_offset) {
+    return JS_ThrowTypeError(ctx, "typed array view is out of bounds");
+  }
+  const uint8_t *data = base + byte_offset;
+  int32_t status = h->api->audio_playback_write(call, data, byte_length, 0, 0, 0, 0);
+  if (status != CAPSULAD_STATUS_OK) {
+    char err[512];
+    capsulad_host_error(h, status, err, sizeof(err));
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, err));
+    JS_SetPropertyStr(ctx, e, "status", JS_NewInt32(ctx, status));
+    return JS_Throw(ctx, e);
+  }
+  return JS_UNDEFINED;
 }
 
 static JSValue js_notify_invocation(JSContext *ctx, JSValueConst this_val,
@@ -900,6 +1025,79 @@ done:
   return result;
 }
 
+static JSValue js_asset_revision(JSContext *ctx, JSValueConst this_val, int argc,
+                                    JSValueConst *argv) {
+  (void)this_val;
+  if (argc < 1 || !JS_IsString(argv[0])) {
+    return JS_ThrowTypeError(ctx, "assetRevision(path)");
+  }
+  size_t path_len = 0;
+  const char *path = arg_string(ctx, argv[0], &path_len);
+  if (path == NULL) {
+    return JS_EXCEPTION;
+  }
+  const char *relative = NULL;
+  size_t relative_len = 0;
+  if (!capsulad_asset_relative_path(path, path_len, &relative, &relative_len)) {
+    JS_FreeCString(ctx, path);
+    return JS_ThrowTypeError(ctx, "assetRevision: path must be /assets/<id>");
+  }
+
+  const char *root = getenv("CAPSULAD_ASSETS");
+  if (root == NULL || root[0] == '\0') {
+    JS_FreeCString(ctx, path);
+    return JS_ThrowInternalError(ctx, "CAPSULAD_ASSETS is not configured");
+  }
+
+  int fd = -1;
+  if (capsulad_open_regular_beneath(root, relative, relative_len, &fd) != 0) {
+    int saved = errno;
+    JS_FreeCString(ctx, path);
+    if (saved == ENOENT) {
+      return JS_NULL;
+    }
+    return JS_ThrowInternalError(ctx, "assetRevision: %s", strerror(saved));
+  }
+
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int saved = errno;
+    close(fd);
+    JS_FreeCString(ctx, path);
+    return JS_ThrowInternalError(ctx, "assetRevision: %s", strerror(saved));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    JS_FreeCString(ctx, path);
+    return JS_ThrowTypeError(ctx, "assetRevision: not a regular file");
+  }
+
+  char buffer[256];
+#if defined(__APPLE__)
+  long mtime_sec = (long)st.st_mtimespec.tv_sec;
+  long mtime_nsec = (long)st.st_mtimespec.tv_nsec;
+  long ctime_sec = (long)st.st_ctimespec.tv_sec;
+  long ctime_nsec = (long)st.st_ctimespec.tv_nsec;
+#else
+  long mtime_sec = (long)st.st_mtim.tv_sec;
+  long mtime_nsec = (long)st.st_mtim.tv_nsec;
+  long ctime_sec = (long)st.st_ctim.tv_sec;
+  long ctime_nsec = (long)st.st_ctim.tv_nsec;
+#endif
+  int written = snprintf(buffer, sizeof(buffer),
+                         "%llu:%llu:%llu:%ld.%09ld:%ld.%09ld",
+                         (unsigned long long)st.st_dev,
+                         (unsigned long long)st.st_ino,
+                         (unsigned long long)st.st_size,
+                         mtime_sec, mtime_nsec, ctime_sec, ctime_nsec);
+  close(fd);
+  JS_FreeCString(ctx, path);
+  if (written < 0 || (size_t)written >= sizeof(buffer)) {
+    return JS_ThrowInternalError(ctx, "assetRevision: metadata formatting failed");
+  }
+  return JS_NewString(ctx, buffer);
+}
+
 static JSValue js_stop(JSContext *ctx, JSValueConst this_val, int argc,
                        JSValueConst *argv) {
   (void)this_val;
@@ -947,6 +1145,8 @@ static int install_native(JSContext *ctx) {
   set_fn(ctx, native, "release", js_release, 1);
   set_fn(ctx, native, "call_info", js_call_info, 1);
   set_fn(ctx, native, "call_status", js_call_status, 1);
+  set_fn(ctx, native, "audio_playback_open", js_audio_playback_open, 2);
+  set_fn(ctx, native, "audio_playback_write", js_audio_playback_write, 2);
   set_fn(ctx, native, "notify_invocation", js_notify_invocation, 3);
   set_fn(ctx, native, "notify_action", js_notify_action, 3);
   set_fn(ctx, native, "client_info", js_client_info, 0);
@@ -955,6 +1155,7 @@ static int install_native(JSContext *ctx) {
   set_fn(ctx, native, "env", js_env, 0);
   set_fn(ctx, native, "read_package_file", js_read_package_file, 1);
   set_fn(ctx, native, "read_asset_file", js_read_asset_file, 1);
+  set_fn(ctx, native, "asset_revision", js_asset_revision, 1);
   set_fn(ctx, native, "stop", js_stop, 0);
 
   JSValue global = JS_GetGlobalObject(ctx);
@@ -1112,9 +1313,19 @@ static const char *prelude =
     "    c.halfClose();\n"
     "    return c;\n"
     "  }\n"
+    "  function openPlayback(endpointId, options) {\n"
+    "    const handle = n.audio_playback_open(endpointId, options === undefined || options === null ? {} : options);\n"
+    "    const call = track(new Call(handle, null));\n"
+    "    call.writePCM = function (bytes) {\n"
+    "      this._check();\n"
+    "      n.audio_playback_write(this._handle, bytes);\n"
+    "      return this;\n"
+    "    };\n"
+    "    return call;\n"
+    "  }\n"
     "  return {\n"
     "    start, run, on, stop: () => { n.stop(); },\n"
-    "    call, callBytes, open, openRouted, stream, routed, routedStream,\n"
+    "    call, callBytes, open, openRouted, stream, routed, routedStream, openPlayback,\n"
     "    notifyInvocation: (id, accepted, detail) => n.notify_invocation(id, accepted, detail),\n"
     "    notifyAction: (id, succeeded, detail) => n.notify_action(id, succeeded, detail),\n"
     "    info: () => JSON.parse(n.client_info()),\n"
@@ -1122,6 +1333,8 @@ static const char *prelude =
     "    registerDescriptors: (bytes) => n.register_descriptors(bytes),\n"
     "    readPackageFile: (path) => n.read_package_file(path),\n"
     "    readAssetFile: (path) => n.read_asset_file(path),\n"
+    "    assetRevision: (path) => n.asset_revision(path),\n"
+    "    assetRevision: (path) => n.asset_revision(path),\n"
     "    ready: () => n.ready(),\n"
     "    connected: () => n.connected(),\n"
     "    disconnected: () => n.disconnected(),\n"

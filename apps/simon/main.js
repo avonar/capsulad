@@ -94,12 +94,13 @@ for (var s = 0; s < SYMBOLS.length; s++) KEY_SYMBOL[SYMBOLS[s].key] = s + 1;
 
 var FLASH_ON_MS = 320;
 var FLASH_OFF_MS = 140;
-var START_PAUSE_MS = 350;
-var ROUND_PAUSE_MS = 260;
+var START_PAUSE_MS = 1000;
+var ROUND_PAUSE_MS = 1000;
 var ERROR_FLASH_ON_MS = 180;
 var ERROR_FLASH_OFF_MS = 120;
 var ERROR_FLASHES = 3;
 var HOLD_EXIT_MS = 800;
+var EXIT_DISPLAY_MS = 500;
 // Longest native input wait while an animation is in progress. The same slice
 // drains ownership events; the host makes it a bounded wait, not a busy spin.
 var INPUT_POLL_MS = 20;
@@ -143,6 +144,7 @@ var playingSymbol = 0;
 var centerDown = false;
 var centerDownNs = 0;
 var exiting = false;
+var normalExit = false;
 var exitReason = "";
 
 function log(message) {
@@ -555,6 +557,34 @@ function spin(ms) {
     if (readInput(remaining < INPUT_POLL_MS ? remaining : INPUT_POLL_MS, true)) return true;
   }
 }
+function pumpExitOwnership() {
+  if (drainPresentation(ringPresentation, "ring")) return true;
+  if (drainPresentation(segmentPresentation, "display")) return true;
+  if (drainCapture(panelCapture, "panel")) return true;
+  if (drainCapture(ringCapture, "ring")) return true;
+  if (drainCapture(segmentCapture, "display")) return true;
+  if (drainPlayback()) return true;
+  return false;
+}
+
+function spinExit(ms) {
+  var deadline = Date.now() + ms;
+  for (;;) {
+    if (pumpExitOwnership()) return true;
+    var remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    var slice = remaining < INPUT_POLL_MS ? remaining : INPUT_POLL_MS;
+    if (input !== null) {
+      var event = input.tryRecv(slice);
+      if (event === null) {
+        failStreamEnded();
+        return true;
+      }
+      if (event !== undefined) handleInput(event, true);
+    }
+    if (Date.now() >= deadline) return false;
+  }
+}
 
 // Idle wait for the player's turn. All side input is meaningful here; the
 // centre is always meaningful.
@@ -674,6 +704,7 @@ function handleCenter(pressed, eventNs) {
   centerDown = false;
   centerDownNs = 0;
   if (heldNs >= HOLD_EXIT_MS * 1000000) {
+    normalExit = true;
     exitReason = "centre held " + Math.round(heldNs / 1000000) + "ms";
     exiting = true;
     return;
@@ -861,6 +892,26 @@ function closePresentation(presentation) {
   }
   presentation.call.cancel();
 }
+// Normal in-app exit announces itself on the segment display before the owned
+// outputs are released back to baseline. Audio stops first; each word is held
+// for EXIT_DISPLAY_MS and the whole sequence is cancellable by preemption.
+function exitSequence() {
+  if (speaker !== null) {
+    speaker.cancel();
+    speaker = null;
+  }
+  ringOff();
+  // 7-segment masks for g, o, o, d.
+  if (segmentSupported && segmentPresentation !== null) {
+    showSegment([0x6f, 0x5c, 0x5c, 0x5e], false, [false, false, false, false]);
+  }
+  if (spinExit(EXIT_DISPLAY_MS)) return;
+  // 7-segment masks for b, y, e, (blank).
+  if (segmentSupported && segmentPresentation !== null) {
+    showSegment([0x7c, 0x6e, 0x79, 0x00], false, [false, false, false, false]);
+  }
+  spinExit(EXIT_DISPLAY_MS);
+}
 
 // Every exit path runs this once. Tone first so no cue outlives dismissal,
 // then input, then the captures and presentations so the framework's selected
@@ -967,10 +1018,12 @@ function main() {
 
   startGame();
   if (exiting) {
+    if (normalExit) exitSequence();
     shutdown();
     return;
   }
   waitForInput();
+  if (normalExit) exitSequence();
   shutdown();
 }
 

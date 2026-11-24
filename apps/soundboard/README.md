@@ -11,7 +11,7 @@ fresh random colour on every activation.
 | App ID | `org.capsulad.soundboard` |
 | Runtime | `quickjs` |
 | Needs | speaker, partial touch capture (centre and built-in swipes); an optional four-digit segment display and RGB ring |
-| Host API | `capsulad.readAssetFile` (the rebuilt QuickJS host) |
+| Host API | `capsulad.readAssetFile`, `capsulad.openPlayback`, `Call.writePCM` (the rebuilt QuickJS host) |
 | Package | `manifest.toml`, `main.js`, this guide, `ui/settings.html` |
 
 ## Sounds
@@ -25,12 +25,7 @@ Assets page -> upload beep.wav with the asset id audio/beep.wav
 
 Any standard RIFF/WAVE file with 16-bit PCM or 32-bit IEEE float samples is
 accepted; mono and multichannel files are resampled by the framework mixer. The
-app caps one sound at 8 MiB. A press opens the speaker stream and starts the
-colour window, then the input loop converts and queues the file in frame-aligned
-64 KiB chunks (a 12 KiB first chunk starts audio promptly), so the ring timer
-and a second press stay responsive while a large WAV streams. A missing,
-malformed or oversized file is logged and shows dashes; it does not end the
-run.
+The app caps one sound at 8 MiB. Assets are warmed into a bounded in-memory cache at startup, so a press does not wait for the shared store read. A press opens the speaker stream, submits its first PCM frame before the ring/segment visual setup, then streams the rest from the input loop. A missing, malformed or oversized file is logged and shows dashes; it does not end the run.
 
 ## Settings
 

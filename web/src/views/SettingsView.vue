@@ -8,6 +8,7 @@ import MicrophoneControl from '../components/MicrophoneControl.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import Icon from '../components/Icon.vue'
 import { socket } from '../lib/ws.js'
+import { jsonHeaders } from '../lib/session.js'
 import { useSettings, useTopic } from '../lib/live.js'
 import { pct } from '../lib/format.js'
 import { notify } from '../lib/toast.js'
@@ -47,6 +48,8 @@ const resourceTimers = { display: null, ring: null }
 const busy = ref('')
 const btOverride = ref(null)
 const unpairTarget = ref(null)
+const restartOpen = ref(false)
+const restartBusy = ref(false)
 // The advertised name dialog keeps its own draft: an incoming overview or
 // settings snapshot must never overwrite what the administrator is typing.
 const adapterNameOpen = ref(false)
@@ -586,6 +589,24 @@ function scrollToHash() {
   })
 }
 
+async function confirmRestart() {
+  restartBusy.value = true
+  try {
+    const res = await fetch('/api/restart', { method: 'POST', credentials: 'same-origin', headers: jsonHeaders() })
+    if (!res.ok) {
+      let msg = t('settings.restartFailed')
+      try { const body = await res.json(); if (body.error) msg = body.error } catch (_) {}
+      throw new Error(msg)
+    }
+    notify.success(t('settings.restartRequested'))
+    restartOpen.value = false
+  } catch (e) {
+    notify.error(e?.message || t('settings.restartFailed'))
+  } finally {
+    restartBusy.value = false
+  }
+}
+
 onMounted(scrollToHash)
 
 function clearSearch() {
@@ -1016,6 +1037,16 @@ function jumpTo(id) {
       </section>
     </template>
 
+    <section class="card bg-base-100 shadow-sm">
+      <div class="card-body gap-3">
+        <h2 class="card-title text-base">{{ $t('settings.restartTitle') }}</h2>
+        <p class="text-sm text-base-content/60">{{ $t('settings.restartBody') }}</p>
+        <div>
+          <button type="button" class="btn btn-warning" @click="restartOpen = true">{{ $t('settings.restartConfirm') }}</button>
+        </div>
+      </div>
+    </section>
+
     <ModalDialog
       v-if="adapterNameOpen"
       :title="$t('settings.changeDeviceName')"
@@ -1073,6 +1104,16 @@ function jumpTo(id) {
         >
           <span v-if="busy === 'unpair'" class="loading loading-spinner loading-xs" aria-hidden="true"></span>
           {{ $t('settings.unpair') }}
+        </button>
+      </template>
+    </ModalDialog>
+    <ModalDialog v-if="restartOpen" :title="$t('settings.restartTitle')" @close="restartOpen = false">
+      <p class="text-sm">{{ $t('settings.restartBody') }}</p>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" @click="restartOpen = false" :disabled="restartBusy">{{ $t('common.cancel') }}</button>
+        <button type="button" class="btn btn-warning" :disabled="restartBusy" @click="confirmRestart">
+          <span v-if="restartBusy" class="loading loading-spinner loading-xs" aria-hidden="true"></span>
+          {{ $t('settings.restartConfirm') }}
         </button>
       </template>
     </ModalDialog>

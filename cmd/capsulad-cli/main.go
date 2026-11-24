@@ -31,6 +31,7 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/backend/rockchip/inspect"
+	"capsulad/internal/bootrestart"
 	"capsulad/internal/logbus"
 	"capsulad/internal/manifest"
 	"capsulad/internal/sandbox"
@@ -101,6 +102,8 @@ command:
 		exit(runPlatform(args, jsonOut))
 	case "deploy":
 		exit(runDeploy(args, dataDir, socket))
+	case "restart":
+		exit(runRestart(args, dataDir, socket))
 	case "dev":
 		exit(runDev(args, dataDir))
 	default:
@@ -1110,4 +1113,22 @@ func runDev(args []string, dataDir string) error {
 	}
 	fmt.Println(out)
 	return nil
+}
+
+// runRestart restarts the daemon through the boot service and waits for a
+// healthy framework API. It is the administrative restart entry point.
+func runRestart(args []string, dataDir, socket string) error {
+	initScript := ""
+	timeout := 45 * time.Second
+	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
+	fs.StringVar(&initScript, "init-script", "", "boot service invoked to restart the daemon")
+	fs.DurationVar(&timeout, "timeout", timeout, "time to wait for a healthy daemon after restart")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	dataDir = resolveDataDir(dataDir)
+	if initScript == "" {
+		initScript = bootrestart.DetectInitScript()
+	}
+	return bootrestart.Restart(dataDir, initScript, timeout)
 }

@@ -496,7 +496,12 @@
     "unpairBody": "Unpair {name}? It will be forgotten by Bluetooth and must pair again to reconnect.",
     "delayMinSec": "{minutes} min {seconds} s",
     "delayMin": "{minutes} min",
-    "delaySec": "{seconds} s"
+    "delaySec": "{seconds} s",
+    "restartTitle": "Restart speaker",
+    "restartBody": "Restart the capsulad daemon. The page reconnects automatically.",
+    "restartConfirm": "Restart",
+    "restartRequested": "Restart requested",
+    "restartFailed": "Restart request failed"
   },
   "application": {
     "refreshFailed": "The last refresh failed: {error}",

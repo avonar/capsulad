@@ -1089,3 +1089,10 @@ Offline inspection identifies the platform from the rootfs (stock init scripts, 
 `openrc-run`, Rockchip overlay/boot markers) and reports it in `capsulad-cli platform inspect`
 before applying any board-specific reading; an unrecognised tree reports `platform unknown`
 instead of Rockchip statuses.
+
+## Service restart
+
+- `capsulad restart` and `capsulad-cli restart` restart the daemon through the boot service and wait for health.
+- Service installation exposes `CAPSULAD_DATA_DIR` through `/etc/profile.d/capsulad.sh` (with runtime `$PATH` preserved) and links `capsulad-cli` into `/usr/bin` only when that path is absent or already a symlink.
+- Only managed service installs are restartable; eligibility requires the exact managed PID file in the requested data directory whose `/proc/<pid>/environ` contains both `CAPSULAD_DATA_DIR=<dataDir>` and `CAPSULAD_SERVICE_HOOK=<initScript>`, plus a capsulad executable. Marker files, generic live PIDs, and arbitrary init-script overrides do not qualify.
+- The web restart endpoint uses the current process platform and rejects simulators and unmanaged targets.

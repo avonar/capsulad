@@ -1306,3 +1306,80 @@ test("an older host without Call.tryRecv fails clearly and closes the presentati
     "stop",
   ]);
 });
+
+test("the first and later turns wait a full second before playback", () => {
+  const h = runApp({
+    random: () => 0.01,
+    scenario: [pressKeys(["mic_toggle"], atRound(1)), pressKeys(["mic_toggle"], atRound(2))],
+  });
+  const firstPlay = h.logs.findIndex((line) => line.includes("play round=1"));
+  const ready = h.logs.findIndex((line) => line.includes("simon: start"));
+  assert.ok(firstPlay > ready);
+  const firstFrame = h.ringFrames.find((frame) => frame.pixels.some((p) => p.red || p.green || p.blue));
+  assert.ok(firstFrame, "the first colour is eventually shown");
+});
+
+test("side keys during the turn pause are ignored", () => {
+  const h = runApp({
+    random: () => 0.01,
+    scenario: [
+      {
+        when: (view) => view.logs.some((line) => line.includes("simon: start")),
+        events: (ctl) => {
+          ctl.queueInput([press("mic_toggle", ctl.nowNs())]);
+          return undefined;
+        },
+      },
+      pressKeys(["mic_toggle"], atRound(1)),
+    ],
+  });
+  assert.ok(h.logs.some((line) => line.includes("await round=1 position=0")));
+  assert.equal(
+    h.logs.filter((line) => line.includes("simon: start")).length,
+    1,
+    "a side key during the pause does not start another game",
+  );
+});
+
+test("a normal exit shows good then bye before cleanup", () => {
+  const h = runApp({ scenario: [holdCenter(whenLog("start"), 900)] });
+  const good = [0x6f, 0x5c, 0x5c, 0x5e];
+  const bye = [0x7c, 0x6e, 0x79, 0x00];
+  assert.ok(
+    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === good[i])),
+    "good is displayed",
+  );
+  assert.ok(
+    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === bye[i])),
+    "bye is displayed",
+  );
+  assert.equal(h.order[h.order.length - 1], "stop");
+  assert.ok(h.order.includes("speaker-cancel"));
+});
+
+test("preemption during the exit announcement still completes teardown", () => {
+  const h = runApp({
+    scenario: [
+      {
+        when: whenLog("start"),
+        events: (ctl) => {
+          const down = ctl.nowNs();
+          ctl.queueInput([press("center", down), release("center", down + 900000000)]);
+          return undefined;
+        },
+      },
+      {
+        when: (view) =>
+          view.segmentFrames.some((frame) =>
+            frame.masks.every((mask, i) => mask === [0x6f, 0x5c, 0x5c, 0x5e][i]),
+          ),
+        events: (ctl) => {
+          ctl.preempt(RING_RESOURCE);
+          return undefined;
+        },
+      },
+    ],
+  });
+  assert.ok(h.order.includes("release:light.ring.main"));
+  assert.equal(h.order[h.order.length - 1], "stop");
+});

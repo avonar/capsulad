@@ -158,6 +158,8 @@ function runApp(options = {}) {
   const releases = [];
   const opened = [];
   let pending = [];
+  let busyRemaining = options.busyWrites || 0;
+  let busyHalfCloseRemaining = options.busyHalfCloses || 0;
   let captureSeq = 0;
   let presentationSeq = 0;
   let playlist = null;
@@ -243,10 +245,23 @@ function runApp(options = {}) {
   function makeCall(service, method, kind) {
     const record = callRecord(service, method, kind);
     const call = {
-      info: null,
+      record,
       send(value) { queueSend(record, value); return call; },
       sendBytes() { return call; },
+      writePCM(bytes) {
+        if (busyRemaining > 0) {
+          busyRemaining -= 1;
+          throw { status: 13, message: "BUSY" };
+        }
+        record.chunks.push(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+        record.chunkAt.push(now);
+        return call;
+      },
       halfClose() {
+        if (busyHalfCloseRemaining > 0) {
+          busyHalfCloseRemaining -= 1;
+          throw { status: 13, message: "BUSY" };
+        }
         if (record.service === AUDIO) record.recvQueue.push(null);
         return call;
       },
@@ -304,11 +319,16 @@ function runApp(options = {}) {
     handleInfo() { return {}; },
     readPackageFile() { throw new Error("not used"); },
     readAssetFile(path) {
-      if (!Object.prototype.hasOwnProperty.call(assets, path)) {
+      let bytes = null;
+      if (options.replaceAssetPath === path && now >= (options.replaceAssetAfterMs || Infinity)) {
+        bytes = options.replacementAsset;
+      } else if (Object.prototype.hasOwnProperty.call(assets, path)) {
+        bytes = assets[path];
+      } else {
         throw new Error(path + ": no such asset");
       }
       if (options.readCostMs) now += options.readCostMs;
-      const bytes = assets[path];
+
       const perByte = options.encodeMsPerByte || 0;
       if (!perByte) return bytes;
       // Model the device's single-threaded base64 cost by charging simulated
@@ -330,6 +350,16 @@ function runApp(options = {}) {
         },
       });
     },
+    assetRevision(path) {
+      let bytes = null;
+      if (options.replaceAssetPath === path && now >= (options.replaceAssetAfterMs || Infinity)) {
+        bytes = options.replacementAsset;
+      } else if (Object.prototype.hasOwnProperty.call(assets, path)) {
+        bytes = assets[path];
+      }
+      if (!bytes) return null;
+      return "rev_" + bytes.length + "_" + (bytes.length ? bytes[0] : 0);
+    },
     call(service, method, request) {
       if (service === CONFIG && method === "Get") return settingsSnapshot(sounds);
       if (service === DEVICE && method === "ListResources") {
@@ -346,6 +376,14 @@ function runApp(options = {}) {
     open(service, method, kind) {
       const call = makeCall(service, method, kind);
       if (service === INPUT) inputCall = call;
+      return call;
+    },
+    openPlayback(endpointId, format) {
+      const call = makeCall(AUDIO, "Playback", 3);
+      const record = call.record;
+      record.endpointId = endpointId;
+      record.format = snap(format);
+      record.recvQueue.push({ started: { streamId: "spk_1", actualFormat: format } });
       return call;
     },
     openRouted() { throw new Error("not used"); },
@@ -421,11 +459,11 @@ test("centre plays the active WAV and lights its fixed colour", () => {
   }));
   const audio = run.audioCalls.find((record) => record.chunks.length > 0);
   assert.ok(audio, "no playback chunks were sent");
-  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk, "base64")));
+  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk)));
   assert.deepEqual(pcm, dataChunk(beep));
-  assert.equal(audio.sent[0].open.endpointId, SPEAKER);
-  assert.deepEqual(audio.sent[0].open.format, {
-    sampleFormat: "PCM_S16LE", sampleRateHz: 16000, channels: 1,
+  assert.equal(audio.endpointId, SPEAKER);
+  assert.deepEqual(audio.format, {
+    sampleFormat: "PCM_S16LE", rateHz: 16000, channels: 1,
   });
   const coloured = run.frames.ring.filter((frame) =>
     frame.pixels.some(([r, g, b]) => r || g || b));
@@ -568,7 +606,7 @@ test("a slow WAV encode keeps the ring window and audio start concurrent", () =>
   const ringWindow = off.at - colour.at;
   assert.ok(Math.abs(ringWindow - ringMs) <= 150,
     "ring window " + ringWindow + " ms, expected " + ringMs + " ms");
-  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk, "base64")));
+  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk)));
   assert.deepEqual(pcm, dataChunk(slow));
 });
 
@@ -589,16 +627,64 @@ test("a second centre press replaces the stream and the colour safely", () => {
       { after: 900, event: { key: { key: "center", pressed: true } } },
     ],
   });
-  const streams = run.audioCalls.filter((record) => record.sent.some((value) => value.open));
+  const streams = run.audioCalls.filter((record) => record.endpointId === SPEAKER);
   assert.equal(streams.length, 2, "expected two playback streams");
   assert.ok(streams[0].chunks.length > 0, "the first stream sent no audio before the switch");
   assert.equal(streams[0].cancelled, true, "the first stream was not cancelled");
   const lastFirstChunk = streams[0].chunkAt[streams[0].chunkAt.length - 1];
   assert.ok(lastFirstChunk <= streams[0].cancelledAt,
     "the first stream emitted audio after it was cancelled");
-  const pcm = Buffer.concat(streams[1].chunks.map((chunk) => Buffer.from(chunk, "base64")));
+  const pcm = Buffer.concat(streams[1].chunks.map((chunk) => Buffer.from(chunk)));
   assert.deepEqual(pcm, dataChunk(second));
   assert.equal(run.frames.ring.some((frame) =>
     frame.pixels.some(([r, g, b]) => r === 0 && g === 255 && b === 0)), true,
   "the second sound's colour never reached the ring");
+});
+
+test("busy first PCM write retries and eventually plays", () => {
+  const run = runApp(base({
+    busyWrites: 1,
+    endAfter: 500,
+    events: [{ after: 100, event: { key: { key: "center", pressed: true } } }],
+  }));
+  const audio = run.audioCalls.find((record) => record.chunks.length > 0);
+  assert.ok(audio, "no playback chunks were sent");
+  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk)));
+  assert.deepEqual(pcm, dataChunk(beep));
+  assert.equal(run.logs.some((line) => line.includes("playing BEEP")), true);
+});
+
+test("busy half-close retries and drains without cancellation", () => {
+  const run = runApp(base({
+    busyHalfCloses: 1,
+    endAfter: 500,
+    events: [{ after: 100, event: { key: { key: "center", pressed: true } } }],
+  }));
+  const audio = run.audioCalls.find((record) => record.chunks.length > 0);
+  assert.ok(audio, "no playback chunks were sent");
+  const pcm = Buffer.concat(audio.chunks.map((chunk) => Buffer.from(chunk)));
+  assert.deepEqual(pcm, dataChunk(beep));
+});
+
+test("replaced asset plays on later press without restart", () => {
+  const replacement = wav({ rate: 16000, channels: 1, seconds: 0.05, frequency: 880 });
+  const run = runApp(base({
+    replaceAssetPath: "/assets/beep.wav",
+    replaceAssetAfterMs: 10250,
+    replacementAsset: replacement,
+    endAfter: 700,
+    events: [
+      { after: 100, event: { key: { key: "center", pressed: true } } },
+      { after: 400, event: { key: { key: "center", pressed: true } } },
+    ],
+  }));
+  const streams = run.audioCalls.filter((record) => record.endpointId === SPEAKER);
+  assert.equal(streams.length, 2, "expected two playback streams");
+  const firstPcm = Buffer.concat(streams[0].chunks.map((chunk) => Buffer.from(chunk)));
+  const secondPcm = Buffer.concat(streams[1].chunks.map((chunk) => Buffer.from(chunk)));
+  assert.deepEqual(firstPcm, dataChunk(beep));
+  assert.deepEqual(secondPcm, dataChunk(replacement));
+  const coloured = run.frames.ring.filter((frame) =>
+    frame.pixels.some(([r, g, b]) => r || g || b));
+  assert.ok(coloured.length > 0, "audio feedback was not shown");
 });

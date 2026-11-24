@@ -1091,11 +1091,13 @@ var wav = capsulad.readPackageFile("audio/ding.wav");
 | `capsulad.stream(service, method, request?, timeoutMs?)` | → `Call` | `open` + send + half-close. |
 | `capsulad.routed(appId, service, method, request?, timeoutMs?)` | → decoded JSON | One-shot routed unary. |
 | `capsulad.routedStream(appId, service, method, request?, timeoutMs?)` | → `Call` | Routed stream with the request already sent. |
+| `capsulad.openPlayback(endpointId, options)` | → `Call` | Opens a playback stream; `options` is `{sampleFormat: "PCM_S16LE"|"PCM_F32LE", rateHz, channels}`. Returns a tracked `Call`. |
 | `capsulad.notifyInvocation(id, accepted, detail?)` | — | Reports an invocation outcome. |
 | `capsulad.notifyAction(id, succeeded, detail?)` | — | Reports an action outcome. |
 | `capsulad.registerDescriptors(bytes)` | — | Enables the JSON path for your own messages. |
 | `capsulad.readPackageFile(path)` | → `Uint8Array` | Reads one regular file below `capsulad.env.appDir`; slash-relative path, no `..`, at most 8 MiB. Throws a catchable `Error` on failure. |
 | `capsulad.readAssetFile(path)` | → `Uint8Array` | Reads one regular file from the shared store by canonical `/assets/<asset-id>` path; at most 32 MiB, no host path or escape. Throws a catchable `Error` on failure. |
+| `capsulad.assetRevision(path)` | → `string` or `null` | Opaque comparable metadata revision for one canonical `/assets/<asset-id>` path; no content read/hash. Returns `null` for a missing file and throws on an invalid path or other failure. |
 | `capsulad.info()`, `capsulad.handleInfo(handle)` | → object | Diagnostics. |
 | `capsulad.state()`, `.ready()`, `.connected()`, `.disconnected()` | — | Bus state. |
 | `capsulad.env` | object | `{socket, runId, appId, sdk, library, appDir}`. |
@@ -1118,6 +1120,8 @@ var wav = capsulad.readPackageFile("audio/ding.wav");
 | `status()` | `{code, detail}` of the terminal gRPC status. |
 | `info` | Inbound calls only, set at construction: `{call_id, caller_run_id, grpc_service, rpc_name, deadline_monotonic_ns}`. The relay leaves `deadline_monotonic_ns` at `0`; rely on `cancel` instead. `null` for calls you opened. |
 | `callInfo()` | `{kind, direction, service, method, target_app_id, routed, call_id, grpc_code, ended}` describing the call object itself. |
+
+`Call` objects opened by `capsulad.openPlayback` additionally expose `writePCM(bytes)` (Uint8Array), which sends whole interleaved PCM frames through the native binary path and returns the same `Call`.
 
 All keys on both objects are snake_case, exactly as the engine emits them.
 

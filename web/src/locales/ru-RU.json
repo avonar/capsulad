@@ -496,7 +496,12 @@
     "unpairBody": "Отменить сопряжение {name}? Bluetooth забудет устройство, и для повторного подключения потребуется сопряжение заново.",
     "delayMinSec": "{minutes} мин {seconds} с",
     "delayMin": "{minutes} мин",
-    "delaySec": "{seconds} с"
+    "delaySec": "{seconds} с",
+    "restartTitle": "Перезапуск колонки",
+    "restartBody": "Перезапустить демон capsulad. Страница подключится автоматически.",
+    "restartConfirm": "Перезапустить",
+    "restartRequested": "Запрошен перезапуск",
+    "restartFailed": "Не удалось запросить перезапуск"
   },
   "application": {
     "refreshFailed": "Последнее обновление не удалось: {error}",

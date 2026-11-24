@@ -215,6 +215,25 @@ vendor_start() {
     fi
 }
 
+install_cli_env() {
+    if [ -d /etc/profile.d ]; then
+        cat > /etc/profile.d/capsulad.sh <<EOF
+# Capsula Mini environment (managed by capsulad boot hook)
+export CAPSULAD_DATA_DIR="$DIR"
+case ":\$PATH:" in
+    *":$DIR:"*) ;;
+    *) export PATH="$DIR:\$PATH" ;;
+esac
+EOF
+        chmod 0644 /etc/profile.d/capsulad.sh 2>/dev/null || true
+    fi
+    if [ -x "$DIR/capsulad-cli" ] && [ -d /usr/bin ]; then
+        if [ -L /usr/bin/capsulad-cli ] || [ ! -e /usr/bin/capsulad-cli ]; then
+            ln -sfn "$DIR/capsulad-cli" /usr/bin/capsulad-cli
+        fi
+    fi
+}
+
 # The RK3308 routes the Bluetooth UART interrupt to CPU0, which also runs the
 # daemon and the wakeword inference. Under load hci_uart reports framing errors
 # and A2DP drops 100 ms chunks. Move the UART IRQ to CPU3.
@@ -238,6 +257,7 @@ start() {
         return 0
     fi
     pin_bluetooth_irq
+    install_cli_env
     probe
     case $? in
     0)
@@ -261,7 +281,7 @@ start() {
     # it first so the new supervisor owns /dev/watchdog on its first open.
     release_feeder
     log "starting $CAPSULAD"
-    nohup "$CAPSULAD" -platform rockchip-stock -data-dir "$DIR" \
+    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform rockchip-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &
     if wait_up; then
         log "daemon healthy"
