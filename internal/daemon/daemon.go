@@ -167,6 +167,8 @@ type Daemon struct {
 
 	resources map[string]*frameworkv1.ResourceInfo
 	resOrder  []string
+	// ringSubmission is published without holding a lock across hardware I/O.
+	ringSubmission ringSubmissionState
 
 	pres     *presentations.Manager
 	builtins *builtinProviders
