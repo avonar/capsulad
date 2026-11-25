@@ -46,13 +46,13 @@ func ColonDots(elapsedNS uint64) (top, bottom bool) {
 // KeyDigit maps a panel key to the digit shown while it is held.
 func KeyDigit(key string) int {
 	switch key {
-	case "mic_toggle":
+	case "up":
 		return 1 // north
-	case "volume_up":
+	case "right":
 		return 2 // east
-	case "play_pause":
+	case "down":
 		return 3 // south
-	case "volume_down":
+	case "left":
 		return 4 // west
 	case "center":
 		return 5 // centre

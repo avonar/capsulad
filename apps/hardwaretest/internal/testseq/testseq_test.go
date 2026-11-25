@@ -26,8 +26,8 @@ func TestDigitGlyphs(t *testing.T) {
 
 func TestKeyDigit(t *testing.T) {
 	want := map[string]int{
-		"mic_toggle": 1, "volume_up": 2, "play_pause": 3,
-		"volume_down": 4, "center": 5,
+		"up": 1, "right": 2, "down": 3,
+		"left": 4, "center": 5,
 	}
 	for key, digit := range want {
 		if got := KeyDigit(key); got != digit {

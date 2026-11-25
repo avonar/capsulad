@@ -44,10 +44,10 @@ the ownership precautions. Stop or cancel the app to release captures and audio.
 
    | Held key | Position | Display |
    |---|---|---|
-   | `mic_toggle` | north | `1` |
-   | `volume_up` | east | `2` |
-   | `play_pause` | south | `3` |
-   | `volume_down` | west | `4` |
+   | `up` | north | `1` |
+   | `right` | east | `2` |
+   | `down` | south | `3` |
+   | `left` | west | `4` |
    | `center` | centre | `5` |
 
    Releasing the key returns the display to `12:34` at the current colon phase.

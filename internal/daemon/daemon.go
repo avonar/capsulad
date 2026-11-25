@@ -646,6 +646,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		MicToggle:        func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
 		MicSwitch:        func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:  d.dev.Platform() == backend.PlatformFatCapsulaStock,
+		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
 		Release:          d.sendTouchRelease,
 		HoldToTalk:       func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:     d.dismissFrameworkAlerts,

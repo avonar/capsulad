@@ -29,7 +29,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
-| Panel input and gestures | Device: evdev shape and centre→edge delivery | Full-capture circles, hold summon and full-panel crossing unconfirmed with the deployed resolver | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
+| Panel input and gestures | Device: evdev key shape and edge-ordered delivery; simulator/unit: gesture-recognition contract | Physical gesture feel, cross-device consistency, wakeword-device handoff; Mini single-edge physical swipe is indistinguishable from a lone key edge and must not be claimed as multi-contact recognition; full-capture circles/hold/sweep remain device confirmation gates | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
 | Microphone gate and mute | Device: electrical GPIO state plus digital capture | Acoustic isolation beyond the measured loop unmeasured | [HARDWARE.md](HARDWARE.md#microphone-gate-and-mute) |
 | Audio routing and mixer | Device: digital output (`master.monitor`) | Acoustic level, the 60 dB taper and room response unmeasured | [HARDWARE.md](HARDWARE.md#audio), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
 | Bluetooth, A2DP and AVRCP | Device: D-Bus state and one real source | Conformant SBC SEP acceptance, sustained listening, pre-daemon incoming connection, real AVRCP PDUs | [HARDWARE.md](HARDWARE.md#bluetooth) |
@@ -89,8 +89,9 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   Both volume releases were consumed by the gestures. Plain volume taps resolved as `tier=keys`
   on the press edge with no deferral, and opposite volume edges 1.5–3.3 s apart stayed steps.
 - The pad reports one key at a time, so a centre and an edge never overlap; the released-centre
-  window is the usable form. Recognition of a full-panel crossing, full-capture circles and the
-  700 ms hold summon remains open; see [Open gates](#open-gates).
+  window is the usable form. A physical swipe reported as a single key pair is indistinguishable
+  from a tap. Recognition of a full-panel crossing, full-capture circles and the 700 ms hold
+  summon remains open; these earlier uncaptured observations do not verify partial-capture buffering.
 
 ### Microphone gate and privacy indication
 
@@ -269,8 +270,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 
 - **Namespaces and seccomp.** The stock kernel offers mount namespaces only. Sandboxing is a
   read-only mount namespace plus a distinct UID; native apps are trusted code.
-- **Raw touch coordinates.** There is no coordinate panel: `coordinates_available=false` and
-  `full_raw_available=false`. Full-panel delivery remains available.
+- **Mini raw touch coordinates.** The Mini has no coordinate panel: `coordinates_available=false`
+  and `full_raw_available=false`. Full-panel key delivery remains available. Fat has a coordinate
+  panel, but its deployed recognizer and provisional centre radius remain unverified on-device.
 - **Amlogic bring-up.** Both Amlogic A113X platforms are implemented, but nothing on that board was
   probed. The stock clock panel's vendor ABI is unrecovered, so it is reported `UNVERIFIED`; no
   parity with the RK3308 is claimed.
@@ -400,8 +402,9 @@ independent. The Clock is headless and there is no microphone GPIO gate.
 
 These are operator physical observations, not proof of end-to-end microphone capture,
 framework driver LED output, gamma, audio levels, deployed gesture behavior or Capsule-15
-boot/radio behavior. No capsulad or app binary has been run on the observed unit.
-Prior host checks do not establish device behavior. No published release is claimed.
+boot/radio behavior. The Fat centre radius and touchdown-key regions are provisional and need
+human calibration. No capsulad or app binary has been run on the observed unit; prior host checks
+do not establish device behavior. No published release is claimed.
 
 Physical gates remain open. Evidence:
 

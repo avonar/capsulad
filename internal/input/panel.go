@@ -26,30 +26,25 @@ import (
 // next.
 //
 // Two consequences drive this resolver:
+// A bare volume edge is indistinguishable from a deliberate volume tap, so it
+// resolves immediately. Opposite volume edges may still form an inferred swipe.
 //
-//   - A bare volume edge is indistinguishable from a deliberate volume tap, so
-//     it resolves as its own key on its own edge. Nothing waits for a possible
-//     opposite edge: no contact is ever deferred, and a lone tap has zero added
-//     latency.
-//   - The centre key is the usual gesture evidence. A swipe is recognized when
-//     the centre appears in the contact sequence: a volume edge pressed while
-//     the centre is still down (no press-gap bound, because a deliberate
-//     two-finger action is naturally slower than panelInterContact), a centre
-//     released and followed by an edge inside panelCentreGateWindow (the usable
-//     form: this pad reports one key at a time), or the documented opposite ->
-//     centre -> direction chain. A full crossing of the pad can also report
-//     only its two end-stop edges; opposite volume edges pressed inside
-//     panelFullSwipeWindow with no centre between them are one full-panel
-//     swipe.
+// The centre key is the usual gesture evidence. A swipe is recognized when
+// the centre appears in the contact sequence: a volume edge pressed while the
+// centre is still down, a centre released and followed by an edge inside
+// panelCentreGateWindow, or the documented opposite -> centre -> direction
+// chain.
 //
-// Every key keeps its own press/release semantics and acts immediately; a
-// gesture suppresses only the contact that completes it. Because nothing is
-// deferred, the first opposite edge of a chain has already produced its own
-// volume step when the direction edge resolves the gesture. The measured
-// hardware emits one key per swipe, so the chain is a documented shape rather
-// than an observed one. A full-panel crossing is resolved the same way: the
-// leading edge has already stepped, so the second edge reverts that one step
-// and suppresses its own; a lone tap and a slow opposite pair are unaffected.
+// Mini single-edge physical limitation: real hardware may report a physical
+// swipe as a single indistinguishable key edge pair. The resolver must not
+// claim a multi-contact swipe from such evidence. Only distinguishable ordered
+// key paths produce a swipe; otherwise the event remains its normal key action.
+//
+// In partial capture, app-owned centre and play/pause edges wait for bounded
+// ordered gesture resolution. Framework-owned volume and mute remain immediate.
+// A matched gesture consumes the pending app edges; otherwise they are replayed.
+// The measured hardware emits one key per swipe, so the chain is a documented
+// shape rather than an observed one.
 const (
 	// panelInterContact bounds the press-to-press distance of the chain and of
 	// every shadow that is not a centre gate. The released centre gate uses
@@ -138,16 +133,122 @@ type panelContact struct {
 	stepApplied bool
 }
 
-// panelSequence is the bounded shadow of recent contacts. It never delays a
-// key: it exists only to recognize a gesture whose evidence spans more than one
-// contact. The fixed array keeps the event path allocation-free.
+// panelSequence is the bounded shadow of recent contacts and partial-capture
+// app edges. Fixed arrays keep the event path bounded.
 type panelSequence struct {
-	contacts [panelContactLimit]panelContact
-	n        int
+	contacts             [panelContactLimit]panelContact
+	n                    int
+	pending              [panelContactLimit * 2]panelAppEdge
+	pendingN             int
+	pendingCapture       string
+	pendingTimer         *time.Timer
+	pendingGeneration    uint64
+	owner                string
+	mode                 routing.TouchMode
+	centreDeliveredPress uint64
+}
+
+type panelAppEdge struct {
+	key     string
+	pressed bool
+	ts      uint64
 }
 
 // reset clears the shadow without discarding its storage.
 func (s *panelSequence) reset() { s.n = 0 }
+
+type panelAppBatch struct {
+	edges   [panelContactLimit * 2]panelAppEdge
+	n       int
+	capture string
+}
+
+// takePanelPendingLocked stops the deadline and transfers the buffered edges.
+func (m *Manager) takePanelPendingLocked() panelAppBatch {
+	s := &m.panelSeq
+	b := panelAppBatch{edges: s.pending, n: s.pendingN, capture: s.pendingCapture}
+	if s.pendingTimer != nil {
+		s.pendingTimer.Stop()
+		s.pendingTimer = nil
+	}
+	s.pendingGeneration++
+	s.pendingN = 0
+	s.pendingCapture = ""
+	return b
+}
+
+func (m *Manager) deliverPanelBatch(b panelAppBatch) {
+	centrePress := m.panelSeq.centreDeliveredPress
+	for i := range b.n {
+		e := b.edges[i]
+		m.applyAppPanelKey(e.key, e.pressed, e.ts, b.capture)
+		if e.key == "center" {
+			if e.pressed {
+				centrePress = e.ts
+				m.panelSeq.centreDeliveredPress = e.ts
+			} else {
+				if centrePress != 0 && e.ts >= centrePress && e.ts-centrePress < uint64(400*time.Millisecond) {
+					m.deliver(b.capture, backend.InputEvent{MonotonicNS: e.ts,
+						Gesture: &backend.GestureEvent{ID: "tap", Phase: "end"}})
+				}
+				m.panelSeq.centreDeliveredPress = 0
+			}
+		}
+	}
+}
+
+// Routing selection can change before OnRoutingChanged acquires panelExecMu.
+func (m *Manager) deliverPendingPanelBatch(b panelAppBatch) {
+	if b.n == 0 {
+		return
+	}
+	owner, _, mode := m.state()
+	if mode == routing.TouchPartial && owner == b.capture {
+		m.deliverPanelBatch(b)
+	}
+}
+
+// schedulePanelPendingLocked bounds how long a possible app-owned contact can
+// remain undecided. The timer shares panelExecMu with routing and input.
+func (m *Manager) schedulePanelPendingLocked() {
+	s := &m.panelSeq
+	if s.pendingN == 0 || s.n == 0 {
+		return
+	}
+	last := &s.contacts[s.n-1]
+	deadline := last.pressNS + uint64(panelInterContact)
+	if last.key == "center" {
+		deadline = last.pressNS + uint64(panelGestureTotal)
+		if last.released {
+			deadline = last.releaseNS + uint64(panelCentreGateWindow)
+		}
+	} else if last.key == "volume_up" || last.key == "volume_down" {
+		deadline = last.pressNS + uint64(panelFullSwipeWindow)
+	}
+	if s.pendingTimer != nil {
+		s.pendingTimer.Stop()
+	}
+	s.pendingGeneration++
+	gen := s.pendingGeneration
+	now := m.clock.NowNS()
+	delay := time.Duration(0)
+	if deadline > now {
+		delay = time.Duration(deadline - now)
+	}
+	s.pendingTimer = time.AfterFunc(delay, func() {
+		m.panelExecMu.Lock()
+		defer m.panelExecMu.Unlock()
+		m.panelMu.Lock()
+		if m.panelSeq.pendingGeneration != gen {
+			m.panelMu.Unlock()
+			return
+		}
+		b := m.takePanelPendingLocked()
+		m.panelSeq.reset()
+		m.panelMu.Unlock()
+		m.deliverPendingPanelBatch(b)
+	})
+}
 
 // retainHeldCentre restarts the shadow after a match with the centre contact
 // alone when it is still down. A held centre keeps gating further edge taps:
@@ -203,10 +304,10 @@ func panelPendingAllows(seq *panelSequence, key string, ts uint64) bool {
 	return panelWithin(last.pressNS, ts)
 }
 
-// completedHeldCentreGate reports whether the two newest contacts are the held
-// form of the centre gate: the centre is still down and the edge began inside
-// that hold. Only that shape keeps the centre as an anchor after a match.
-func (s *panelSequence) completedHeldCentreGate() bool {
+// heldCentreEdge reports a centre that is still down while the newest contact
+// is pressed on top of it. The volume edge is then part of the same motion
+// toward a perimeter chord, not a late centre gate.
+func (s *panelSequence) heldCentreEdge() bool {
 	if s.n < 2 || panelTier(s) != "centre" {
 		return false
 	}
@@ -289,6 +390,19 @@ func appOwnedPanelKey(key string) bool { return key == "play_pause" || key == "c
 // handlePanelKey assumes the caller holds panelExecMu. Ownership was snapshot
 // under that lock, so panel bookkeeping cannot race a capture transition.
 func (m *Manager) handlePanelKey(e backend.InputEvent, captureID, appID string, mode routing.TouchMode) {
+	m.panelMu.Lock()
+	s := &m.panelSeq
+	if s.n > 0 && (s.owner != captureID || s.mode != mode) {
+		for i := range s.pendingN {
+			edge := s.pending[i]
+			if edge.pressed && m.panelDown[edge.key] {
+				m.panelSwallow[edge.key] = true
+			}
+		}
+		m.takePanelPendingLocked()
+		s.reset()
+	}
+	m.panelMu.Unlock()
 	ts := eventNS(m.clock, e.MonotonicNS)
 	if e.Key.Pressed {
 		m.panelPress(e.Key.Key, ts, captureID, appID, mode)
@@ -297,9 +411,8 @@ func (m *Manager) handlePanelKey(e backend.InputEvent, captureID, appID string, 
 	m.panelRelease(e.Key.Key, ts, captureID, appID, mode)
 }
 
-// panelPress resolves one contact's own action on its own press edge. Nothing
-// waits: the only contact whose action is withheld is the one that completes a
-// recognized gesture.
+// panelPress resolves a contact, buffering partial-capture app keys while they
+// can still participate in an ordered gesture.
 func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mode routing.TouchMode) {
 	m.panelMu.Lock()
 	if m.panelSwallow[key] {
@@ -316,6 +429,7 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 	m.panelDown[key] = true
 
 	seq := &m.panelSeq
+	var replay panelAppBatch
 	centreGap := time.Duration(-1)
 	centrePending := false
 	if seq.n > 0 && seq.contacts[seq.n-1].key == "center" {
@@ -358,7 +472,11 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 				panelTier(seq), reason, panelGapMS(panelGapFrom(seq.contacts[seq.n-1].pressNS, ts)),
 				panelInterContact/time.Millisecond, panelContactTrace(seq))
 		}
+		replay = m.takePanelPendingLocked()
 		seq.reset()
+	}
+	if seq.n == 0 {
+		seq.owner, seq.mode = captureID, mode
 	}
 	overlap := seq.joined()
 	seq.push(panelContact{key: key, pressNS: ts, overlapsPrevious: overlap})
@@ -394,8 +512,35 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 		m.logs.Infof("input", "", "panel gesture %s resolved tier=%s press_gap=%s window=%dms from %s",
 			gestureID, tier, panelGapMS(gap), panelGestureWindow(tier),
 			panelContactTrace(seq))
+		if mode == routing.TouchPartial {
+			pending := m.takePanelPendingLocked()
+			start := seq.n - 2
+			if tier == "chain" {
+				start = seq.n - 3
+			}
+			for i := range pending.n {
+				edge := pending.edges[i]
+				matched := false
+				for j := start; j < seq.n; j++ {
+					c := &seq.contacts[j]
+					if c.key == edge.key && ((edge.pressed && c.pressNS == edge.ts) ||
+						(!edge.pressed && c.released && c.releaseNS == edge.ts)) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					replay.capture = pending.capture
+					replay.edges[replay.n] = edge
+					replay.n++
+				} else if edge.pressed && m.panelDown[edge.key] {
+					m.panelSwallow[edge.key] = true
+					delete(m.panelForward, edge.key)
+				}
+			}
+		}
 		m.panelSwallow[key] = true
-		if seq.completedHeldCentreGate() {
+		if seq.heldCentreEdge() {
 			// The centre is still down: it stays the anchor for another edge
 			// tapped during the same physical hold. Its original press
 			// timestamp keeps the total gesture budget honest and its release
@@ -406,10 +551,18 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 			// stale centre for the next, unrelated edge to join.
 			seq.reset()
 		}
+	} else if mode == routing.TouchPartial && appOwnedPanelKey(key) {
+		seq.pending[seq.pendingN] = panelAppEdge{key: key, pressed: true, ts: ts}
+		seq.pendingN++
+		seq.pendingCapture = captureID
 	} else {
 		m.registerPanelPressLocked(key, mode, captureID)
 	}
+	if seq.pendingN > 0 {
+		m.schedulePanelPendingLocked()
+	}
 	m.panelMu.Unlock()
+	m.deliverPendingPanelBatch(replay)
 	if gestureID != "" {
 		if restore {
 			m.h.VolumeRestore(restoreLevel)
@@ -417,7 +570,7 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 		}
 		m.dispatchPanelGesture(gestureID, gestureMode, gestureCapture)
 	} else if mode == routing.TouchPartial && appOwnedPanelKey(key) {
-		m.applyAppPanelKey(key, true, ts, captureID)
+		// The app edge remains pending until the candidate resolves.
 	} else {
 		volumeKey := key == "volume_up" || key == "volume_down"
 		var priorVolume float64
@@ -474,6 +627,9 @@ func (m *Manager) panelRelease(key string, ts uint64, captureID, appID string, m
 	m.panelDown[key] = false
 	if m.panelSwallow[key] {
 		delete(m.panelSwallow, key)
+		if wasDown && key == "center" {
+			m.panelSeq.reset()
+		}
 		m.panelMu.Unlock()
 		m.logs.Debugf("input", "", "panel key %s release consumed by a gesture", key)
 		return
@@ -481,6 +637,21 @@ func (m *Manager) panelRelease(key string, ts uint64, captureID, appID string, m
 	if wasDown {
 		m.panelSeq.release(key, ts)
 		m.fullSeq.release(key, ts)
+		if m.panelSeq.pendingN > 0 {
+			m.schedulePanelPendingLocked()
+		}
+	}
+	if wasDown && m.panelSeq.pendingN > 0 && appOwnedPanelKey(key) {
+		for i := range m.panelSeq.pendingN {
+			if edge := m.panelSeq.pending[i]; edge.key == key && edge.pressed {
+				s := &m.panelSeq
+				s.pending[s.pendingN] = panelAppEdge{key: key, ts: ts}
+				s.pendingN++
+				m.schedulePanelPendingLocked()
+				m.panelMu.Unlock()
+				return
+			}
+		}
 	}
 	forward := m.panelForward[key]
 	delete(m.panelForward, key)
@@ -489,7 +660,9 @@ func (m *Manager) panelRelease(key string, ts uint64, captureID, appID string, m
 	m.panelMu.Unlock()
 
 	if forward != "" {
-		m.applyAppPanelKey(key, false, ts, forward)
+		b := panelAppBatch{n: 1, capture: forward}
+		b.edges[0] = panelAppEdge{key: key, ts: ts}
+		m.deliverPanelBatch(b)
 		return
 	}
 	if !handled || !wasDown {
@@ -819,6 +992,10 @@ func (m *Manager) dispatchPanelGesture(id string, mode routing.TouchMode, captur
 		if captureID == "" {
 			return
 		}
+		owner, _, currentMode := m.state()
+		if owner != captureID || currentMode != mode {
+			return
+		}
 		m.deliver(captureID, backend.InputEvent{MonotonicNS: m.clock.NowNS(),
 			Gesture: &backend.GestureEvent{ID: id, Phase: "end"}})
 		m.logs.Infof("input", "", "panel gesture %s delivered to capture %s (mode=%s)", id, captureID, mode)
@@ -901,6 +1078,7 @@ func (m *Manager) cancelPanelSequence(reason string) {
 	defer m.panelExecMu.Unlock()
 	m.panelMu.Lock()
 	had := m.panelSeq.n > 0
+	b := m.takePanelPendingLocked()
 	m.panelSeq.reset()
 	m.panelDown = map[string]bool{}
 	m.panelSwallow = map[string]bool{}
@@ -909,6 +1087,7 @@ func (m *Manager) cancelPanelSequence(reason string) {
 	m.fullSeq.reset()
 	m.fullDown = map[string]bool{}
 	m.panelMu.Unlock()
+	m.deliverPendingPanelBatch(b)
 	if had {
 		m.logs.Infof("input", "", "panel gesture recognition cancelled: %s", reason)
 	}
@@ -921,7 +1100,18 @@ func (m *Manager) cancelPanelSequence(reason string) {
 func (m *Manager) cancelPanelForRouting(captureID string, mode routing.TouchMode) {
 	m.panelExecMu.Lock()
 	defer m.panelExecMu.Unlock()
+	captureID, _, mode = m.state()
 	m.panelMu.Lock()
+	if mode != routing.TouchFull && m.panelSeq.n > 0 &&
+		m.panelSeq.owner == captureID && m.panelSeq.mode == mode {
+		// Input for the new owner can precede this routing callback. Its
+		// candidate is not the superseded shadow being cancelled.
+		m.fullSeq.reset()
+		m.fullDown = map[string]bool{}
+		m.panelMu.Unlock()
+		return
+	}
+	b := m.takePanelPendingLocked()
 	if mode == routing.TouchFull {
 		// Full capture bypasses panelRelease for the whole duration, so every
 		// framework key/release bookkeeping entry becomes stale even when no
@@ -935,15 +1125,17 @@ func (m *Manager) cancelPanelForRouting(captureID string, mode routing.TouchMode
 		m.panelForward = map[string]string{}
 		m.panelHandled = map[string]bool{}
 		m.panelMu.Unlock()
+		m.deliverPendingPanelBatch(b)
 		if had {
 			m.logs.Infof("input", "", "panel gesture recognition cancelled: capture ownership changed")
 		}
 		return
 	}
-	// A routing change ends any candidate that spans it: the shadow only
-	// recognizes a gesture, so dropping it never replays a key action.
+	// A routing change ends any candidate that spans it.
 	m.panelSeq.reset()
 	m.fullSeq.reset()
 	m.fullDown = map[string]bool{}
 	m.panelMu.Unlock()
+	m.deliverPendingPanelBatch(b)
 }
+

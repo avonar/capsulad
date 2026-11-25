@@ -67,10 +67,10 @@ divided into four coloured arcs centred on the physical keys:
 
 | Panel side | Key | Colour | Tone |
 |---|---|---|---|
-| North | `mic_toggle` | Red | 392 Hz |
-| East | `volume_up` | Yellow | 523 Hz |
-| South | `play_pause` (marked circle) | Green | 659 Hz |
-| West | `volume_down` | Blue | 784 Hz |
+| North | `up` | Red | 392 Hz |
+| East | `right` | Yellow | 523 Hz |
+| South | `down` (marked circle) | Green | 659 Hz |
+| West | `left` | Blue | 784 Hz |
 
 1. The game flashes the first colour on its ring arc and plays its tone.
 2. Repeat it by pressing the matching side key. A correct press keeps that arc

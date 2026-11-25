@@ -99,53 +99,33 @@ unverified. Neither end-to-end microphone capture nor framework LED output is pr
   (0x2c0 or 0x246) instead. A bare volume edge is therefore indistinguishable from a deliberate
   volume tap, so the **centre key is the measured gesture evidence on a single contact**; a
   whole-pad crossing that reports only its two end-stop edges is recognised from their order and
-  timing. The hardware event shape is in [HARDWARE.md](HARDWARE.md#touch-and-keys).
+  timing. **Mini single-edge physical limitation:** on real Mini hardware a physical swipe may be
+  reported as a single indistinguishable key edge pair. The contract does not claim multi-contact
+  swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe, and
+  otherwise the event remains its normal key action. No hardware claim is made beyond the observed
+  reporting contract. The hardware event shape is in [HARDWARE.md](HARDWARE.md#touch-and-keys).
 
-  **No contact is ever deferred.** Every press and release resolves its own action on its own edge,
-  so a lone volume tap has zero added latency and a release stops the volume ramp as before. Three
-  gesture forms are recognised:
-  - *centre gate*: a `center` press followed by a `volume_up`/`volume_down` press → `swipe_right` /
-    `swipe_left`. The panel reports one key at a time, so the usable form is a **centre tap followed
-    by an edge within 700 ms of the centre's release**; a centre that is still held when the edge is
-    pressed needs no press-gap allowance (only the 1500 ms total gesture budget applies). Only that
-    edge is suppressed; the centre keeps its own action, and the gate costs no volume latency because
-    nothing waits for it.
-  - *full-panel crossing*: `volume_down` then `volume_up`, or `volume_up` then `volume_down`, with
-    **no centre between them** and a press-to-press gap of at most 400 ms → `swipe_right` (west →
-    east, next) / `swipe_left` (east → west, previous). The first edge keeps its immediate action;
-    when the second edge resolves the gesture it is suppressed and the leading step is **reverted**
-    to the master level captured immediately before it, through the same canonical volume path. The
-    step is audible only for the length of the crossing, and a slow opposite pair (> 400 ms) or a
-    lone tap is unchanged: two deliberate steps or one step, with no deferral and no revert.
-    A crossing leaves **no volume side effect**: the volume overlay is closed rather than flashed for
-    a level the gesture takes back, and the source's mirrored level never carries the transient step,
-    because the mirror coalescer (450 ms) outlasts the 400 ms crossing window and only the restored
-    level is written.
-  - *chain*: opposite → centre → direction (`W,C,E` right; `E,C,W` left; `S,C,N` up; `N,C,S` down)
-    with each press gap at most 250 ms and at most 1500 ms in total. Only the direction contact is
-    suppressed — because nothing is deferred, the leading opposite edge has **already** produced
-    its own volume step or media toggle by the time the gesture resolves.
+  **Uncaptured Mini:** each key acts on its own edge without waiting for a possible gesture.
+  A centre contact followed by a volume edge, an opposite → centre → direction chain, or
+  a sufficiently close opposite-volume pair can resolve as a swipe. On a full-panel pair
+  the leading volume step has already acted and is reverted when the pair resolves. A lone
+  edge remains its ordinary key action. This inference does not make a single reported
+  physical key pair distinguishable from a tap.
 
-  Everything else is plain keys, immediately: a bare volume edge is one step, opposite edges more
-  than 400 ms apart are two steps, and a vertical pair or a perimeter traversal without the centre
-  keeps its individual actions (the transport key's 700 ms hold still applies). Circles
-  (`circle_cw`/`circle_ccw`, one closed perimeter traversal from any key with each contact beginning
-  while the previous is still down) are recognised **in full capture only**; a partial capture must
-  keep its individual contacts, so the framework never turns a perimeter press into a circle.
-  Recognition is a bounded shadow of at most five contacts: a press more than 250 ms after the
-  previous one (400 ms for the opposite volume edge of a full-panel crossing), or a sixth contact,
-  abandons it and starts fresh — except a volume edge that follows a centre tap, which has the
-  700 ms released window — and nothing is ever replayed. The shadow also carries the pre-step level
-  of a volume contact, so the full-panel revert restores exactly one leading step and is cleared with
-  the sequence. The user's map is authoritative (east volume up, west volume down) and direction is
-  never inverted from a single passive trace. Gesture windows and the 700 ms hold use the kernel
-  event timestamp converted to the daemon clock; only an invalid event older than 5 s falls back to
-  receive time. An abandoned sequence produces no gesture and suppresses nothing, while a recognised
-  gesture suppresses only its completing contact; a standalone volume tap or held ramp still works.
-  Partial capture receives `play_pause`/`center` keys and recognized swipes, with volume and
-  microphone framework-owned; full capture additionally shadow-recognizes circles while forwarding
-  every key, with all system effects suppressed. Raw coordinates are delivered only when the backend
-  advertises them (`coordinates_available=false` on the Mini, `full_panel_available=true`).
+  **Mini partial capture:** app-owned `center` and `play_pause` edges are buffered for bounded
+  gesture resolution. A winning swipe suppresses its buffered constituent edges; otherwise the
+  edges are delivered in order, with a tap for a short standalone centre. Volume and microphone
+  remain framework-owned. This capture buffering does not change uncaptured key latency.
+  **Mini full capture** forwards cardinal and centre key edges immediately and adds inferred
+  gestures, suppressing framework panel effects; it never invents coordinates.
+
+  **Fat capture:** partial capture delays a single tap anywhere before delivering `center` edges
+  and a tap, while a rapid double tap delivers only `play_pause` edges. Directional swipes are
+  exclusive; circular movement controls framework volume rather than delivering a circle.
+  Full capture forwards normalized raw coordinates and the cardinal or centre key fixed at
+  touchdown, with its matching release, and suppresses framework panel effects. Its centre radius
+  and touchdown regions are provisional pending calibration; deployed gesture behavior has not
+  been verified on the device. See [Fat input evidence](hardware/fat-capsula-input.md).
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
   previous/next. Priority after alert/turn dismissal and the stopwatch contract: a standard provider
   that is playing, then one that is paused, then a connected Bluetooth source via the public
@@ -706,6 +686,7 @@ and a documentation-only change needs only the relevant rows.
 |---|---|---|
 | Idle → start | What input starts it? Is there a hold threshold? What immediate feedback tells the user it worked? | Exercise the real handler/API path and observe the first selected/rendered output. |
 | Active/progress | What does each light, glyph and sound mean? Is progress direction/geometry correct? Are volume/brightness and safety controls respected? | Inspect frames/PCM and time-based progress, including static content with changed settings. |
+| Touch panel gesture/input | What hardware evidence exists (discrete key edges vs coordinates)? Is the recognized path distinguishable from a physical limitation? Does level 1 act on its own edge? Does level 2 require complete distinguishable evidence? Can the gesture be claimed without fabricating missing contacts? | Unit tests for edge ordering/windows/mode ownership; device pass only for physical feel and hardware-reporting confirmation. |
 | Active → interrupted | What happens when another capture, activation, settings change or device event arrives? | Prove preemption and correct resumption; an older completion must not modify a newer owner. |
 | Complete → dismiss | Does an alert repeat until its documented stop condition? Which physical action dismisses it? Is the matching release consumed? | Observe repetition, drive dismissal through input, verify it does not also activate another action. |
 | Finish/cancel/error → baseline | Which streams, captures, presentations, timers and conversations must end? What replaces them? | Check resource cleanup plus the next successful backend output; test normal audio drain separately from abort. |

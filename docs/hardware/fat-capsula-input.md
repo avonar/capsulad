@@ -7,9 +7,9 @@ inventory labels the device `Nexus_4`/`occam`/`mako`; that alias is not trusted.
 contract or certification claims.
 
 Proof levels used: **probe** (kernel/device-tree/proc state), **backend inference**
-(what a future backend would derive), **digital output** (captured stream), and
-**unverified** (electrical/optical/behavior not measured). User physical observations are
-kept separate from probe evidence and from backend inference.
+(software interpretation), **digital output** (captured stream), and **unverified**
+(electrical/optical/behavior not measured). User physical observations are kept separate
+from probe evidence and from backend inference.
 
 ## Input inventory
 
@@ -48,6 +48,14 @@ physical observations establish the normalized orientation transform `x = rawY`,
 and gesture recognition use the same transformed coordinates. The active disc and
 multi-touch behavior remain unmeasured. The same transform is assumed for hardware-matched
 Capsule-15, not verified on that revision.
+
+The implemented coordinate recognizer uses a profile-owned provisional centre radius to classify
+the fixed touchdown key in full capture. Neither that radius nor the touchdown regions have been
+calibrated on the unit. Full capture emits normalized raw reports and matching touchdown-key
+press/release edges without framework panel actions. In partial capture a delayed single tap
+anywhere delivers `center` edges and a tap; a rapid double tap delivers only `play_pause` edges.
+Directional swipes are exclusive and circular movement controls framework volume. These are
+software contracts, not on-device validation.
 
 ## Physical microphone switch
 
@@ -102,12 +110,11 @@ These are observations, not measurements; gesture recognition is unvalidated.
 1. **No five-key panel.** The Mini model assumes five discrete keys (north/east/
    south/west/centre) and infers gestures from ordered key edges with no coordinates.
    Fat has one switch plus a coordinate surface; the Mini gesture resolver's key-edge
-   shadow cannot be reused verbatim. Any future recognizer must be validated against
-   labelled traces; do not invent gesture names or thresholds here.
-2. **No centre key as gesture anchor.** The Mini's centre-gate and chain gestures
-   depend on `center` (0x2c0/0x246). Fat has no such key, so those forms have no
-   direct equivalent. Preserve existing framework capture/gesture routing; map only
-   after evidence.
+   shadow cannot be reused verbatim. The coordinate recognizer still needs labelled-trace
+   validation on-device.
+2. **No physical centre key as gesture anchor.** The Mini's centre-gate and chain gestures
+   depend on `center` (0x2c0/0x246). Fat has no such physical key: its full-capture centre
+   is a provisional touchdown-region classification, not evidence of a discrete switch.
 3. **Volume is not a tap.** On the Mini a volume edge is indistinguishable from a
    volume tap; on Fat, volume changes come from rotation, so a volume "tap" has no
    meaning. The no-deferral, immediate-action contract needs a new mapping.

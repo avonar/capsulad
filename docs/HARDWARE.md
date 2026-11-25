@@ -167,8 +167,8 @@ mixer. Proof level: electrical gate state plus digital capture.
 
 ## Touch and keys
 
-Input is standard evdev under `/dev/input`. No vendor input protocol is needed: the backend reads
-`struct input_event` and maps keys using the live `gpio-keys` node. Five keys are declared:
+On the Mini, input is standard evdev under `/dev/input`. No vendor input protocol is needed: the
+backend reads `struct input_event` and maps keys using the live `gpio-keys` node. Five keys are declared:
 
 | Device-tree node | `linux,code` | Framework key |
 |---|---|---|
@@ -186,12 +186,12 @@ microphone mute (north), volume up (east), circle/play-pause talk key (south), v
 neutral centre. The centre dismisses alerts and assistant turns and drives stopwatch gestures but
 never summons the assistant; the talk key is `play_pause`.
 
-There is no coordinate panel. `touch.panel.main` advertises `coordinates_available=false` and
-`full_raw_available=false`, while the backend advertises `full_panel_available=true`: all five keys
-and gestures inferred from ordered presses are deliverable. Partial capture receives
-`play_pause`/`center` keys and swipes; full capture additionally recognizes circles while
-forwarding every key, with all system effects suppressed. The user's map is authoritative — east
-is volume up, west is volume down — and direction is not inverted from a single passive trace.
+The Mini has no coordinate panel. `touch.panel.main` advertises `coordinates_available=false` and
+`full_raw_available=false`, while `full_panel_available=true` permits delivery of all five keys.
+In partial capture the app-owned centre/play-pause edges are buffered while a swipe is resolved;
+full capture forwards cardinal/centre keys immediately and suppresses system panel effects.
+The user's map is authoritative — east is volume up, west is volume down — and direction is not
+inverted from a single passive trace.
 
 Raw `/dev/input/event0` captures show the node is `gpio-keys` only, advertising `EV_SYN|EV_KEY`
 (`EV=3`), and that a swipe over the whole panel emits exactly one press + SYN + release + SYN.
@@ -199,10 +199,27 @@ Full-panel up reports `0x72` (`volume_down`), right `0xf8` (`mic_toggle`), down 
 `0x73` (`volume_up`); a swipe anchored at the physical centre can report `0x2c0`
 (`BTN_TRIGGER_HAPPY1`) or `0x246` (`KEY_VOICECOMMAND`) instead. The pad reports one key at a time,
 so a bare volume edge is indistinguishable from a volume tap and the centre key is the only extra
-gesture evidence a single contact adds. The gesture contract therefore treats a centre tap followed
-by a volume edge as the usable centre form, and two opposite volume edges with no centre between
-them inside 400 ms as the full-panel crossing; a lone end-stop key stays a tap. These captures
-prove the event shape, not the deployed resolver's recognition. The full gesture and precedence
+gesture evidence a single contact adds. On the **uncaptured** baseline (no touch capture), every key
+acts on its own edge with no delay. The gesture contract treats the pad as an inferred-key panel: on
+a Mini without coordinates, a crossing that reports only two opposite volume edges is ambiguous (a
+single step or a whole-pad swipe). The framework recognizes a two-contact swipe only with
+distinguishable evidence: a `center` contact released and followed by the opposite-direction edge
+inside the centre gate window (the usable one-key-at-a-time form); the documented
+`opposite -> center -> direction` chain; or a full-panel `volume_down` then `volume_up` close in time
+(or reverse) with no `center` between them. A bare volume edge with no qualifying second contact is
+a volume action; a leading volume edge that later resolves as a full-panel crossing is reverted to
+its pre-step level. This is a **software recognition gap, not a firmware defect to paper over with
+heuristics**. No hardware-claim is made here beyond the observed/reporting contract: device
+confirmation is still required for physical feel and on-device recognition behavior.
+
+Touch capture modes are explicit. Mini **partial gestures** (`TOUCH_PARTIAL_GESTURES`) retains
+framework volume and microphone handling; a winning swipe suppresses buffered app-owned
+constituent edges, otherwise those edges are delivered in order. **Full raw** (`TOUCH_FULL_RAW`)
+suppresses system panel effects and delivers keys and inferred gestures, but does not invent
+coordinates. Fat uses a coordinate panel and has different capture semantics; see
+[Fat input evidence](hardware/fat-capsula-input.md).
+
+The full gesture and precedence
 contract is in [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract); the device proof
 status is in [VERIFICATION.md](VERIFICATION.md#open-gates).
 

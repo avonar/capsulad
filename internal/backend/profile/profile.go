@@ -138,6 +138,8 @@ type Input struct {
 	RotateTouch bool
 	// PhysicalMicSwitch reports a hardware microphone mute switch.
 	PhysicalMicSwitch bool
+	// CoordinateCenterRadius is the provisional normalized Fat panel center radius.
+	CoordinateCenterRadius float32
 }
 
 // Watchdog describes the hardware liveness timer.
@@ -401,6 +403,7 @@ var RK3308FatStock = Profile{
 		KeymapCompatible:  "gpio-keys",
 		RotateTouch:       true,
 		PhysicalMicSwitch: true,
+		CoordinateCenterRadius: 0.22,
 	},
 	Watchdog: Watchdog{
 		Path:           "/dev/watchdog",

@@ -99,11 +99,14 @@ presentation eligible; the latest eligible capture wins; release, crash and app 
 the selected default baseline. No selected presentation means an explicit blank hardware frame,
 not "skip writing".
 
-Five discrete panel keys support partial and full capture modes, with centre-gated swipe gestures,
-a step-then-cancel full-panel crossing of two opposite volume edges (a bare single volume edge is
-a volume step), and full-capture circle detection. No contact is ever deferred, so every key acts
-on its own edge; a full-panel crossing reverts its already-applied leading step instead of
-delaying it. A recognized swipe reaches current media through the standard media contract over
+Mini's five discrete panel keys support partial and full capture modes and inferred swipes.
+Uncaptured keys act on their own edges; a full-panel crossing of opposite volume edges reverts
+its already-applied leading step. Mini partial capture instead buffers app-owned centre and
+play-pause edges for exclusive swipe resolution, while full capture forwards keys immediately.
+A physical swipe reported as one key pair cannot be distinguished from a tap. Fat uses a
+coordinate panel with a provisional touchdown classification; its deployed touch behavior has
+not been verified on-device. See [touch modes](app_development/output-input.md#touch-capture-modes).
+A recognized uncaptured swipe reaches current media through the standard media contract over
 the app bus — routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app provider, otherwise
 `BluetoothMediaService.Command` — never through a private daemon→hardware path.
 

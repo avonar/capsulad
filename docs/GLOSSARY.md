@@ -145,9 +145,11 @@ the ring's night window), which differs from "no selection at all".
 **Capture** — a temporary claim by an app on a resource, usually referencing one of its
 presentations. For display/ring resources the newest eligible live capture wins; releasing it (or a
 crash/disconnect) restores the previous capture or the baseline. For touch a capture is *partial*
-(`TOUCH_PARTIAL_GESTURES`: circle/centre keys and gestures, volume and microphone framework-owned) or
-*full* (`TOUCH_FULL_RAW`: every key and gesture, all system effects suppressed). A capture is routing
-priority, not a security permission.
+(`TOUCH_PARTIAL_GESTURES`: backend-specific app keys and exclusive swipes, while volume and
+microphone remain framework-owned) or *full* (`TOUCH_FULL_RAW`: panel keys and available raw
+reports, with framework panel effects suppressed). Mini partial capture buffers app-owned edges
+for gesture resolution; uncaptured Mini keys act on their own edges. A capture is routing priority,
+not a security permission. See [touch modes](app_development/output-input.md#touch-capture-modes).
 
 **Routing state** — the authoritative selection for one resource: configured default app, selected
 presentation/app, ordered captures and a revision. Selection reasons are `default_baseline`,

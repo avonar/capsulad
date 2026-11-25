@@ -5,11 +5,13 @@
 // neutral centre. The play/pause circle is the talk key. There are no raw
 // coordinates and the measured hardware emits exactly one key per swipe, so
 // gestures are inferred only from ordered press sequences, never from invented
-// positions. The centre key is the usual evidence; a bare crossing of the whole
-// panel is inferred from two opposite volume edges pressed close together.
-// Every key acts on its own edge: no contact is ever deferred. A full-panel
-// crossing is recognized only after both edges have acted, so its leading step
-// is reverted instead of prevented.
+// positions. A physical swipe that the hardware reports as one indistinguishable
+// key edge pair is not recognizable as a swipe; only distinguishable ordered key
+// paths produce gestures. The centre key is the usual evidence; a bare crossing
+// of the whole panel is inferred from two opposite volume edges pressed close
+// together. On the uncaptured discrete-key path every key acts on its own edge:
+// no contact is deferred. A full-panel crossing is recognized only after both
+// edges have acted, so its leading step is reverted instead of prevented.
 //
 // The framework owns gesture interpretation. Partial capture forwards the
 // circle/play-pause and centre keys plus semantic gestures to the capturing
@@ -26,7 +28,6 @@ package input
 
 import (
 	"context"
-	"math"
 	"sync"
 	"time"
 
@@ -106,6 +107,11 @@ type Handlers struct {
 	// coordinate reports are ignored outside full capture so the legacy/Mini
 	// path (or no recognition) applies. Daemon wiring sets this for Fat.
 	CoordinatePanel bool
+	// CoordinateCenterRadius is the profile-owned provisional radius, in
+	// normalized panel units, inside which a Fat touchdown is the centre key
+	// rather than a cardinal one. It is pending human calibration on-device.
+	// Zero selects the built-in default.
+	CoordinateCenterRadius float32
 }
 
 // State reports the currently effective touch capture.
@@ -171,16 +177,14 @@ type Manager struct {
 	fullSeq  panelSequence
 	fullDown map[string]bool
 
-	// Fat coordinate-panel tracking (only when caps.Coordinates).
+	// Fat coordinate-panel tracking (only when caps.Coordinates). fatOwner is
+	// the capture that owns the contacts in fatDown, or "" for the framework.
+	// fatTap is the tap that may still become the first half of a double tap.
 	fatDown  map[uint32]fatContact
 	fatOwner string
-}
-type fatContact struct {
-	x, y           float32
-	startX, startY float32
-	startNS        uint64
-	angle          float64
-	hasAngle       bool
+	fatTap   fatTapState
+	fatMode routing.TouchMode
+	fatSwallow map[uint32]bool
 }
 
 type sequence struct {
@@ -213,6 +217,7 @@ func NewManager(parent context.Context, clock *ids.Clock, logs *logbus.Bus, caps
 		panelHandled: map[string]bool{},
 		fullDown:     map[string]bool{},
 		fatDown:      map[uint32]fatContact{},
+		fatSwallow:   map[uint32]bool{},
 		fatOwner:     "",
 	}
 }
@@ -232,6 +237,8 @@ func (m *Manager) Handle(e backend.InputEvent) {
 		}
 	}
 	switch {
+	case e.ContactsCancelled && m.caps.Coordinates && m.h.CoordinatePanel:
+		m.handleFatReport(e)
 	case e.Report != nil:
 		m.handleReport(e)
 	case e.Gesture != nil:
@@ -247,18 +254,14 @@ func (m *Manager) Handle(e backend.InputEvent) {
 
 func (m *Manager) handleReport(e backend.InputEvent) {
 	captureID, _, mode := m.state()
-	if mode == routing.TouchFull {
+	// A raw report always reaches a full capture. Without a coordinate panel
+	// there is nothing else to derive from it; with one, the same report also
+	// produces the key edges the full capture receives.
+	if mode == routing.TouchFull && (!m.caps.Coordinates || !m.h.CoordinatePanel) {
 		m.deliver(captureID, backend.InputEvent{MonotonicNS: e.MonotonicNS, Report: e.Report})
-		if e.ContactsCancelled {
-			m.resetFatContacts(captureID)
-		}
 		return
 	}
 	if !m.caps.Coordinates || !m.h.CoordinatePanel {
-		return
-	}
-	if e.ContactsCancelled {
-		m.resetFatContacts(captureID)
 		return
 	}
 	m.handleFatReport(e)
@@ -275,11 +278,18 @@ func (m *Manager) handleKey(e backend.InputEvent) {
 	key := e.Key.Key
 	pressed := e.Key.Pressed
 	if mode == routing.TouchFull {
+		deliverEvent := e
 		if isPanelKey(key) {
 			m.fullPanelKey(key, pressed, eventNS(m.clock, e.MonotonicNS), captureID)
+			mapped := spatialPanelKey(key)
+			if mapped != key {
+				copied := *e.Key
+				copied.Key = mapped
+				deliverEvent.Key = &copied
+			}
 		}
 		m.logs.Debugf("input", "", "key %s pressed=%t forwarded to capture %s (full)", key, pressed, captureID)
-		m.deliver(captureID, e)
+		m.deliver(captureID, deliverEvent)
 		return
 	}
 	switch key {
@@ -290,6 +300,21 @@ func (m *Manager) handleKey(e backend.InputEvent) {
 		// hardware that really exposes one). Capsula Mini's unmarked centre
 		// key is "center" instead: it never activates the assistant.
 		m.handlePrimary(e, captureID, appID, mode, true)
+	}
+}
+
+func spatialPanelKey(key string) string {
+	switch key {
+	case "mic_toggle":
+		return "up"
+	case "volume_up":
+		return "right"
+	case "play_pause":
+		return "down"
+	case "volume_down":
+		return "left"
+	default:
+		return key
 	}
 }
 
@@ -989,16 +1014,12 @@ func (e errString) Error() string { return string(e) }
 // firing later against the new owner.
 func (m *Manager) OnRoutingChanged() {
 	m.panelExecMu.Lock()
-	prevFatOwner := m.fatOwner
-	hadFatContacts := len(m.fatDown) > 0
-	m.fatDown = map[uint32]fatContact{}
-	captureID0, _, _ := m.state()
-	m.fatOwner = captureID0
-	m.panelExecMu.Unlock()
-	if hadFatContacts && prevFatOwner != "" {
-		m.deliver(prevFatOwner, backend.InputEvent{MonotonicNS: m.clock.NowNS(),
-			Gesture: &backend.GestureEvent{ID: "cancelled", Phase: "cancelled"}})
+	captureID0, _, mode0 := m.state()
+	if m.fatOwner != captureID0 || m.fatMode != mode0 {
+		m.resetFatContactsLocked(captureID0)
+		m.fatMode = mode0
 	}
+	m.panelExecMu.Unlock()
 	captureID, _, mode := m.state()
 	m.cancelPanelForRouting(captureID, mode)
 	m.mu.Lock()
@@ -1084,6 +1105,9 @@ func (m *Manager) OnRoutingChanged() {
 func (m *Manager) Close() {
 	m.cancel()
 	m.cancelPanelSequence("manager closed")
+	m.panelExecMu.Lock()
+	m.resetFatContactsLocked("")
+	m.panelExecMu.Unlock()
 	m.mu.Lock()
 	actTimer := m.actTimer
 	m.actTimer = nil
@@ -1113,166 +1137,3 @@ func (m *Manager) Close() {
 	}
 }
 
-// resetFatContacts clears in-progress Fat contacts, notifying the previous
-// owner when a gesture was in flight. Used on owner changes and on synthetic
-// cancellation reports.
-func (m *Manager) resetFatContacts(captureID string) {
-	m.panelExecMu.Lock()
-	prev := m.fatOwner
-	had := len(m.fatDown) > 0
-	m.fatDown = map[uint32]fatContact{}
-	m.fatOwner = captureID
-	m.panelExecMu.Unlock()
-	if had && prev != "" {
-		m.deliver(prev, backend.InputEvent{MonotonicNS: m.clock.NowNS(),
-			Gesture: &backend.GestureEvent{ID: "cancelled", Phase: "cancelled"}})
-	}
-}
-
-// handleFatReport interprets a Fat coordinate panel outside full capture. It
-// uses conservative policy thresholds only; no hardware calibration is assumed.
-func (m *Manager) handleFatReport(e backend.InputEvent) {
-	if e.Report == nil {
-		return
-	}
-	if e.ContactsCancelled {
-		m.resetFatContacts(m.fatOwner)
-		return
-	}
-	m.panelExecMu.Lock()
-	defer m.panelExecMu.Unlock()
-	captureID, _, mode := m.state()
-	if mode == routing.TouchFull {
-		m.deliver(captureID, backend.InputEvent{MonotonicNS: e.MonotonicNS, Report: e.Report})
-		return
-	}
-	if m.fatOwner != captureID {
-		if m.fatOwner != "" && len(m.fatDown) > 0 {
-			m.deliver(m.fatOwner, backend.InputEvent{MonotonicNS: m.clock.NowNS(),
-				Gesture: &backend.GestureEvent{ID: "cancelled", Phase: "cancelled"}})
-		}
-		m.fatDown = map[uint32]fatContact{}
-		m.fatOwner = captureID
-	}
-	now := e.MonotonicNS
-	if now == 0 {
-		now = m.clock.NowNS()
-	}
-	for _, c := range e.Report.Contacts {
-		if c.Touching {
-			if _, ok := m.fatDown[c.ID]; !ok {
-				m.fatDown[c.ID] = fatContact{x: c.X, y: c.Y, startX: c.X, startY: c.Y, startNS: now}
-			} else {
-				fc := m.fatDown[c.ID]
-				// Rotation as wheel sectors: volume step every ~45 degrees.
-				ang := math.Atan2(float64(c.Y-0.5), float64(c.X-0.5))
-				if fc.hasAngle {
-					delta := ang - fc.angle
-					if delta > math.Pi {
-						delta -= 2 * math.Pi
-					}
-					if delta < -math.Pi {
-						delta += 2 * math.Pi
-					}
-					if math.Abs(delta) >= math.Pi/4 {
-						// Volume is a framework control even in partial capture.
-						if delta > 0 {
-							if m.h.VolumeUp != nil {
-								m.h.VolumeUp()
-							}
-						} else {
-							if m.h.VolumeDown != nil {
-								m.h.VolumeDown()
-							}
-						}
-						fc.angle = ang
-						m.fatDown[c.ID] = fc
-					}
-				} else {
-					fc.angle = ang
-					fc.hasAngle = true
-					m.fatDown[c.ID] = fc
-				}
-				fc.x, fc.y = c.X, c.Y
-				m.fatDown[c.ID] = fc
-			}
-		} else {
-			fc, ok := m.fatDown[c.ID]
-			if !ok {
-				continue
-			}
-			held := now-fc.startNS >= uint64(holdThreshold)
-			swipe := math.Abs(float64(c.X-fc.startX)) > 0.25 &&
-				math.Abs(float64(c.X-fc.startX)) > math.Abs(float64(c.Y-fc.startY))*2
-			owner := captureID
-			if mode != routing.TouchPartial {
-				owner = ""
-			}
-			if swipe {
-				right := c.X > fc.startX
-				if owner != "" {
-					id := "swipe_left"
-					if right {
-						id = "swipe_right"
-					}
-					m.deliver(owner, backend.InputEvent{MonotonicNS: now,
-						Gesture: &backend.GestureEvent{ID: id, Phase: "end"}})
-				} else {
-					if right {
-						if m.h.MediaNext != nil {
-							m.h.MediaNext()
-						}
-					} else {
-						if m.h.MediaPrevious != nil {
-							m.h.MediaPrevious()
-						}
-					}
-				}
-			} else {
-				if held {
-					if owner != "" {
-						m.deliver(owner, backend.InputEvent{MonotonicNS: now,
-							Gesture: &backend.GestureEvent{ID: "hold", Phase: "end"}})
-					} else {
-						consumed := false
-						if m.dismissAlert() {
-							consumed = true
-						} else if m.dismissAssistant() {
-							consumed = true
-						}
-						if !consumed {
-							if m.primaryActive() {
-								m.primaryGesture("hold")
-							} else if m.h.Activation != nil {
-								m.h.Activation("touch")
-							}
-						}
-					}
-				} else {
-					if owner != "" {
-						m.deliver(owner, backend.InputEvent{MonotonicNS: now,
-							Gesture: &backend.GestureEvent{ID: "tap", Phase: "end"}})
-					} else {
-						consumed := false
-						if m.dismissAlert() {
-							consumed = true
-						} else if m.dismissAssistant() {
-							consumed = true
-						}
-						if !consumed {
-							if m.primaryActive() {
-								m.primaryGesture("tap")
-							} else if m.h.MediaToggle != nil {
-								// conservative default
-								m.h.MediaToggle()
-							} else if m.h.Activation != nil {
-								m.h.Activation("touch")
-							}
-						}
-					}
-				}
-			}
-			delete(m.fatDown, c.ID)
-		}
-	}
-}
