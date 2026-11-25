@@ -390,19 +390,18 @@ device, acoustic or optical gate.
 
 A separate RK3308 `evb-dmic-pdm-v13` unit is being brought up as a supported
 target on jailbroken stock firmware only. It does not change the Mini capability
-matrix or behavior/certification claims. Capsule-14 is observed; Capsule-15 is
-user-reported as nearly identical and hardware-match gated, not device-verified.
-No device writes or published release are claimed. Reconciled limits: partial
-support, headless clock, MT-B raw slot API, physical mute polarity unknown (effective
-mute for both raw switch positions, blocking capture/wakeword and visual ring), DT
-logical assertion of mute EV_SW code 4 = mute, fail-closed unknown, LED/top
-indicator not advertised (static ABI evidence only), supervised capture/assistants/
-wakeword blocked by framework privacy, audio output host-tested only, wrong stock
-or missing compatibility refused. Observed host checks (concrete):
-- `go test -race -ldflags '-linkmode=external' ./internal/daemon ./internal/input -run 'Fat|Platform|Panel|Primary|ClockStopwatch'` passed.
-- Linux ARM64 container: `CGO_ENABLED=0 go test ./internal/backend/linuxdev ./internal/backend/rockchip` passed after review fixes.
-- Web device-headline fixture passed; built local simulator Web UI loaded and signed in.
-- CLI and installer final smoke in flight at handoff.
+matrix or behavior/certification claims. On Capsule-14, repeated operator observations
+associate EV_SW bit 4 = 0 with physically muted and 1 with unmuted. They also establish
+the clockwise twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`),
+the separate G/R/B indicator (`led37`–`led39`), and normalized touch transform
+`x = rawY`, `y = 1 - rawX`. These mappings are assumed for hardware-matched Capsule-15,
+not device-verified there. Unknown switch state fails closed; software mute remains
+independent. The Clock is headless and there is no microphone GPIO gate.
+
+These are operator physical observations, not proof of end-to-end microphone capture,
+framework driver LED output, gamma, audio levels, deployed gesture behavior or Capsule-15
+boot/radio behavior. No capsulad or app binary has been run on the observed unit.
+Prior host checks do not establish device behavior. No published release is claimed.
 
 Physical gates remain open. Evidence:
 

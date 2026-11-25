@@ -19,6 +19,10 @@ import (
 // physical sink gain, so a missing or wedged PulseAudio cannot stall a caller.
 const sinkPinTimeout = 3 * time.Second
 
+// sourceMuteTimeout bounds microphone mute transitions and shutdown if pactl
+// or the PulseAudio server stops responding.
+const sourceMuteTimeout = 3 * time.Second
+
 // pulseAudio bridges the framework to the stock PulseAudio system instance via
 // the standard pacat/parec clients. Output goes to the `master` sink that
 // /etc/pulse/device.pa declares as the default; capture uses `speex`, the
@@ -198,14 +202,24 @@ func (p *pulseAudio) SetHardwareMute(muted bool) (bool, error) {
 	p.hwMute = muted
 	p.mu.Unlock()
 	var errs []string
-	if err := p.setGPIO(muted); err != nil {
-		errs = append(errs, "gpio: "+err.Error())
+	if p.cfg.MicEnableGPIO > 0 {
+		if err := p.setGPIO(muted); err != nil {
+			errs = append(errs, "gpio: "+err.Error())
+		}
 	}
-	if out, err := exec.Command("pactl", "set-source-mute", p.cfg.AudioSource, boolWord(muted)).CombinedOutput(); err != nil {
-		errs = append(errs, "pactl: "+strings.TrimSpace(string(out)))
+	ctx, cancel := context.WithTimeout(context.Background(), sourceMuteTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pactl", "set-source-mute", p.cfg.AudioSource, boolWord(muted))
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			errs = append(errs, "pactl: "+ctx.Err().Error())
+		} else {
+			errs = append(errs, fmt.Sprintf("pactl: %v: %s", err, strings.TrimSpace(string(out))))
+		}
 	}
 	// The mic-enable GPIO physically gates the microphone when available.
-	hw := p.gpioExists()
+	hw := p.cfg.MicEnableGPIO > 0 && p.gpioExists()
 	if len(errs) > 0 {
 		return hw, fmt.Errorf("%s", strings.Join(errs, "; "))
 	}

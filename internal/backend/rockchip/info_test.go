@@ -37,3 +37,12 @@ func TestNewDefaultsBoardRevision(t *testing.T) {
 		t.Fatalf("platform = %s", b.Platform())
 	}
 }
+
+func TestConfigForTouchOrientation(t *testing.T) {
+	if !ConfigFor(profile.RK3308FatStock).InputRotateTouch {
+		t.Fatal("Fat profile must rotate evdev touch coordinates")
+	}
+	if ConfigFor(profile.RK3308Rev4Stock).InputRotateTouch {
+		t.Fatal("Mini profile must retain evdev touch coordinates")
+	}
+}

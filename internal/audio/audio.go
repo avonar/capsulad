@@ -160,8 +160,12 @@ type Manager struct {
 	opts   Options
 	out    backend.AudioFormat
 
+	// muteMu orders hardware transitions and startup reconciliation without
+	// blocking admission checks on the potentially slow hardware operation.
+	muteMu        sync.Mutex
 	mu            sync.Mutex
 	started       bool
+	muteGeneration uint64
 	volume        float64 // persisted control position, [0,1]
 	masterGain    float64 // taper(volume), cached so the mix loop never computes pow
 	muted         bool
@@ -272,6 +276,8 @@ func (m *Manager) SubscribeFrames(buffer int) (<-chan Frame, func()) {
 }
 
 func (m *Manager) Start() error {
+	m.muteMu.Lock()
+	defer m.muteMu.Unlock()
 	m.mu.Lock()
 	if m.started {
 		m.mu.Unlock()
@@ -385,39 +391,77 @@ func (m *Manager) MasterVolume() float64 {
 	return m.volume
 }
 
-// SetMuted applies the global microphone mute. Existing app captures end with
-// an explicit notice; the mute state itself persists until explicitly cleared.
-func (m *Manager) SetMuted(muted bool) {
+// BlockCapture immediately denies admission and cancels existing captures.
+// It can invalidate a blocked hardware unmute without waiting for that call.
+func (m *Manager) BlockCapture() {
 	m.mu.Lock()
-	if m.muted == muted {
-		m.mu.Unlock()
-		return
-	}
-	m.mu.Unlock()
-	hw, err := m.dev.SetHardwareMute(muted)
-	if err != nil {
-		// The GPIO gate and the PulseAudio source mute are independent: losing
-		// one silently would leave the microphone in an unexpected state.
-		m.logs.Warnf("audio", "", "hardware mute (muted=%v) incomplete: %v", muted, err)
-	}
-	m.mu.Lock()
-	m.muted = muted
-	m.hardwareMute = hw
-	// Mute boundaries are discontinuities: never hand pre-mute audio or DSP
-	// state to a capture opened after unmute.
+	m.muteGeneration++
+	m.muted = true
 	m.resetDSP = true
 	m.preroll = m.preroll[:0]
 	captures := make([]*capture, 0, len(m.captures))
-	if muted {
-		for _, c := range m.captures {
-			captures = append(captures, c)
+	for _, ch := range m.frameSinks {
+	drain:
+		for {
+			select {
+			case <-ch:
+			default:
+				break drain
+			}
 		}
+	}
+	for _, c := range m.captures {
+		captures = append(captures, c)
 	}
 	m.mu.Unlock()
 	for _, c := range captures {
 		m.logs.Infof("audio", c.appID, "capture stream=%s ended: global microphone mute", c.id)
 		c.close(Notice{Code: "MICROPHONE_MUTED", Detail: "global microphone mute"})
 	}
+}
+
+// MuteGeneration identifies the latest admission-blocking transition.
+func (m *Manager) MuteGeneration() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.muteGeneration
+}
+
+// SetMuted applies the global microphone mute and hardware state.
+func (m *Manager) SetMuted(muted bool) {
+	if muted {
+		m.BlockCapture()
+	}
+	m.setMutedAtGeneration(muted, m.MuteGeneration())
+}
+
+// UnmuteAtGeneration cannot reopen admission after a newer mute request.
+func (m *Manager) UnmuteAtGeneration(generation uint64) {
+	m.setMutedAtGeneration(false, generation)
+}
+
+func (m *Manager) setMutedAtGeneration(muted bool, generation uint64) {
+	m.muteMu.Lock()
+	defer m.muteMu.Unlock()
+	m.mu.Lock()
+	if !muted && (!m.muted || generation != m.muteGeneration) {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+	hw, err := m.dev.SetHardwareMute(muted)
+	if err != nil {
+		m.logs.Warnf("audio", "", "hardware mute (muted=%v) incomplete: %v", muted, err)
+	}
+	m.mu.Lock()
+	m.hardwareMute = hw
+	if !muted && generation == m.muteGeneration {
+		// A newer mute invalidates this unmute even while hardware is blocked.
+		m.resetDSP = true
+		m.preroll = m.preroll[:0]
+		m.muted = false
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) Muted() bool {
@@ -991,6 +1035,16 @@ func (c *capture) close(n Notice) {
 		return
 	}
 	c.closed = true
+	if n.Code == "MICROPHONE_MUTED" {
+	drain:
+		for {
+			select {
+			case <-c.events:
+			default:
+				break drain
+			}
+		}
+	}
 	select {
 	case c.events <- CaptureEvent{Notice: &n}:
 	default:
@@ -1015,6 +1069,7 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 		m.mu.Unlock()
 		return nil, fmt.Errorf("microphone is globally muted")
 	}
+	generation := m.muteGeneration
 	if processed && !m.dspEnabled {
 		processed = false
 	}
@@ -1055,13 +1110,16 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 		// whenever an indication is absent, so the grace cannot leak audio.
 		lastQualifying: m.clock.NowNS(),
 	}
+	m.mu.Lock()
+	if m.muted || generation != m.muteGeneration {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("microphone mute changed during capture admission")
+	}
 	c.emit(CaptureEvent{Started: &Started{StreamID: c.id, Format: format,
 		WatchdogMS: uint32(m.opts.WatchdogGraceMS), ProcessingTap: tap}})
 	if activationID != "" {
-		m.mu.Lock()
 		pre := make([]prerollEntry, len(m.preroll))
 		copy(pre, m.preroll)
-		m.mu.Unlock()
 		frameBytes := format.BytesPerFrame()
 		var lost uint64
 		for _, entry := range pre {
@@ -1091,7 +1149,6 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 		m.logs.Infof("audio", appID, "capture stream=%s attached %d pre-roll chunks for activation=%s tap=%s",
 			c.id, len(pre), activationID, tapName(tap))
 	}
-	m.mu.Lock()
 	m.captures[c.id] = c
 	m.mu.Unlock()
 	m.logs.Infof("audio", appID, "capture stream=%s opened endpoint=%s tap=%s conversation=%s",
@@ -1191,6 +1248,9 @@ func (m *Manager) captureLoop() {
 		if m.consumeDSPReset() && proc != nil {
 			proc.reset()
 		}
+		m.mu.Lock()
+		readGeneration, readMuted := m.muteGeneration, m.muted
+		m.mu.Unlock()
 		n, err := m.source.ReadPCM(buf)
 		if err != nil {
 			discontinuity = true
@@ -1205,6 +1265,13 @@ func (m *Manager) captureLoop() {
 			continue
 		}
 		if n <= 0 {
+			continue
+		}
+		m.mu.Lock()
+		validRead := !readMuted && !m.muted && readGeneration == m.muteGeneration
+		m.mu.Unlock()
+		if !validRead {
+			discontinuity = true
 			continue
 		}
 		seq++
@@ -1240,6 +1307,11 @@ func (m *Manager) captureLoop() {
 				Discontinuity: chunk.Discontinuity}
 		}
 		m.mu.Lock()
+		if m.muted || readGeneration != m.muteGeneration {
+			m.mu.Unlock()
+			discontinuity = true
+			continue
+		}
 		for _, ch := range m.frameSinks {
 			select {
 			case ch <- frame:

@@ -200,19 +200,15 @@ type Daemon struct {
 	mdnsPubs   map[string]mdnsPublication
 	audio      *audio.Manager
 	input      *input.Manager
-	// physicalMic* tracks the Fat physical microphone switch without
-	// overwriting the software preference. Polarity is recovered from the
-	// device tree as active-high (node named "mute", gpio-keys flags 0): a
-	// set bit means muted. While no verified state has been read the switch
-	// fails closed (muted). physicalMicMu guards these fields.
-	physicalMicMu                sync.Mutex
-	// micMuteApplyMu serializes all effective-mute application (audio, wake,
-	// and future indicator transitions) so a settings write cannot overwrite a
-	// newer physical-switch event.
-	micMuteApplyMu              sync.Mutex
-	physicalMicKnown             bool
-	physicalMicPolarityMutedWhenHigh bool
-	physicalMicMuted             bool
+	// physicalMic* tracks the read-only switch independently of the software
+	// preference. An unknown physical state fails closed.
+	physicalMicMu sync.Mutex
+	// micMuteApplyMu serializes audio, wakeword and indicator transitions.
+	micMuteApplyMu  sync.Mutex
+	micMuteRequests chan struct{}
+	micMuteDone     chan struct{}
+	physicalMicKnown bool
+	physicalMicMuted bool
 	sysMedia   *systemMediaController
 	wake       *wakeword.Manager
 	wd         *watchdogSupervisor
@@ -489,9 +485,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		closing:           make(chan struct{}),
 		uiChanges:         uichanges.New(),
 		installSlot:       make(chan struct{}, 1),
-		physicalMicMuted:  false,
-		physicalMicPolarityMutedWhenHigh: true,
-		physicalMicKnown:  cfg.Platform != "fat-capsula-stock" && cfg.Platform != "fat-capsula",
+		physicalMicKnown:  !cfg.Profile.Input.PhysicalMicSwitch,
 	}
 
 	switch cfg.Platform {
@@ -665,9 +659,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	go d.sysMedia.Run(ctx)
 	d.wake = wakeword.NewManager(ctx, clock, logs, d.wakeModels())
 	d.wake.SetOnFire(d.deliverActivation)
-	d.startWakewordEngine()
 	d.audio.SetMuted(d.effectiveMicMuted())
 	d.wake.SetMuted(d.effectiveMicMuted())
+	d.startWakewordEngine()
 
 	d.autoLvl = map[string]float64{}
 	d.live = newLiveness()
@@ -676,6 +670,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	if err := d.audio.Start(); err != nil {
 		logs.Warnf("daemon", "", "audio service unavailable: %v", err)
 	}
+	d.micMuteRequests = make(chan struct{}, 1)
+	d.micMuteDone = make(chan struct{})
+	go d.runPhysicalMicMute()
 	return d, nil
 }
 
@@ -1079,6 +1076,7 @@ func (d *Daemon) shutdown() {
 			}
 		}
 		d.sup.Shutdown(5 * time.Second)
+		<-d.micMuteDone
 		// The boot introduction owns a system capture; release it through the
 		// router before the presentation manager tears every stream down.
 		d.stopStartupRing("shutdown")

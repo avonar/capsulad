@@ -76,6 +76,9 @@ type LED struct {
 	SysfsClassDir string
 	// DefaultPath is the device a bring-up tool drives without -ring.
 	DefaultPath string
+	// RingChannelPrefix names the 1-based monochrome LED class channels of a
+	// calibrated RGB ring. Empty means this profile has no such ring.
+	RingChannelPrefix string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -130,6 +133,11 @@ type Input struct {
 	// (KEY_VOICECOMMAND is the neutral centre on the RK3308 panel and the
 	// assistant key on the Amlogic panel) is decided here, not in code.
 	KeyOverrides map[int]string
+	// RotateTouch maps normalized evdev coordinates to the physical panel:
+	// x = raw y, y = 1 - raw x. The zero value preserves the evdev axes.
+	RotateTouch bool
+	// PhysicalMicSwitch reports a hardware microphone mute switch.
+	PhysicalMicSwitch bool
 }
 
 // Watchdog describes the hardware liveness timer.
@@ -345,9 +353,8 @@ var RK3308Rev4Stock = Profile{
 }
 
 // RK3308FatStock is the Fat VK Capsula (RK3308 evb-dmic-pdm-v13) on the
-// jailbroken stock Buildroot image. It is deliberately inert: no microphone
-// gate GPIO, no segment display, no Mini ring path. Shared Rockchip audio,
-// sensors and watchdog helpers are reused; vendor IPC is not.
+// jailbroken stock Buildroot image. It has no microphone gate GPIO, segment
+// display or Mini ring path. Its LED-class ring uses a separate channel map.
 var RK3308FatStock = Profile{
 	ID:       "rk3308-fat-capsula-stock",
 	Platform: "fat-capsula-stock",
@@ -380,17 +387,20 @@ var RK3308FatStock = Profile{
 		MultiCtrlPath:     "",
 		SysfsClassDir:     "/sys/class/leds",
 		DefaultPath:       "",
-		WS2812Channels:    0,
-		WS2812Pixels:      0,
+		RingChannelPrefix: "led",
+		WS2812Channels:    36,
+		WS2812Pixels:      12,
 		MultiCtrlChannels: 0,
 		SegmentDigits:     0,
 		SegmentsPerDigit:  0,
 		Gamma:             2.2,
 	},
 	Input: Input{
-		EventDir:         "/dev/input",
-		EventPrefix:      "event",
-		KeymapCompatible: "gpio-keys",
+		EventDir:          "/dev/input",
+		EventPrefix:       "event",
+		KeymapCompatible:  "gpio-keys",
+		RotateTouch:       true,
+		PhysicalMicSwitch: true,
 	},
 	Watchdog: Watchdog{
 		Path:           "/dev/watchdog",

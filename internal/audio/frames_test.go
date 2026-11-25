@@ -169,6 +169,46 @@ type gatedDevice struct {
 
 func (d *gatedDevice) OpenInput() (backend.Source, error) { return d.source, nil }
 
+func TestMuteDrainsQueuedFramesAndDiscardsSpanningRead(t *testing.T) {
+	source := &gatedSource{sizes: make(chan int), entered: make(chan struct{}, 1)}
+	m := newAudioManager(t, &gatedDevice{source: source})
+	defer m.Close()
+	frames, cancel := m.SubscribeFrames(4)
+	defer cancel()
+	<-source.entered
+	source.sizes <- 640
+	<-source.entered // First frame was queued; the next read is in progress.
+	m.BlockCapture()
+	select {
+	case <-frames:
+		t.Fatal("queued framework frame survived mute")
+	default:
+	}
+	m.SetMuted(false)
+	source.sizes <- 640 // This read began before the mute boundary.
+	<-source.entered
+	select {
+	case <-frames:
+		t.Fatal("read spanning mute and unmute was published")
+	default:
+	}
+	m.mu.Lock()
+	preroll := len(m.preroll)
+	m.mu.Unlock()
+	if preroll != 0 {
+		t.Fatalf("spanning read populated pre-roll: %d", preroll)
+	}
+	source.sizes <- 640
+	select {
+	case frame := <-frames:
+		if !frame.Discontinuity {
+			t.Fatal("resumed frame did not report the discarded audio")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capture did not recover after unmute")
+	}
+}
+
 func TestFrameContinuityAfterDroppedChunksAndSourceErrors(t *testing.T) {
 	source := &gatedSource{sizes: make(chan int), entered: make(chan struct{}, 1)}
 	m := newAudioManager(t, &gatedDevice{source: source})

@@ -89,28 +89,56 @@ func (d *Daemon) restoreVolumeAfterFullSwipe(level float64) {
 // preference and the (fail-closed) physical state, so a settings write never
 // reopens a physically muted microphone. All live application is serialized.
 func (d *Daemon) applyMicrophoneMute(muted bool) error {
+	d.physicalMicMu.Lock()
 	if err := d.writeUserSettings([]string{"microphone_muted"}, func(s *settings.UserSettings) {
 		s.MicrophoneMuted = muted
 	}); err != nil {
+		d.physicalMicMu.Unlock()
 		return err
 	}
+	if muted {
+		d.wake.SetMuted(true)
+		d.audio.BlockCapture()
+	}
+	d.physicalMicMu.Unlock()
 	d.applyEffectiveMicMute()
 	return nil
 }
 
-// handlePhysicalMicSwitch applies a Fat physical microphone switch state.
-// raw < 0 means unknown/disconnected and fails closed. The device tree declares
-// the mute node active-high (gpio-keys flags 0), so a set bit means muted. The
-// software preference is never overwritten. All live application is serialized.
+// handlePhysicalMicSwitch applies the read-only physical microphone switch.
+// The calibrated switch reports 0 when muted and 1 when unmuted. Unknown,
+// invalid, and disconnected states fail closed without changing the preference.
 func (d *Daemon) handlePhysicalMicSwitch(raw int) {
-	// Polarity is unverified: no labelled trace or stock code flow proves
-	// whether a set bit means muted. Fail closed on every state.
 	d.physicalMicMu.Lock()
-	d.physicalMicKnown = false
-	d.physicalMicMuted = true
+	d.physicalMicKnown = raw == 0 || raw == 1
+	d.physicalMicMuted = raw != 1
+	if raw != 1 {
+		d.wake.SetMuted(true)
+		d.audio.BlockCapture()
+	}
 	d.physicalMicMu.Unlock()
-	d.applyEffectiveMicMute()
-	d.logs.Infof("daemon", "", "physical microphone switch raw=%d effective_muted=%v (polarity unverified, fail-closed)", raw, d.effectiveMicMuted())
+	select {
+	case d.micMuteRequests <- struct{}{}:
+	default:
+	}
+	d.logs.Infof("daemon", "", "physical microphone switch raw=%d effective_muted=%v", raw, d.effectiveMicMuted())
+}
+
+// runPhysicalMicMute coalesces switch updates without blocking the evdev
+// reader on a hardware mixer call. Restrictive transitions are applied in the
+// callback before this worker is signalled.
+func (d *Daemon) runPhysicalMicMute() {
+	defer close(d.micMuteDone)
+	for {
+		select {
+		case <-d.closing:
+			return
+		case <-d.ctx.Done():
+			return
+		case <-d.micMuteRequests:
+			d.applyEffectiveMicMute()
+		}
+	}
 }
 
 // applyEffectiveMicMute is the single serialized application path for the
@@ -118,15 +146,46 @@ func (d *Daemon) handlePhysicalMicSwitch(raw int) {
 func (d *Daemon) applyEffectiveMicMute() {
 	d.micMuteApplyMu.Lock()
 	defer d.micMuteApplyMu.Unlock()
-	effective := d.effectiveMicMuted()
-	d.audio.SetMuted(effective)
-	d.wake.SetMuted(effective)
+	d.physicalMicMu.Lock()
+	effective := d.effectiveMicMutedLocked()
+	generation := d.audio.MuteGeneration()
+	d.physicalMicMu.Unlock()
+	if effective {
+		d.wake.SetMuted(true)
+		d.audio.SetMuted(true)
+	} else {
+		d.audio.UnmuteAtGeneration(generation)
+	}
+	d.physicalMicMu.Lock()
+	effective = d.effectiveMicMutedLocked()
+	if !effective && !d.audio.Muted() {
+		d.wake.SetMuted(false)
+	}
+	d.physicalMicMu.Unlock()
+	if effective != d.lastMuted {
+		d.lastMuted = effective
+		d.updateMicIndicator(effective)
+	}
+}
+
+// refreshMicIndicator reapplies an updated indication policy without racing a
+// physical or software mute transition.
+func (d *Daemon) refreshMicIndicator() {
+	d.micMuteApplyMu.Lock()
+	defer d.micMuteApplyMu.Unlock()
+	if d.lastMuted {
+		d.updateMicIndicator(true)
+	}
 }
 
 // effectiveMicMuted is the canonical effective mute state.
 func (d *Daemon) effectiveMicMuted() bool {
 	d.physicalMicMu.Lock()
 	defer d.physicalMicMu.Unlock()
+	return d.effectiveMicMutedLocked()
+}
+
+func (d *Daemon) effectiveMicMutedLocked() bool {
 	physicalMuted := d.physicalMicMuted
 	if !d.physicalMicKnown {
 		physicalMuted = true

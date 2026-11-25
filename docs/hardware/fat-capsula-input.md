@@ -36,16 +36,18 @@ Device-tree node: `/proc/device-tree/i2c@ff050000/hy461x_ts@38`.
 | Hard/soft reset delay | 100 ms (`qcom,hard-reset-delay-ms`, `qcom,soft-reset-delay-ms`) | probe |
 | Coordinate maxima (DT only) | `qcom,max-x = 0x226` (550), `qcom,max-y = 0x226` (550) | probe |
 | Live EVIOCGABS ranges (read-only, no grab) | `ABS_MT_SLOT` 0..4; `ABS_MT_TOUCH_MAJOR` 0..255; `ABS_MT_POSITION_X/Y` 0..550; `ABS_MT_TRACKING_ID` 0..65535 | probe (digital) |
-| Coordinate minima / disc | EVIOCGABS confirms descriptor X/Y 0–550 and slot 0..4; physical orientation and active disc unmeasured | probe (digital) |
+| Coordinate minima / disc | EVIOCGABS confirms descriptor X/Y 0–550 and slot 0..4; active disc unmeasured | probe (digital) |
 | EV_ABS mask | `ABS_MT_SLOT`, `ABS_MT_TOUCH_MAJOR`, `ABS_MT_POSITION_X`, `ABS_MT_POSITION_Y`, `ABS_MT_TRACKING_ID` | probe |
 | Pressure axis | none (`ABS_MT_PRESSURE` not advertised) | probe |
-| Protocol | Slot and tracking ID axes indicate MT protocol B. The current capsulad evdev reader ignores slots and emits a single contact with ID 0. | backend inference |
+| Protocol | Slot and tracking ID axes indicate MT protocol B. | probe |
 
 EVIOCGABS confirms descriptor X/Y 0–550 (and slot 0..4, touch major 0..255, tracking id
-0..65535); the device tree supplied the same X/Y maxima. Physical orientation and the active
-disc are unmeasured. There is no userspace calibration or sysfs `absinfo` on this kernel, so
-these are descriptor-level facts only. Do not advertise `coordinates_available`/`full_raw_available`
-as fully validated until slot handling and labelled traces are exercised.
+0..65535); the device tree supplied the same X/Y maxima. On Capsule-14, operator-labelled
+physical observations establish the normalized orientation transform `x = rawY`,
+`y = 1 - rawX`. The Fat profile applies it once at event emission, so raw contact reports
+and gesture recognition use the same transformed coordinates. The active disc and
+multi-touch behavior remain unmeasured. The same transform is assumed for hardware-matched
+Capsule-15, not verified on that revision.
 
 ## Physical microphone switch
 
@@ -57,16 +59,18 @@ Device-tree node: `/proc/device-tree/gpio-keys/mute`.
 | `linux,code` | `4` (`SW_MICROPHONE_INSERT`) | probe |
 | `linux,input-type` | `5` (`EV_SW`) | probe |
 | GPIO | phandle `0x1a`, pin `0x15` (21) | probe |
-| Raw DT GPIO flags (third u32 of `gpios`) | `0` (active-high polarity field; physical on/off mapping still unverified) | probe |
+| Raw DT GPIO flags (third u32 of `gpios`) | `0` (active-high polarity field; not itself proof of physical mute) | probe |
 | evdev capability | `EV_SW` only, `SW=0x10` (bit 4) | probe |
-| EVIOCGSW (read-only, no grab) | raw `0x10` (bit 4 / `SW_MICROPHONE_INSERT` = 1) at probe time; polarity/labelled position still unknown | probe (digital) |
+| EVIOCGSW (read-only, no grab) | raw `0x10` (bit 4 / `SW_MICROPHONE_INSERT` = 1) at probe time | probe (digital) |
 
 **EV_SW handling (required).** Treat this as latched state, not a key. Read initial state with
-`EVIOCGSW` before any event, and re-read with `EVIOCGSW` after `SYN_DROPPED`, reconciling event
-order with the re-read state. Confirm physical ↔ logical polarity with a labelled trace before
-mapping. Effective mute must **fail closed** when polarity/state is unknown. Keep the software
-mute preference separate from the switch state. Close active captures on mute. Do not claim the
-switch electrically cuts the microphone.
+`EVIOCGSW` before any event, and re-read after `SYN_DROPPED`, reconciling event order with
+the re-read state. Repeated operator observations on Capsule-14 associate bit 4 = 0 with
+physically muted and bit 4 = 1 with unmuted. This mapping is assumed for hardware-matched
+Capsule-15 but not device-verified there. Unknown state, startup and disconnect fail
+closed. Effective mute is physical mute OR the persisted software preference; mute
+aborts active microphone streams and wakeword. These observations do not prove an
+electrical microphone cut or end-to-end capture behavior.
 
 **No output gate.** Rockchip profiles fill `MicEnableGPIO <= 0` with the Mini value (21), so a
 Fat profile must set an explicit no-output-gate semantic (`MicEnableGPIO = 0` with
@@ -87,15 +91,11 @@ Input-relevant observations only; LED/display/audio observations are in
 
 These are observations, not measurements; gesture recognition is unvalidated.
 
-## Backend inferences
+## Backend considerations
 
-- The evdev layer (`internal/backend/linuxdev`) can reuse `ProbeEvdev` for
-  `/dev/input/event*`: it opens both nodes and can read axes via `EVIOCGABS`. It must **not**
-  advertise `FullRaw=true` until slot handling and axis ranges have been exercised; current code
-  ignores slot and emits a fixed contact 0. `Caps()` sets `FullPanel=true` whenever a device exists.
-Handle the switch through the latched EV_SW path above, not as `mic_toggle`. Reuse the existing
-effective-mute and stream-cleanup behavior without overriding the independent software preference
-or driving a GPIO.
+- The evdev layer can reuse `ProbeEvdev` for `/dev/input/event*` and must preserve MT-B
+  slot identities. Handle the switch through the latched EV_SW path above, not as
+  `mic_toggle`; preserve the independent software preference and do not drive a GPIO.
 
 ## Where Mini assumptions cannot follow
 
@@ -111,13 +111,12 @@ or driving a GPIO.
 3. **Volume is not a tap.** On the Mini a volume edge is indistinguishable from a
    volume tap; on Fat, volume changes come from rotation, so a volume "tap" has no
    meaning. The no-deferral, immediate-action contract needs a new mapping.
-4. **Orientation unknown.** CW/CCW volume direction and horizontal skip direction are
-   user observations only; axis signs and rotation origin are unverified. The Mini
-   rule "direction is never inverted from a single passive trace" applies here too.
+4. **Orientation.** Apply the operator-observed normalized transform above; CW/CCW volume
+   and horizontal skip behavior still require validation through the deployed recognizer.
 5. **No segment display.** `display.segment.*` resources and the 4x7-segment map do
    not apply; only the IS31 array (and AW2013 indicator) are available.
 6. **No `/dev/topleds`.** The Mini ring channel map and WS2812B driver path do not
-   apply; LED geometry must be measured.
+   apply; use the separately observed Fat mapping.
 
 ## Labelled-trace procedure (coordinate with parent)
 
@@ -165,8 +164,8 @@ device scratch `/data/local/tmp/fatprobe` were removed after the run.
 
 ## Open gates
 
-- Polarity and init state of the microphone switch.
-- Coordinate origin, orientation and active disc of the touch panel.
+- Confirm the assumed switch polarity and touch transform on Capsule-15.
+- Touch active disc remains unmeasured.
 - Multi-touch slot usage not exercised (5 slots available, 0..4); contact major units unverified.
 - Whether the mute switch electrically cuts the microphone or only signals software.
 - Multi-touch behavior and maximum simultaneous contacts.

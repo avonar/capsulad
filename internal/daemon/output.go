@@ -63,6 +63,7 @@ type ringSubmission struct {
 	resource, presentation, capture string
 	updateNS                       uint64
 	brightness                     float64
+	pending                        bool
 }
 
 type ringSubmissionState struct {
@@ -72,18 +73,48 @@ type ringSubmissionState struct {
 // writeFatRing invalidates the previous proof before starting hardware I/O.
 // Readers never wait for a slow or stuck driver.
 func (s *ringSubmissionState) writeFatRing(ring backend.RingDevice, frame backend.RingFrame, submission ringSubmission) error {
-	s.current.Store(nil)
+	pending := submission
+	pending.pending = true
+	s.current.Store(&pending)
 	writer, ok := ring.(interface {
 		WriteRingVisible(backend.RingFrame) (bool, error)
 	})
 	if !ok {
+		s.current.Store(nil)
 		return backend.ErrUnavailable
 	}
 	visible, err := writer.WriteRingVisible(frame)
 	if err == nil && visible {
 		s.current.Store(&submission)
+	} else {
+		s.current.Store(nil)
 	}
 	return err
+}
+
+type indicationStatus uint8
+
+const (
+	indicationLost indicationStatus = iota
+	indicationPending
+	indicationReady
+)
+
+func (s *ringSubmissionState) status(expected ringSubmission) indicationStatus {
+	current := s.current.Load()
+	if current == nil {
+		return indicationLost
+	}
+	submission := *current
+	pending := submission.pending
+	submission.pending = false
+	if submission != expected {
+		return indicationLost
+	}
+	if pending {
+		return indicationPending
+	}
+	return indicationReady
 }
 
 // outputLoop renders the selected presentation into the physical backend.
@@ -271,11 +302,10 @@ func (d *Daemon) indicationActive(appID string) bool {
 			if !present {
 				b = 1
 			}
-			submitted := d.ringSubmission.current.Load()
-			if submitted != nil && *submitted == (ringSubmission{
+			if d.ringSubmission.status(ringSubmission{
 				resource: info.ResourceId, presentation: sel.SelectedPresentation,
 				capture: sel.SelectedCaptureID, updateNS: p.LastUpdateNS(), brightness: b,
-			}) {
+			}) == indicationReady {
 				return true
 			}
 			continue

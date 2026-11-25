@@ -160,12 +160,10 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	// must apply immediately; waiting for the next toggle would leave the old
 	// lifetime (for example an indication that never hides, or a stale timer)
 	// in effect for the whole mute period.
-	muteChanged := d.effectiveMicMuted() != d.lastMuted
 	indicatorChanged := prev != nil &&
 		(prev.MutedIndicator != v.MutedIndicator || prev.MutedIndicatorDelayMS != v.MutedIndicatorDelayMS)
-	if muteChanged || (indicatorChanged && d.effectiveMicMuted()) {
-		d.lastMuted = d.effectiveMicMuted()
-		d.updateMicIndicator(d.effectiveMicMuted())
+	if indicatorChanged {
+		d.refreshMicIndicator()
 	}
 	// The cue follows the durable transition, not the boot snapshot: restoring a
 	// muted device at startup is not a user action and stays silent. Both the

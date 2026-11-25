@@ -73,6 +73,7 @@ type evdevDevice struct {
 	x, y        axis
 	hasAbs      bool
 	hasPressure bool
+	rotateTouch bool
 	singleX     float32
 	singleY     float32
 	hasSwitch   bool
@@ -85,6 +86,8 @@ type evdevDevice struct {
 	slots       []mtSlotState
 	switchState int
 	switchKnown bool
+	// switchReader overrides the ioctl in tests.
+	switchReader func(int, int) (int, bool)
 	// monotonic is true when the device accepted EVIOCSCLOCKID(CLOCK_MONOTONIC)
 	// and therefore stamps kernel events on the monotonic clock. Otherwise the
 	// default CLOCK_REALTIME timestamps are used.
@@ -139,6 +142,12 @@ func (t *evdevTouch) Caps() backend.TouchCaps {
 // eventPrefix and returns the combined panel, or nil when there is none.
 // rootPrefix roots the paths against an extracted firmware tree.
 func ProbeEvdev(rootPrefix, eventDir, eventPrefix string, keys KeyMap) backend.TouchDevice {
+	return ProbeEvdevWithRotation(rootPrefix, eventDir, eventPrefix, keys, false)
+}
+
+// ProbeEvdevWithRotation optionally maps normalized coordinates to the panel's
+// physical orientation (x = raw y, y = 1 - raw x).
+func ProbeEvdevWithRotation(rootPrefix, eventDir, eventPrefix string, keys KeyMap, rotateTouch bool) backend.TouchDevice {
 	dir := filepath.Join(rootPrefix, eventDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -157,6 +166,7 @@ func ProbeEvdev(rootPrefix, eventDir, eventPrefix string, keys KeyMap) backend.T
 		if err != nil {
 			continue
 		}
+		dev.rotateTouch = rotateTouch
 		t.devices = append(t.devices, dev)
 	}
 	if len(t.devices) == 0 {
@@ -192,6 +202,22 @@ func eviocgsw(size int) uintptr {
 	return uintptr(iocRead<<30 | size<<16 | int('E')<<8 | 0x1b)
 }
 
+// emitSwitchState samples the kernel's current latched state rather than a
+// queued edge: an old unmute event must not override a newer physical mute.
+// A failed read is explicitly unknown, which keeps microphone admission closed.
+func (d *evdevDevice) emitSwitchState(emit func(backend.InputEvent)) {
+	reader := d.switchReader
+	if reader == nil {
+		reader = readSwitchState
+	}
+	v, ok := reader(d.fd, swMicInsert)
+	d.switchState, d.switchKnown = v, ok
+	if !ok {
+		v = -1
+	}
+	emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: v}})
+}
+
 func openEvdev(path string, keys KeyMap) (*evdevDevice, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -200,7 +226,6 @@ func openEvdev(path string, keys KeyMap) (*evdevDevice, error) {
 	dev := &evdevDevice{path: path, fd: fd, keys: keys, monotonic: setEventClock(fd)}
 	if bitSet(fd, evSw, swMicInsert) {
 		dev.hasSwitch = true
-		dev.switchState, dev.switchKnown = readSwitchState(fd, swMicInsert)
 	}
 	if bitSet(fd, evAbs, absX) || bitSet(fd, evAbs, absMTPosX) {
 		dev.hasAbs = true
@@ -376,9 +401,10 @@ func (t *evdevTouch) readLoop(ctx context.Context, d *evdevDevice, emit func(bac
 		size = 16
 	}
 	buf := make([]byte, size)
-	// Emit initial latched switch state (read-only, no grab).
-	if d.hasSwitch && d.switchKnown {
-		emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: d.switchState}})
+	// Re-read at startup; the state captured when the fd was opened can be
+	// obsolete by the time the input loop starts.
+	if d.hasSwitch {
+		d.emitSwitchState(emit)
 	}
 	for {
 		select {
@@ -405,6 +431,16 @@ func (t *evdevTouch) readLoop(ctx context.Context, d *evdevDevice, emit func(bac
 	}
 }
 
+// orientContacts transforms only emitted samples, leaving retained evdev state
+// in raw axes so later releases and cancellations are transformed exactly once.
+func (d *evdevDevice) orientContacts(contacts []backend.Contact) {
+	if d.rotateTouch {
+		for i := range contacts {
+			contacts[i].X, contacts[i].Y = contacts[i].Y, 1-contacts[i].X
+		}
+	}
+}
+
 func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent)) {
 	if d.dropped && !(frame.typ == evSyn && frame.code == synReport) {
 		return
@@ -423,12 +459,7 @@ func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent
 		}
 	case evSw:
 		if int(frame.code) == swMicInsert {
-			d.switchState = int(frame.value)
-			d.switchKnown = true
-			emit(backend.InputEvent{
-				EventAgeNS: frame.ageNS,
-				Switch:     &backend.SwitchEvent{Code: swMicInsert, Value: int(frame.value)},
-			})
+			d.emitSwitchState(emit)
 		}
 	case evAbs:
 		switch int(frame.code) {
@@ -506,6 +537,7 @@ func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent
 					contacts = []backend.Contact{{ID: 0, X: d.singleX, Y: d.singleY, Pressure: pressure, Touching: false}}
 				}
 				if len(contacts) > 0 {
+					d.orientContacts(contacts)
 					emit(backend.InputEvent{EventAgeNS: frame.ageNS, Report: &backend.RawReport{Contacts: contacts, CoordinatesValid: true, SampleFormat: "evdev.contact.v1"}, ContactsCancelled: true})
 				} else {
 					emit(backend.InputEvent{EventAgeNS: frame.ageNS, ContactsCancelled: true})
@@ -533,14 +565,7 @@ func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent
 				return
 			}
 			if d.hasSwitch {
-				if v, ok := readSwitchState(d.fd, swMicInsert); ok {
-					d.switchState = v
-					d.switchKnown = true
-					emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: v}})
-				} else {
-					d.switchKnown = false
-					emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: -1}})
-				}
+				d.emitSwitchState(emit)
 			}
 			d.dropped = false
 			return
@@ -581,6 +606,7 @@ func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent
 			}
 			contacts = []backend.Contact{{ID: 0, X: d.singleX, Y: d.singleY, Pressure: pressure, Touching: d.touching}}
 		}
+		d.orientContacts(contacts)
 		report := &backend.RawReport{Contacts: contacts, CoordinatesValid: true, SampleFormat: "evdev.contact.v1"}
 		emit(backend.InputEvent{EventAgeNS: frame.ageNS, Report: report})
 		return

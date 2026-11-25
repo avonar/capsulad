@@ -8,9 +8,12 @@ from routing to driver submission; acoustics and photons are separate, explicitl
 
 Fat Capsula has no segment display. The Clock app runs in headless mode: timers, alarms and
 stopwatch remain available without a `display.segment.front` provider where feasible. There is
-no `/dev/topleds` and no mic GPIO gate; physical mute is a latched EV_SW state that must fail
-closed when unknown. LED mapping, mute polarity and several controls remain unverified, and
-Capsule-15 radio/boot behavior is unverified.
+no `/dev/topleds` and no mic GPIO gate. Capsule-14 operator observations establish
+EV_SW bit 4 = 0 muted and 1 unmuted, a clockwise G/R/B ring and the touch transform
+`x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
+combines with the independent software preference. These mappings are assumed on
+hardware-matched Capsule-15, not verified there; its radio/boot behavior is also
+unverified. Neither end-to-end microphone capture nor framework LED output is proven.
 
 ## Interaction contract
 

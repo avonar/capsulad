@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"capsulad/internal/audio"
-	"capsulad/internal/routing"
 	"capsulad/internal/wakeword"
 )
 
@@ -93,8 +92,8 @@ func (d *Daemon) RecordSample(ctx context.Context, label string, durationMS uint
 		return sample{}, fmt.Errorf("recording indication: %w", err)
 	}
 	defer d.endRecordingIndicator()
-	if !d.indicationActive(routing.SystemAppID) {
-		return sample{}, fmt.Errorf("recording indication is not visible; dismiss other captures and try again")
+	if err := d.waitRecordingIndication(ctx); err != nil {
+		return sample{}, err
 	}
 	if d.audio.MasterVolume() <= 0 {
 		return sample{}, fmt.Errorf("master volume is zero; the audible recording cue cannot be guaranteed")
@@ -103,6 +102,11 @@ func (d *Daemon) RecordSample(ctx context.Context, label string, durationMS uint
 	// the framework and finishes before capture starts, so it cannot end up in
 	// the take and the microphone never records without audible feedback.
 	if err := d.playRecordingCue(ctx); err != nil {
+		return sample{}, err
+	}
+	// The countdown can outlive the selected presentation or a successful
+	// hardware submission. Never subscribe to the capture tap on stale proof.
+	if err := d.waitRecordingIndication(ctx); err != nil {
 		return sample{}, err
 	}
 
@@ -127,6 +131,15 @@ func (d *Daemon) RecordSample(ctx context.Context, label string, durationMS uint
 			}
 			if d.audio.Muted() {
 				return sample{}, fmt.Errorf("microphone muted during recording")
+			}
+			switch d.recordingIndicationStatus() {
+			case indicationPending:
+				// A driver refresh is not proof of visibility. Drop this
+				// frame, but allow a healthy submission to finish.
+				previousSequence = 0
+				continue
+			case indicationLost:
+				return sample{}, fmt.Errorf("recording indication is not visible")
 			}
 			if f.RateHz != sampleRate || len(f.PCM)%2 != 0 {
 				return sample{}, fmt.Errorf("expected %d Hz mono S16LE audio", sampleRate)

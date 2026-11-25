@@ -24,22 +24,15 @@ absent-gate handling (no mic GPIO, no segment display, no `/dev/topleds`).
 Current state:
 
 - No capsulad binary, app package or `libcapsulad.so` has been loaded or
-  executed on this unit; service start, app launch, audio and LED output remain
-  unverified. Host-side and read-only evidence only.
-- Reconciled limits: the platform does not advertise microphone or LED outputs,
-  so framework privacy blocks supervised microphone capture, assistants and
-  wakeword enrollment despite PulseAudio endpoints. Clock runs headless (no
-  segment provider). Physical mute polarity is not inferred from the active-high
-  GPIO field; with unknown polarity the effective state stays muted for both raw
-  switch positions until verified, blocking capture/wakeword and the visual
-  ring. Audio output remains and is host-tested only. DT logical assertion of
-  `mute` EV_SW code 4 = mute; missing or unknown state fails closed. Marked
-  positions and electrical gating remain unverified. Boards are explicitly
-  refused on wrong stock or missing compatibility.
-- No device writes, uploads, service stops, watchdog opens or credential
-  collection were performed during probing or support work.
-- Capsule-15 is reported by users as nearly identical but is not device-verified;
-  it is hardware-match gated with no guessed variant mapping.
+  executed on this unit; service start, app launch, microphone capture and
+  framework LED output remain unverified. Prior stock-state probes were read-only.
+- Subsequent operator observations on Capsule-14 establish physical switch bit 4
+  polarity (0 muted, 1 unmuted), ring/indicator channel order and touch orientation.
+  See the input and lights evidence documents for details. Unknown switch state
+  fails closed; physical and software mute are independent. Clock runs headless
+  (no segment provider); audio output remains host-tested only.
+- Capsule-15 is assumed to share these mappings when hardware matches, but none
+  of them has been device-verified on Capsule-15; its radio and boot remain unverified.
 - No Alpine Linux path exists for Fat Capsula; stock firmware only.
 - No version bump or published release is claimed for this support yet.
 - Reusable pieces are limited to inert profile/shared backend helpers and
@@ -130,12 +123,10 @@ Detailed touch-panel and key evidence is owned by the sibling document:
 [docs/hardware/fat-capsula-input.md](fat-capsula-input.md). Platform-level
 observations kept here: the unit uses a coordinate-capable capacitive panel
 (`hy46xx_ts`) plus `gpio-keys` exposing a `mute` EV_SW state (linux,code 4);
-the user physically observes a switch. Polarity and electrical role are not
-established. No microphone hardware-gate GPIO is exported in the observed sysfs
-state; a physical switch may be wired elsewhere or unmeasured. Any
-`MicEnableGPIO` value, gesture semantics or coordinate-availability claim must
-be conditional on the sibling evidence and a measured probe, not on Mini
-defaults.
+the user physically observes a switch. Operator calibration associates bit 4 = 0
+with muted and 1 with unmuted, and normalizes touch as `x = rawY`, `y = 1 - rawX`.
+The electrical role of the switch remains unestablished. No microphone hardware-gate
+GPIO is exported in the observed sysfs state; do not infer one from Mini defaults.
 
 ## LEDs and display
 
@@ -143,9 +134,9 @@ Detailed LED and display evidence is owned by the sibling document:
 [docs/hardware/fat-capsula-lights.md](fat-capsula-lights.md). Platform-level
 observations kept here: `/dev/topleds` is absent, the SPI controller is disabled,
 `/dev/led_multi_ctrl` exists, a separate AW2013 3-channel controller is
-present, and no segment display is present. LED channel maps, gamma, pixel
-counts and role assignments must be conditional on the sibling evidence and
-measurement; the Mini ring map must not be copied.
+present, and no segment display is present. Operator observations establish a 12-pixel
+clockwise G/R/B ring and separate G/R/B indicator; see the sibling evidence for pixel
+zero and channel order. Gamma and framework driver output remain unverified.
 
 ## Audio
 
@@ -200,17 +191,16 @@ public BlueZ/ALSA/PulseAudio routing conventions. Not reusable as-is: the Mini
 profile values, mic GPIO fallback, segment-display inference, boot/detach
 semantics, LED maps or gesture model. Conditional new-support requirements:
 
-1. A future profile is justified only after the sibling input and LED evidence
-   is reviewed and its measured geometry is accepted.
-2. Touch input, LED strategy, audio endpoint negotiation and watchdog
-   `Nowayout` must be derived from measured evidence, not from Mini defaults.
+1. Touch and LED mappings use the Capsule-14 operator observations, assumed on a
+   hardware-matched Capsule-15 but not device-verified there.
+2. Audio endpoint negotiation and watchdog `Nowayout` remain unverified.
 3. Deployment/boot assumptions require validation of this board's init and
    free-space behavior; no deploy was attempted.
 
 ## Open gates
 
 - No capsulad or app binary was run on this unit (ABI only).
-- No LED frame was written; optical geometry and channel order unmeasured.
+- No framework LED frame was written on the unit; output through its driver is unverified.
 - No PCM was captured; audio levels unmeasured.
 - No watchdog ioctl or disarm experiment was performed; `Nowayout` unmeasured.
 - No gesture or touch coordinate behavior was validated with the deployed

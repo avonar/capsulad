@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestVolumePercentages(t *testing.T) {
@@ -55,6 +56,39 @@ func fakePactl(t *testing.T, body string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestPulseMuteWithoutHardwareGPIO(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "pactl.log")
+	t.Setenv("PACTL_LOG", log)
+	fakePactl(t, `printf '%s\n' "$*" >> "$PACTL_LOG"`)
+	p := newPulseAudio(Config{AudioSource: "speex"})
+	for _, muted := range []bool{true, false} {
+		hw, err := p.SetHardwareMute(muted)
+		if err != nil || hw {
+			t.Fatalf("SetHardwareMute(%v) = %v, %v; want no GPIO and no error", muted, hw, err)
+		}
+	}
+	got, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "set-source-mute speex 1\nset-source-mute speex 0\n" {
+		t.Fatalf("pactl calls = %q", got)
+	}
+}
+
+func TestPulseMutePactlTimeout(t *testing.T) {
+	fakePactl(t, "exec sleep 30")
+	p := newPulseAudio(Config{AudioSource: "speex"})
+	start := time.Now()
+	hw, err := p.SetHardwareMute(true)
+	if hw || err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("SetHardwareMute = %v, %v; want timeout without GPIO", hw, err)
+	}
+	if elapsed := time.Since(start); elapsed > sourceMuteTimeout+3*time.Second {
+		t.Fatalf("mute timeout took %v", elapsed)
+	}
 }
 
 // TestPulseSinkPinWarnsThroughHook proves a failed sink pin reaches the

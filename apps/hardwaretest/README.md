@@ -1,11 +1,11 @@
 # Hardware Test (`org.capsulad.hardwaretest`)
 
-A foreground test app for the physical Capsula Mini. It owns the segment
-display, the LED ring and a full-panel touch capture until it is stopped.
-On Fat Capsula the app runs without a segment display, LED ring or microphone
-capture: each unavailable surface is logged as a skip, touch is still captured
-and the speaker is tested independently without bypassing the microphone
-indicator. Raw touch contacts are logged with their normalized IDs and
+A foreground test app for Capsula hardware. It requests the segment display,
+LED ring and full-panel touch capture when available. On Fat Capsula there is no
+segment display; unavailable surfaces are logged as skips. The speaker is tested
+independently without bypassing the microphone indicator. Raw touch contacts are
+logged with their normalized IDs and coordinates.
+
 | | |
 |---|---|
 | App ID | `org.capsulad.hardwaretest` |
@@ -13,11 +13,10 @@ indicator. Raw touch contacts are logged with their normalized IDs and
 | Needs | Segment display, RGB LED ring, full-panel touch capture, speaker and microphone when available; capability-checked at launch |
 | Package | `manifest.toml`, `bin/hardwaretest`, this guide |
 
-For Fat Capsula, run `capsulad-cli platform fatcal` only as an explicit
-administrator action after the daemon and vendor owners of the LED/switch
-devices have been safely released; this app does not install or run it on the
-device and never affects the live speaker during verification. Stop or cancel
-the run to restore all captures and promptly cancel audio playback.
+For Fat Capsula, `capsulad-cli platform fatcal` is a separate explicit administrator
+action, not run by this app. LED calibration requires safely released exclusive
+ownership; `-switch` is read-only. See `docs/hardware/fat-capsula-lights.md` for
+the ownership precautions. Stop or cancel the app to release captures and audio.
 
 ## What it does
 

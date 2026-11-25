@@ -39,10 +39,14 @@ when told. The platform handles installation, sandboxing, identity, routing and 
 | Target | Platform value | Notes |
 |---|---|---|
 | Capsula Mini, Rockchip stock firmware | `rockchip-stock` | RK3308. aarch64, glibc 2.33. Kernel supports mount-namespace sandboxing only. |
-| Fat Capsula, jailbroken stock firmware (Capsule-14 observed; Capsule-15 hardware-match gated, not verified) | `fat-capsula-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`. aarch64, glibc 2.33. Stock firmware only; no Alpine path. Headless clock (no segment provider); no mic GPIO gate. Physical mute polarity is not inferred from active-high GPIO; unknown polarity keeps effective mute for both raw switch positions, blocking capture/wakeword and visual ring. DT logical assertion of mute EV_SW code 4 = mute; unknown/missing fail-closed. Audio output remains, host-tested only. MT-B raw slot API. LED/top indicator not advertised (static ABI evidence only; no device open or guessed map). Supervised microphone capture, assistants and wakeword enrollment blocked by framework privacy. Wrong stock or missing compatibility is refused. Partial, host-verified only; no published release. |
+| Fat Capsula, jailbroken stock firmware (Capsule-14 observed; Capsule-15 hardware-match gated, not verified) | `fat-capsula-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, aarch64, glibc 2.33; no Alpine path, segment display or mic GPIO gate. Capsule-14 operator observations: EV_SW bit 4 = 0 muted, 1 unmuted; normalized touch `x = rawY`, `y = 1 - rawX`; twelve clockwise G/R/B ring pixels and a separate G/R/B indicator. The same mappings are assumed, not device-verified, on hardware-matched Capsule-15. Unknown switch state fails closed and software mute remains independent. End-to-end microphone capture and framework LED output remain unverified; query resources rather than assuming availability. |
 | Capsula Mini, Amlogic A113X stock firmware | `amlogic-stock` | aarch64, **glibc 2.28**. Same framework contract; the clock panel's vendor ABI is unrecovered, so it reports `UNVERIFIED`. |
 | Capsula Mini, Amlogic A113X on Alpine Linux | `amlogic-alpine` | aarch64, musl. Package ABIs must contain `musl`; a glibc-linked native package is rejected at install/launch. |
 | Host simulator | `simulator` | Full virtual segment display, LED ring, five-key panel, microphone and speaker. Runs on a development host, accepts every package a device accepts. |
+
+On Fat Capsula, the ring resource uses only channels 1–36; the separate indicator has no
+runtime/app output contract. Microphone capture follows the normal policy requiring the
+visible routed ring and audible cue. These contracts do not establish end-to-end device output.
 
 An Amlogic app sees the same framework contract as on the Rockchip unit; only the advertised
 subsystem backends and their status details differ. Do not assume a resource exists because the

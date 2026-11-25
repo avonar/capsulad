@@ -87,8 +87,10 @@ profile) implements the same contracts for development and tests.
 Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine|fat-capsula-stock`
 (`rockchip` is an alias for `rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
 unrecovered and is reported `UNVERIFIED` rather than guessed. Fat Capsula has no Alpine path,
-no segment display and no mic GPIO gate; LED mapping and mute polarity remain unverified.
-See [HARDWARE.md](HARDWARE.md) for the measured hardware facts.
+no segment display and no mic GPIO gate. Its switch polarity, LED mapping and touch transform
+follow Capsule-14 operator observations, assumed but unverified on hardware-matched Capsule-15;
+end-to-end microphone capture and framework LED output remain unverified. See
+[HARDWARE.md](HARDWARE.md) for the evidence.
 
 ## Output, input and audio
 
