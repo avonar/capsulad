@@ -5,11 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -197,6 +200,131 @@ func (noopDevice) Push(context.Context, string, string) error { return nil }
 func (noopDevice) Addr() string                               { return "192.168.1.20:5555" }
 func (noopDevice) Kind() string                               { return "adb" }
 func (noopDevice) Close() error                               { return nil }
+
+// blockingReviewDevice prevents deployment from advancing beyond its first
+// identity read, without contacting or modifying a device.
+type blockingReviewDevice struct {
+	noopDevice
+	started chan struct{}
+	once    sync.Once
+}
+
+func (d *blockingReviewDevice) Run(ctx context.Context, _ device.Command) (device.Result, error) {
+	d.once.Do(func() { close(d.started) })
+	<-ctx.Done()
+	return device.Result{}, ctx.Err()
+}
+
+type reviewObservation struct {
+	screen screen
+	view   string
+}
+
+// observeReviewModel runs the real model in Bubble Tea's event loop while
+// recording what the user can see after each key.
+type observeReviewModel struct {
+	model *model
+	keys  chan reviewObservation
+}
+
+func (o *observeReviewModel) Init() tea.Cmd { return o.model.Init() }
+func (o *observeReviewModel) View() string { return o.model.View() }
+func (o *observeReviewModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := o.model.Update(msg)
+	if _, ok := msg.(tea.KeyMsg); ok {
+		o.keys <- reviewObservation{o.model.screen, o.model.View()}
+	}
+	return o, cmd
+}
+
+func TestKeepPasswordReviewRemainsResponsive(t *testing.T) {
+	for _, stopKey := range []tea.KeyType{tea.KeyEsc, tea.KeyCtrlC} {
+		t.Run(tea.KeyMsg{Type: stopKey}.String(), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			programCtx, cancelProgram := context.WithCancel(context.Background())
+			defer cancel()
+			defer cancelProgram()
+			dev := &blockingReviewDevice{started: make(chan struct{})}
+			inst, err := install.New(dev, nil, device.PlatformRockchipStock, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := newModel(Options{})
+			m.ctx, m.cancel = ctx, cancel
+			m.width, m.height = 100, 40
+			m.inst = inst
+			m.det = device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"}
+			m.authState = install.AuthState{Configured: true, Known: true}
+			m.passMode = passKeep
+			m.screen = screenConfirm
+			m.formIx = m.formRowIndex(rowContinue)
+			observed := &observeReviewModel{model: m, keys: make(chan reviewObservation, 4)}
+			p := tea.NewProgram(observed, tea.WithContext(programCtx), tea.WithInput(nil), tea.WithOutput(io.Discard))
+			m.prog = p
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				_, runErr = p.Run()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				cancelProgram()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Error("installer program did not exit during cleanup")
+				}
+			})
+
+			press := func(key tea.KeyType) reviewObservation {
+				t.Helper()
+				go p.Send(tea.KeyMsg{Type: key})
+				select {
+				case got := <-observed.keys:
+					return got
+				case <-time.After(2 * time.Second):
+					t.Fatal("installer stopped responding to keyboard input")
+					return reviewObservation{}
+				}
+			}
+			if got := press(tea.KeyEnter); got.screen != screenReview || !strings.Contains(got.view, "Install capsulad") {
+				t.Fatalf("continue did not show installation review: %+v", got)
+			}
+			select {
+			case <-dev.started:
+				t.Fatal("device accessed before installation was confirmed")
+			default:
+			}
+			if got := press(tea.KeyEsc); got.screen != screenConfirm {
+				t.Fatalf("escape from review returned to %v", got.screen)
+			}
+			if got := press(tea.KeyEnter); got.screen != screenReview {
+				t.Fatalf("return to review: screen %v", got.screen)
+			}
+			if got := press(tea.KeyEnter); got.screen != screenWorking || !strings.Contains(got.view, m.cat.opDeploy) {
+				t.Fatalf("install did not show deployment progress: %+v", got)
+			}
+			select {
+			case <-dev.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("deployment did not reach the identity check")
+			}
+			if got := press(stopKey); got.screen != screenAbort {
+				t.Fatalf("stop key did not open stop dialog: screen %v", got.screen)
+			}
+			press(tea.KeyCtrlC)
+			select {
+			case <-done:
+				if runErr != nil {
+					t.Fatalf("installer program exited: %v", runErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("installer program did not quit after confirming stop")
+			}
+		})
+	}
+}
 
 type uiReleaseProvider struct {
 	bundle release.Artifact

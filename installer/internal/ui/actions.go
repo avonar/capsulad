@@ -1023,9 +1023,7 @@ func (m *model) deployCmd() tea.Cmd {
 	expectedIdentity := m.identity
 
 	var before install.BeforeLaunch
-	if configured && mode == passKeep {
-		logf(m.cat.logKeepingPassword)
-	} else {
+	if !(configured && mode == passKeep) {
 		before = func(ctx context.Context) error { return inst.ApplyPassword(ctx, password, hostname, addr) }
 	}
 	if configured {
@@ -1036,6 +1034,9 @@ func (m *model) deployCmd() tea.Cmd {
 
 	return func() tea.Msg {
 		res := opDoneMsg{kind: opDeploy}
+		if configured && mode == passKeep {
+			logf(m.cat.logKeepingPassword)
+		}
 		if adb, ok := inst.Dev.(*device.ADB); ok && adb.USB {
 			if !adb.USBTransportBound() {
 				res.err = errors.New("USB session is no longer bound to the reviewed device; go back, rediscover it and prepare a new installation review")

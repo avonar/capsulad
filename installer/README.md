@@ -128,9 +128,10 @@ core `release.json` for compatibility with older combined releases.
    existing one when `auth status` says it is set), the one-time jingle (default
    **off**), and the acknowledgements. Up/Down moves, Enter or Space changes the
    selected row; there are no letter shortcuts.
-7. **Installation summary** — the detected platform, identity, backup path and
-   free-space check, with the **Install capsulad** action. Nothing is deployed
-   before this screen.
+7. **Installation summary** (step 5 in the interface) — the detected platform,
+   identity, backup path and free-space check, with the **Install capsulad**
+   action. Esc returns to the options; Enter starts deployment, including when
+   keeping an existing password. Nothing is deployed before confirmation.
 8. **Deployment** — the bundle and the device CLI are pushed to
    `/tmp/capsulad-installer/`. The bundle must carry `capsulad-cli`; a
    `BUNDLE_CLI=0` bundle is refused before the device is touched. The
