@@ -160,10 +160,23 @@ palette moves from teal through green to orange; the night palette is purple.
 Stock `FUN_0036b480` selects `floor(359 * percent / 100)` and routes zero to
 the mute animation. The 13th color is not intrinsically the top indicator:
 the channel table at `0xb06270` maps asset entry 8 to the separate AW2013
-channels and the other twelve to the ring. Together with the operator's
-physical calibration, asset indices 0–7, 9–12 map to logical ring indices
-1–8, 10, 11, 0, 9. This is binary analysis plus an operator observation, not
-an optical capture of the vendor effect.
+channels. Its remaining entry-to-logical-pixel mapping is 0–7 → 1–8,
+9–12 → 10, 11, 0, 9, when combined with the operator's physical calibration.
+In particular entry 12 targets channels 1–3, while entry 11 targets channels
+10–12; the final table triplet is in channel order 1, 2, 3 rather than
+the usual red/green swap. In stock day frame 3 (1%), entry 0 is the
+strongest (`00/46/3c`); entry 12 is a dimmer companion (`00/13/10`).
+Across later frames the leading fill advances through entries 1–11, including
+entry 8, while entry 12 tracks entry 0. The operator observed the prior
+framework mapping light channels 1–3 at low volume rather than 12:30. This
+is separate physical feedback, not an optical capture of the stock effect.
+
+For framework ring progress, entries 0–11 therefore map in order to calibrated
+logical pixels 0–11 and entry 12 is omitted as the wrap companion. This
+deliberately differs from the stock physical table: entry 8 contributes to
+the ring instead of the separate indicator, which the framework does not
+drive. The global hardware map is unchanged. The corrected effect still
+needs a device check; this is not literal stock channel parity.
 
 The stock default volume-in, still and fade-out settings are 330, 270 and
 730 ms respectively; the animated path, night-mode selection and overlap

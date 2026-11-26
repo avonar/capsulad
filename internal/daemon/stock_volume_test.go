@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,18 +14,18 @@ import (
 
 func TestStockVolumeFrameMapping(t *testing.T) {
 	colors := make([]string, 13)
-	for i := range colors { colors[i] = "#010203" }
-	colors[0] = "#112233"
-	colors[8] = "#445566" // separate indicator, not a ring pixel
-	colors[12] = "#778899"
+	for i := range colors { colors[i] = fmt.Sprintf("#%02x%02x%02x", i+1, i+21, i+41) }
 	data, err := json.Marshal([]stockVolumeFrame{{Colors: colors}})
 	if err != nil { t.Fatal(err) }
 	path := filepath.Join(t.TempDir(), "frames.json")
 	if err := os.WriteFile(path, data, 0600); err != nil { t.Fatal(err) }
 	frames, _, err := loadStockVolumeFrames(path, 1)
 	if err != nil { t.Fatal(err) }
-	if got := frames[0][1]; got != (backend.RGB{R: 0x11, G: 0x22, B: 0x33}) { t.Fatalf("pixel 1 = %+v", got) }
-	if got := frames[0][9]; got != (backend.RGB{R: 0x77, G: 0x88, B: 0x99}) { t.Fatalf("pixel 9 = %+v", got) }
+	// Entries 0–11 describe ring progress; the wrap companion is omitted.
+	for pixel, entry := range [...]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11} {
+		want := backend.RGB{R: uint8(entry + 1), G: uint8(entry + 21), B: uint8(entry + 41)}
+		if got := frames[0][pixel]; got != want { t.Errorf("pixel %d = %+v, want %+v (asset entry %d)", pixel, got, want, entry) }
+	}
 }
 
 func TestStockVolumeTargetAndLifetime(t *testing.T) {
@@ -88,12 +89,37 @@ func TestStockVolumeExtractedAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Frame 3's leading entry 0, not its dimmer wrap companion 12,
+	// must reach pixel 0 (channels 10–12).
+	low, ok := a.frame(1, 330*time.Millisecond)
+	if !ok || low[0] != (backend.RGB{G: 0x46, B: 0x3c}) || low[9] != (backend.RGB{}) {
+		t.Fatalf("1%% stock pixels 0 and 9 = %+v, %+v, active=%v", low[0], low[9], ok)
+	}
+	// Sample the advancing front throughout the table, including entry 8,
+	// which the stock hardware table sends to the separate indicator.
+	for _, tc := range []struct{ frame, pixel int; color backend.RGB }{
+		{35, 1, backend.RGB{G: 0x5b, B: 0x4b}},
+		{71, 2, backend.RGB{R: 0x04, G: 0x9a, B: 0x5a}},
+		{110, 3, backend.RGB{R: 0x0b, G: 0xd5, B: 0x41}},
+		{130, 4, backend.RGB{R: 0x0a, G: 0x88, B: 0x16}},
+		{179, 5, backend.RGB{R: 0x57, G: 0xcb}},
+		{210, 6, backend.RGB{R: 0xa0, G: 0xaf}},
+		{220, 7, backend.RGB{R: 0x6e, G: 0x64, B: 0x03}},
+		{240, 8, backend.RGB{R: 0x09, G: 0x07, B: 0x02}},
+		{270, 9, backend.RGB{R: 0x10, G: 0x09, B: 0x02}},
+		{300, 10, backend.RGB{R: 0x15, G: 0x09, B: 0x03}},
+		{330, 11, backend.RGB{R: 0x18, G: 0x08, B: 0x03}},
+	} {
+		if got := a.volume[tc.frame][tc.pixel]; got != tc.color {
+			t.Errorf("frame %d pixel %d = %+v, want %+v", tc.frame, tc.pixel, got, tc.color)
+		}
+	}
 	frame, ok := a.frame(50, 330*time.Millisecond)
-	if !ok || frame[1] != (backend.RGB{R: 0x57, G: 0xcb}) {
-		t.Fatalf("50%% stock pixel 1 = %+v, active=%v", frame[1], ok)
+	if !ok || frame[0] != (backend.RGB{R: 0x57, G: 0xcb}) {
+		t.Fatalf("50%% stock pixel 0 = %+v, active=%v", frame[0], ok)
 	}
 	mute, ok := a.frame(0, 415*time.Millisecond)
-	if !ok || mute[1] != (backend.RGB{G: 0x54, B: 0x48}) {
-		t.Fatalf("stock mute pixel 1 = %+v, active=%v", mute[1], ok)
+	if !ok || mute[0] != (backend.RGB{G: 0x54, B: 0x48}) {
+		t.Fatalf("stock mute pixel 0 = %+v, active=%v", mute[0], ok)
 	}
 }

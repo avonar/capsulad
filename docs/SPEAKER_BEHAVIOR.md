@@ -28,7 +28,11 @@ On Fat, touch volume feedback uses a transient framework ring capture when the s
 retains `/usr/share/voice-agent/led/volume.json` and `volume_mute.json`; the daemon reads them
 once at startup and does not distribute them. Their absence or invalid format leaves the normal
 segment OSD path in place (Fat has no segment display). The vendor's 360-frame day palette is
-selected by integer volume, with the separate top indicator omitted; zero uses its mute animation.
+selected by integer volume; zero uses its mute animation. To align progress with
+the calibrated ring, asset entries 0–11 map clockwise from pixel 0 (12:30)
+and the wrap companion entry 12 is omitted. This differs from the stock
+channel table, which directs entry 8 to the separate indicator; the framework
+does not drive that indicator.
 The ring uses the recovered 330 ms fill, 270 ms hold and 730 ms fade defaults; the sole output
 loop samples at the assets' 16.6 ms cadence, subject to hardware write latency. A new step
 preserves the current frame and retargets from it; a repeated level extends the indication.

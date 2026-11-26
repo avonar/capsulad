@@ -32,10 +32,11 @@ func loadStockVolumeFrames(path string, count int) ([][12]backend.RGB, []time.Du
 	var source []stockVolumeFrame
 	if err := json.Unmarshal(data, &source); err != nil { return nil, nil, fmt.Errorf("parse %s: %w", path, err) }
 	if len(source) != count { return nil, nil, fmt.Errorf("%s: expected %d frames, got %d", path, count, len(source)) }
-	// Recovered from CapsulaLeds: entry 8 is the separate top indicator.
-	// Remaining entries are mapped through the vendor's channel permutation
-	// and the physically calibrated framework ring origin.
-	mapping := [...]int{1, 2, 3, 4, 5, 6, 7, 8, -1, 10, 11, 0, 9}
+	// The volume assets advance through entries 0–11 in order. Entry 12
+	// tracks entry 0 as a wrap companion; omit it on the 12-pixel ring.
+	// This intentionally differs from the vendor's physical channel table,
+	// where entry 8 drives the separate top indicator.
+	mapping := [...]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1}
 	frames := make([][12]backend.RGB, count)
 	times := make([]time.Duration, count)
 	for i, frame := range source {

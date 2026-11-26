@@ -428,7 +428,7 @@ Host checks do not establish physical touch behavior or emitted light.
 **Stock volume ring host evidence.** The public Capsule-14 44.90 OTA and extracted
 `voice-agent` binary are identified by hashes in
 [fat-capsula-lights.md](hardware/fat-capsula-lights.md#volume-animation-recovered-from-public-stock-firmware-static-analysis).
-On macOS, the following focused race-enabled run passed with the extracted stock
+On macOS, the following focused race-enabled command uses the extracted stock
 `volume.json` and `volume_mute.json` supplied locally (they are not bundled):
 
 ```sh
@@ -437,14 +437,18 @@ CAPSULAD_STOCK_LED_DIR=/tmp/capsula14-stock CGO_ENABLED=1 \
   -run 'TestStockVolume|TestVolumeOSDSupersededTimerKeepsOverlay|TestStartup' -count=1
 ```
 
-The real-asset test loaded both tables and checked that 50% selects day frame 179,
-whose asset entry 0 maps to logical ring pixel 1 at RGB `57/cb/00`, and that the
-mute frame at 415 ms maps pixel 1 to `00/54/48`. Synthetic tests cover two
-channel-map positions, frame lifetime, repeated-step continuity and
-deadline extension, capture expiry and cleanup. These checks exercise the host
-renderer and routing, not an optical output measurement. Asset availability,
-the 16.6 ms output cadence under device load, output brightness, physical
-direction, interaction with other captures, day/night selection and continuous
+The real-asset test checks that 1% selects day frame 3, placing leading
+entry 0 at logical pixel 0 (`00/46/3c`) and leaving pixel 9 dark. It samples
+the advancing fill across the ring, checks 50% frame 179 at pixel 0
+(`57/cb/00`), and checks the mute frame at 415 ms at pixel 0 (`00/54/48`).
+Synthetic tests identify every asset entry and destination, including the
+omitted wrap companion, and cover frame lifetime, repeated-step continuity and deadline extension, capture
+expiry and cleanup. An operator reported the previous mapping lit channels 1–3
+at low volume instead of the 12:30 pixel; the corrected mapping has not been
+checked optically. These checks exercise the host renderer and routing, not an
+optical output measurement. Asset availability, the 16.6 ms output cadence
+under device load, output brightness, physical direction, interaction with
+other captures, day/night selection and continuous
 adjustment parity still need device verification. The framework's retargeting
 and fade are approximations, not proven copies of stock timing.
 
