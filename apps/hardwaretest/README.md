@@ -63,12 +63,13 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
    Releasing the key returns the display to `12:34` at the current colon phase.
 
    Without a digit display, after the pixel check, valid normalized coordinates
-   produce a white highlight aligned with the finger, interpolated between
-   adjacent physical LEDs (pixel 0 is at 12:30). At the outer edge the highlight
-   peaks at 5% and the rest of the ring is dark. Moving toward the centre
-   progressively fills and brightens the ring; the exact centre is entirely
-   white at 100%. These percentages describe frame values before daemon
-   brightness scaling, not measured light output. Radius is the distance from
+   produce a white highlight aligned with the finger, blended between adjacent
+   physical LEDs (pixel 0 is at 12:30). The brightest adjacent LED is always
+   white at 100%; halfway between LEDs both are at 100%. At the outer edge the
+   rest of the ring is dark. Moving toward the centre progressively fills and
+   brightens the background; the exact centre is entirely white at 100%.
+   These percentages describe frame values before daemon brightness scaling,
+   not measured light output. Radius is the distance from
    `(0.5, 0.5)` divided by `0.5`, capped at 1, so corners remain at edge
    brightness. Releasing returns to
    the chase. If multiple contacts are present the lowest contact ID is shown.

@@ -124,6 +124,10 @@ func TouchRing(pixels int, x, y float64) []capsulad.RGB {
 	}
 	first := int(math.Floor(position)) % pixels
 	fraction := position - math.Floor(position)
+	if pixels == 1 {
+		fraction = 0
+	}
+	peak := math.Max(1-fraction, fraction)
 	base := 1 - radius
 	for i := range frame {
 		weight := 0.0
@@ -133,7 +137,7 @@ func TouchRing(pixels int, x, y float64) []capsulad.RGB {
 		if i == (first+1)%pixels {
 			weight += fraction
 		}
-		level := uint8(math.Round(255 * (base + 0.05*radius*weight)))
+		level := uint8(math.Round(255 * (base + radius*weight/peak)))
 		frame[i] = capsulad.RGB{R: level, G: level, B: level}
 	}
 	return frame

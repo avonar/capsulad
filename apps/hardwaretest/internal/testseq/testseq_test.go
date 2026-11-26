@@ -156,12 +156,14 @@ func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
 		highlight     map[int]uint8
 	}{
 		{"centre", 0, 15, 255, nil},
-		{"inside at pixel zero", 0.4, 15, 153, map[int]uint8{0: 158}},
-		{"inside between pixels", 0.4, 30, 153, map[int]uint8{0: 156, 1: 156}},
-		{"edge at pixel zero", 1, 15, 0, map[int]uint8{0: 13}},
-		{"edge at next pixel", 1, 45, 0, map[int]uint8{1: 13}},
-		{"edge between pixels", 1, 30, 0, map[int]uint8{0: 6, 1: 6}},
-		{"north wraps around", 1, 0, 0, map[int]uint8{11: 6, 0: 6}},
+		{"inside at pixel zero", 0.4, 15, 153, map[int]uint8{0: 255}},
+		{"inside between pixels", 0.4, 30, 153, map[int]uint8{0: 255, 1: 255}},
+		{"inside quarter between pixels", 0.4, 22.5, 153, map[int]uint8{0: 255, 1: 187}},
+		{"edge at pixel zero", 1, 15, 0, map[int]uint8{0: 255}},
+		{"edge at next pixel", 1, 45, 0, map[int]uint8{1: 255}},
+		{"edge quarter between pixels", 1, 22.5, 0, map[int]uint8{0: 255, 1: 85}},
+		{"edge between pixels", 1, 30, 0, map[int]uint8{0: 255, 1: 255}},
+		{"north wraps around", 1, 0, 0, map[int]uint8{11: 255, 0: 255}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x, y := point(tc.radius, tc.angle)
@@ -177,15 +179,15 @@ func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
 	}
 	// Corners lie outside the inscribed touch circle and stay at edge brightness.
 	corner := TouchRing(12, 1, 0)
-	if corner[1] != white(13) {
+	if corner[1] != white(255) {
 		t.Fatalf("corner should be edge-localized: %v", corner)
 	}
-	if got := TouchRing(1, 0.5, 0); !slices.Equal(got, filled(1, white(13))) {
+	if got := TouchRing(1, 0.5, 0); !slices.Equal(got, filled(1, white(255))) {
 		t.Fatalf("single-pixel ring: %v", got)
 	}
 	north := TouchRing(24, 0.5, 0)
 	wantNorth := filled(24, white(0))
-	wantNorth[23] = white(13)
+	wantNorth[23] = white(255)
 	if !slices.Equal(north, wantNorth) {
 		t.Fatalf("24-pixel north: %v", north)
 	}
