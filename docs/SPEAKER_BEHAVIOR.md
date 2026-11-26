@@ -6,14 +6,17 @@ from routing to driver submission; acoustics and photons are separate, explicitl
 
 ## Fat Capsula notes
 
-Fat Capsula has no segment display. The Clock app runs in headless mode: timers, alarms and
-stopwatch remain available without a `display.segment.front` provider where feasible. There is
-no `/dev/topleds` and no mic GPIO gate. Capsule-14 operator observations establish
-EV_SW bit 4 = 0 muted and 1 unmuted, a clockwise G/R/B ring and the touch transform
-`x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
+Fat Capsula has no segment display or built-in Clock; the built-in timers, alarms and
+stopwatch are not available. It has no `/dev/topleds` and no known software-controlled
+microphone GPIO gate. Capsule-14 operator observations establish EV_SW bit 4 = 0 muted
+and 1 unmuted, a clockwise G/R/B ring and the
+touch transform `x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
 combines with the independent software preference. These mappings are assumed on
-hardware-matched Capsule-15, not verified there; its radio/boot behavior is also
-unverified. Neither end-to-end microphone capture nor framework LED output is proven.
+hardware-matched Capsule-15, not verified there; its radio/boot behavior is also unverified.
+The switch silences the stock `speex` capture path on Capsule-14; see
+[verification](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+An electrical cutoff remains unverified. The verification record separates operator testing
+from host evidence.
 Fat microphone mute uses a normal framework ring capture: four steady red pixels
 at 4:30, 5:30, 6:30 and 7:30 (logical indices 4–7), without a fade on
 appearance or release. Its configured immediate, delayed or until-unmute lifetime
@@ -166,9 +169,9 @@ feedback.
   and a tap, while a rapid double tap delivers only `play_pause` edges. Directional swipes are
   exclusive; circular movement controls framework volume rather than delivering a circle.
   Full capture forwards normalized raw coordinates and the cardinal or centre key fixed at
-  touchdown, with its matching release, and suppresses framework panel effects. Its centre radius
-  and touchdown regions are provisional pending calibration; deployed gesture behavior has not
-  been verified on the device. See [Fat input evidence](hardware/fat-capsula-input.md).
+  touchdown, with its matching release, and suppresses framework panel effects. The operator
+  tested gestures and the centre radius on Capsule-14; the exact touchdown boundaries are not
+  a cross-revision hardware contract. See [Fat input evidence](hardware/fat-capsula-input.md).
   **Hardware Test on Fat:** a stationary two-finger chord in full raw capture
   switches to partial gesture logging after both fingers lift; restarting the
   app restores full raw mode. In partial mode its press indication tracks

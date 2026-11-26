@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
-	"capsulad/internal/backend"
 	"capsulad/internal/manifest"
 	"capsulad/internal/registry"
 	"capsulad/internal/settings"
@@ -56,15 +55,10 @@ func newBuiltins(d *Daemon) *builtinProviders {
 			}
 		}
 	}
-	// Fat Capsula has no segment display; keep clock alarms/timers available
-	// as a headless built-in without claiming a display provider.
-	if out.clock == nil && d.dev.Platform() == backend.PlatformFatCapsulaStock {
-		out.clock = newBuiltinClock(d, "")
-	}
 	if out.clock != nil {
 		d.RegisterAppSettingsValidator(clockAppID, validateClockSettings)
 		app := out.clock
-		manifest := clockManifest(app.segmentID != "")
+		manifest := clockManifest()
 		if err := d.RegisterSystemApp(SystemApp{
 			Manifest:       manifest,
 			FrameworkOwned: true,
@@ -104,16 +98,12 @@ func (b *builtinProviders) start() {
 
 // --- system app packaging ---------------------------------------------------
 
-func clockManifest(hasSegment bool) *manifest.Manifest {
-	provides := []string{}
-	if hasSegment {
-		provides = []string{"segment_display_provider"}
-	}
+func clockManifest() *manifest.Manifest {
 	return &manifest.Manifest{
 		ID: clockAppID, Name: "Clock", Version: "1.0.0",
 		Description: "Built-in segment clock with stopwatch, timers and alarms.",
 		Background:  true, StartOnBoot: true, RestartOnFailure: true,
-		Provides:   provides,
+		Provides:   []string{"segment_display_provider"},
 		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
 		SettingsUI: &manifest.SettingsUI{HTML: "clock.html"},
 		Settings: []manifest.Setting{

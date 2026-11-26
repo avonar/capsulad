@@ -159,7 +159,7 @@ Request a capture mode explicitly. For touch, the framework rejects
 | `TOUCH_PARTIAL_GESTURES` | Mini | Buffered `center` and `play_pause` edges, a short standalone centre tap, or an exclusive inferred directional swipe | Framework retains volume/mic handling. Buffered app-owned edges are suppressed when a swipe wins; otherwise they are delivered in order. |
 | `TOUCH_PARTIAL_GESTURES` | Fat | A delayed single tap anywhere delivers `center` press/release and a tap; a rapid double tap delivers only `play_pause` press/release. Directional swipes are exclusive gestures. | Circular volume remains framework-only. |
 | `TOUCH_FULL_RAW` | Mini | Cardinal and `center` key edges and inferred gestures. No coordinates. | All framework panel handling is suppressed for the captured panel while active. |
-| `TOUCH_FULL_RAW` | Fat | Raw normalized coordinates and cardinal or `center` key edges, classified at touchdown with a matching release. | All framework panel handling is suppressed for the captured panel while active. The touchdown region and centre radius are provisional. |
+| `TOUCH_FULL_RAW` | Fat | Raw normalized coordinates and cardinal or `center` key edges, classified at touchdown with a matching release. | All framework panel handling is suppressed for the captured panel while active. |
 
 **Uncaptured behavior is unchanged.** When no app capture is active, the framework applies
 its normal panel behavior for the device. In particular, uncaptured Mini keys act on their
@@ -191,10 +191,8 @@ owns backend-specific inference and normalizes the result into the same gesture 
 | `swipe_left` / `swipe_right` / `swipe_up` / `swipe_down` | Exclusive directional gestures derived from touch evidence. Mini uses distinguishable ordered key paths; a lone edge is a normal key action, not a swipe. Fat partial capture derives swipes from coordinates. |
 | `circle_cw` / `circle_ccw` | Circular semantic gestures depend on backend and mode. Fat partial capture uses circular movement for framework volume rather than delivering a circle to the app. |
 
-**Provisional centre radius / touchdown mapping:** any centre-region/radius classification or
-fixed touchdown key used by coordinate-capable backends is provisional and pending human
-calibration. Do not treat a specific radius value or touchdown mapping as a stable hardware
-contract until calibrated on-device.
+**Centre radius / touchdown mapping:** the operator tested the Fat centre radius on Capsule-14.
+The exact radius and touchdown boundaries are not a stable cross-revision app contract.
 
 **Mini single-edge physical limitation:** on real Mini hardware a finger crossing the pad is
 reported as one key at a time, so a centre contact and an edge can never overlap in the same

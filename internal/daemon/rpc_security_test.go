@@ -94,7 +94,7 @@ func TestAppScopeRejectsForeignApplication(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sup := supervisor.New(ctx, logs, clock, "", nil)
-	if _, err := sup.RegisterBuiltin(clockManifest(true), clockAppID); err != nil {
+	if _, err := sup.RegisterBuiltin(clockManifest(), clockAppID); err != nil {
 		t.Fatal(err)
 	}
 	d := &Daemon{cfg: Config{SandboxUIDBase: 20000}, sup: sup, logs: logs, internalToken: "scope-token"}

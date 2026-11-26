@@ -87,10 +87,10 @@ profile) implements the same contracts for development and tests.
 Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine|fat-capsula-stock`
 (`rockchip` is an alias for `rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
 unrecovered and is reported `UNVERIFIED` rather than guessed. Fat Capsula has no Alpine path,
-no segment display and no mic GPIO gate. Its switch polarity, LED mapping and touch transform
-follow Capsule-14 operator observations, assumed but unverified on hardware-matched Capsule-15;
-end-to-end microphone capture and framework LED output remain unverified. See
-[HARDWARE.md](HARDWARE.md) for the evidence.
+segment display or known software-controlled microphone GPIO gate. Its mappings follow
+Capsule-14 operator observations and are assumed but unverified on hardware-matched Capsule-15.
+See [VERIFICATION.md](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open)
+for the scope and limits of the operator's hardware checks.
 
 ## Output, input and audio
 
@@ -104,8 +104,8 @@ Uncaptured keys act on their own edges; a full-panel crossing of opposite volume
 its already-applied leading step. Mini partial capture instead buffers app-owned centre and
 play-pause edges for exclusive swipe resolution, while full capture forwards keys immediately.
 A physical swipe reported as one key pair cannot be distinguished from a tap. Fat uses a
-coordinate panel with a provisional touchdown classification; its deployed touch behavior has
-not been verified on-device. See [touch modes](app_development/output-input.md#touch-capture-modes).
+coordinate panel with touchdown classification; the Capsule-14 operator tested its centre
+radius. See [touch modes](app_development/output-input.md#touch-capture-modes).
 A recognized uncaptured swipe reaches current media through the standard media contract over
 the app bus — routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app provider, otherwise
 `BluetoothMediaService.Command` — never through a private daemon→hardware path.
@@ -131,8 +131,8 @@ with run lifecycle, settings, routing ownership and app-bus endpoints. Their fun
 published as the public contracts `capsulad.contracts.clock.v1.ClockService` and
 `capsulad.contracts.ring.v1.RingService`.
 
-The clock starts at every normal boot when the segment display capability exists, because it owns
-the timers, alarms and stopwatch; the ring runs only while it is the selected ring/display
+The Clock is registered and starts at normal boot when the segment display capability exists;
+Fat Capsula has no built-in Clock. The Ring runs only while it is the selected ring/display
 provider, and neither manifest boot flag nor a restart overrides that rule. `-single-app` is the
 one mode that starts neither unless it names it. See
 [app_development/standard-contracts.md](app_development/standard-contracts.md) and

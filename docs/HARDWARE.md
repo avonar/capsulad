@@ -811,9 +811,10 @@ capability matrix or behavior claims. Detection must match the exact compatible
 `rockchip,rk3308-evb-dmic-pdm-v13` before the generic `rockchip,rk3308`.
 Capsule-14 is the observed revision (`devinfo` `PLATFORM=Capsule-14`); the same
 operator-calibrated switch, LED and touch mapping is assumed for a hardware-matched
-Capsule-15 but has not been device-verified there. No Alpine path, end-to-end
-microphone or framework LED output proof, or published release is claimed. Evidence
-and open gates:
+Capsule-15 but has not been device-verified there. The device operator tested touch,
+lighting, audio and both stock ADB installer transports on Capsule-14. Stock `speex`
+capture mute was verified; an electrical cutoff remains unverified. No Alpine path
+or published release is claimed. Evidence and open gates:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)
 - Input evidence: [fat-capsula-input.md](hardware/fat-capsula-input.md)

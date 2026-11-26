@@ -82,10 +82,9 @@ core `release.json` for compatibility with older combined releases.
 2. **Firmware** — Capsula Mini can use *Jailbroken stock (capsula-jb)* over ADB,
    or *Alpine Linux* over SSH. Fat Capsula offers stock over ADB only. The
    board is discovered, not chosen, and is checked against the selected product
-   before identity reads or any backup/deployment operation. Fat Capsula's
-   LED-ring output and microphone capture are unsupported; LED, mute and control
-   mappings are unverified. These limitations appear in the firmware screen and
-   installation summary before the install action.
+   before identity reads or any backup/deployment operation. The device operator
+   tested the installer on a real Capsule-14 over both USB ADB and network ADB
+   on jailbroken stock firmware. See the [verification record](../docs/VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
 3. **Address and transport** — stock ADB offers Network (`<address>:5555`) or
    USB. USB scans `adb devices -l`, auto-selects only one present and authorized
    USB transport, and presents a serial chooser whenever several are present. It

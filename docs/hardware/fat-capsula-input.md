@@ -49,13 +49,13 @@ and gesture recognition use the same transformed coordinates. The active disc an
 multi-touch behavior remain unmeasured. The same transform is assumed for hardware-matched
 Capsule-15, not verified on that revision.
 
-The implemented coordinate recognizer uses a profile-owned provisional centre radius to classify
-the fixed touchdown key in full capture. Neither that radius nor the touchdown regions have been
-calibrated on the unit. Full capture emits normalized raw reports and matching touchdown-key
-press/release edges without framework panel actions. In partial capture a delayed single tap
-anywhere delivers `center` edges and a tap; a rapid double tap delivers only `play_pause` edges.
-Directional swipes are exclusive and circular movement controls framework volume. These are
-software contracts, not on-device validation.
+The coordinate recognizer uses a profile-owned centre radius to classify the fixed
+touchdown key in full capture. The Capsule-14 operator tested the centre radius and
+gestures; the precise boundaries are not a cross-revision guarantee. Full capture emits
+normalized raw reports and matching touchdown-key press/release edges without framework
+panel actions. In partial capture a delayed single tap anywhere delivers `center` edges
+and a tap; a rapid double tap delivers only `play_pause` edges. Directional swipes are
+exclusive and circular movement controls framework volume.
 
 ## Physical microphone switch
 
@@ -80,9 +80,12 @@ closed. Effective mute is physical mute OR the persisted software preference; mu
 aborts active microphone streams and wakeword. These observations do not prove an
 electrical microphone cut or end-to-end capture behavior.
 
-**No output gate.** Rockchip profiles fill `MicEnableGPIO <= 0` with the Mini value (21), so a
-Fat profile must set an explicit no-output-gate semantic (`MicEnableGPIO = 0` with
-`hardware_mute = false`/no gate), not rely on the fallback. Do not write `/sys/class/gpio/gpio21/value`.
+**No known software-controlled output gate.** The Fat profile explicitly disables
+the Mini GPIO output fallback (`MicEnableGPIO = 0`). On Fat, pin 21 is described
+as a switch input; do not write `/sys/class/gpio/gpio21/value`. The switch silences
+the stock `speex` source through PulseAudio mute; whether it also cuts the microphones
+electrically remains unverified. See the
+[verification record](../VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
 
 The user observes a physical microphone switch instead of a software-controlled button; LED ring
 and other non-input observations are in [fat-capsula-platform.md](fat-capsula-platform.md).
@@ -97,7 +100,7 @@ Input-relevant observations only; LED/display/audio observations are in
 - Horizontal swipes skip tracks.
 - Physical microphone switch instead of a software-controlled button.
 
-These are observations, not measurements; gesture recognition is unvalidated.
+These are operator observations, not an exhaustive gesture matrix.
 
 ## Backend considerations
 
@@ -176,7 +179,6 @@ device scratch `/data/local/tmp/fatprobe` were removed after the run.
 - Multi-touch slot usage not exercised (5 slots available, 0..4); contact major units unverified.
 - Whether the mute switch electrically cuts the microphone or only signals software.
 - Multi-touch behavior and maximum simultaneous contacts.
-- No capsulad or app binary was run on this unit; ABI evidence only.
 
 ```sh
 adb -s "$FAT_ADB_SERIAL" shell 'cat /proc/bus/input/devices'

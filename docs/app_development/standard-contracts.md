@@ -4,7 +4,7 @@ Three public contracts are shared vocabulary between apps:
 
 | Contract | Service | Exposed by |
 |---|---|---|
-| Clock | `capsulad.contracts.clock.v1.ClockService` | built-in app `capsulad.clock` |
+| Clock | `capsulad.contracts.clock.v1.ClockService` | built-in app `capsulad.clock` on targets with a segment display; absent on Fat Capsula |
 | Ring | `capsulad.contracts.ring.v1.RingService` | built-in app `capsulad.ring` |
 | Media | `capsulad.contracts.media.v1.MediaPlayerService` | any app that declares it; the daemon's Web UI also lists the connected Bluetooth source, which is framework-owned and has no app id |
 

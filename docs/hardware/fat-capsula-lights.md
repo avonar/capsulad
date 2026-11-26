@@ -199,7 +199,8 @@ alongside the vendor process.
 
 ## Unverified electrical / optical behavior
 
-- Optical output through the framework driver has not been verified on the device.
+- The Capsule-14 operator tested the ring channels and layout; no calibrated optical
+  measurement of framework output was recorded.
 - Gamma/color curve of the IS31FL3236 path; vendor frames are 8-bit hex colors, but no
   photometric or electrical measurement was taken.
 - Whether `/dev/led_multi_ctrl` on AW2013 accepts the same ioctl constants as Mini's

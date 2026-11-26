@@ -276,7 +276,7 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   read-only mount namespace plus a distinct UID; native apps are trusted code.
 - **Mini raw touch coordinates.** The Mini has no coordinate panel: `coordinates_available=false`
   and `full_raw_available=false`. Full-panel key delivery remains available. Fat has a coordinate
-  panel, but its deployed recognizer and provisional centre radius remain unverified on-device.
+  panel; see the Fat Capsula operator testing below.
 - **Amlogic bring-up.** Both Amlogic A113X platforms are implemented, but nothing on that board was
   probed. The stock clock panel's vendor ABI is unrecovered, so it is reported `UNVERIFIED`; no
   parity with the RK3308 is claimed.
@@ -394,21 +394,30 @@ device, acoustic or optical gate.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 
-A separate RK3308 `evb-dmic-pdm-v13` unit is being brought up as a supported
-target on jailbroken stock firmware only. It does not change the Mini capability
-matrix or behavior/certification claims. On Capsule-14, repeated operator observations
-associate EV_SW bit 4 = 0 with physically muted and 1 with unmuted. They also establish
-the clockwise twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`),
-the separate G/R/B indicator (`led37`–`led39`), and normalized touch transform
-`x = rawY`, `y = 1 - rawX`. These mappings are assumed for hardware-matched Capsule-15,
-not device-verified there. Unknown switch state fails closed; software mute remains
-independent. The Clock is headless and there is no microphone GPIO gate.
+A separate RK3308 `evb-dmic-pdm-v13` target runs on jailbroken stock firmware only.
+All Fat Capsula hardware testing recorded here was performed by the device operator
+on a real Capsule-14 running jailbroken stock firmware. Host tests and firmware analysis
+are separate evidence. The operator reports testing the touch panel, gestures and centre
+radius; LED ring channels and physical layout; the physical microphone mute switch,
+microphone input and speaker output; and the installer over both USB ADB and network ADB.
+This does not certify other revisions or cover every gesture, audio route, installer
+recovery path, or subsequent build.
 
-These are operator physical observations, not proof of end-to-end microphone capture,
-framework driver LED output, gamma, audio levels, deployed gesture behavior or Capsule-15
-boot/radio behavior. The Fat centre radius and touchdown-key regions are provisional and need
-human calibration. No capsulad or app binary has been run on the observed unit; prior host checks
-do not establish device behavior. No published release is claimed.
+Operator observations establish EV_SW bit 4 = 0 muted and 1 unmuted; a clockwise
+twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a separate G/R/B
+indicator (`led37`–`led39`); and normalized touch `x = rawY`, `y = 1 - rawX`.
+The mappings are assumed for hardware-matched Capsule-15, not device-verified there.
+The framework fails closed on unknown switch state and keeps software mute independent.
+There is no built-in Clock on Fat and no known software-controlled microphone GPIO gate.
+No published release is claimed.
+
+**Stock microphone mute (Capsule-14, digital capture).** The operator streamed mono S16LE
+at 16 kHz from the stock PulseAudio `speex` source with `parec` and measured sample peaks.
+The source delivered nonzero samples with the switch unmuted and all-zero samples with
+the switch muted. `pactl` reported `Mute: no` → `Mute: yes` at unchanged 100% volume.
+The six-channel `mics` source stayed unmuted at 100% but delivered zeros in both positions,
+so it cannot establish whether the switch also cuts the microphones electrically. This
+verifies mute on the normal stock capture path, not an electrical cutoff or capsulad capture.
 
 The Fat mute contract specifies steady red logical pixels 4–7, immediate
 transitions, and distinct framework playback cues on effective mute edges.
@@ -474,11 +483,10 @@ org.capsulad.hardwaretest mute_observe=true`, then start the app to observe swit
 state logs and the normal indicator without ring, touch or audio captures. Stop
 it and set `mute_observe=false` before restarting the visual test; the setting is
 read once at startup. Polling is not atomic.
-These use normal app and daemon interfaces, not raw channel or switch probing;
-visual and mute checks require an operator and are not automatic passes. Device
-observations are still needed to close the physical gates.
+These use normal app and daemon interfaces, not raw channel or switch probing.
+The visual and mute checks require an operator; host tests are not a substitute.
 
-Physical gates remain open. Evidence:
+Detailed evidence and remaining limits:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)
 - Input evidence: [fat-capsula-input.md](hardware/fat-capsula-input.md)

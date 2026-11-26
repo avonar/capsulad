@@ -23,14 +23,11 @@ absent-gate handling (no mic GPIO, no segment display, no `/dev/topleds`).
 
 Current state:
 
-- No capsulad binary, app package or `libcapsulad.so` has been loaded or
-  executed on this unit; service start, app launch, microphone capture and
-  framework LED output remain unverified. Prior stock-state probes were read-only.
-- Subsequent operator observations on Capsule-14 establish physical switch bit 4
-  polarity (0 muted, 1 unmuted), ring/indicator channel order and touch orientation.
-  See the input and lights evidence documents for details. Unknown switch state
-  fails closed; physical and software mute are independent. Clock runs headless
-  (no segment provider); audio output remains host-tested only.
+- The original read-only stock probe did not deploy capsulad. The device operator later
+  tested the installer over USB ADB and network ADB, along with touch, lighting, and audio;
+  see the [verification record](../VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+- Unknown switch state fails closed; physical and software mute are independent.
+  No built-in Clock is registered.
 - Capsule-15 is assumed to share these mappings when hardware matches, but none
   of them has been device-verified on Capsule-15; its radio and boot remain unverified.
 - No Alpine Linux path exists for Fat Capsula; stock firmware only.
@@ -74,10 +71,8 @@ must be treated as unverified. The listing supports shared LEDs/HY461x on both
 revisions but does not prove per-unit wiring.
 
 **ABI observations, not loadability.** The unit is aarch64 with glibc 2.33 and the
-same loader as the RK3308 stock profile (`Architecture.MaxGLIBC` 2.33). That makes
-the same ELF ABI class plausible, but no capsulad binary, app package or
-`libcapsulad.so` was loaded or executed on this unit. Service start, app launch,
-audio and LED output remain unverified.
+same loader as the RK3308 stock profile (`Architecture.MaxGLIBC` 2.33). This
+identifies the ELF ABI class; the original probe did not load native artifacts.
 
 **Namespaces.** `/proc/self/ns` exposes `mnt` only on this unit. User, PID,
 network and IPC namespace availability and seccomp behavior were not tested here;
@@ -152,9 +147,10 @@ endpoint discovery, negotiation or digital-output proof:
   `athena`, `speex_preprocess`.
 
 The framework capture contract remains the production 16 kHz mono S16LE `speex`
-format; the 6-channel `mics` source is a PulseAudio configuration value, not
-capsulad's capture format. No PCM was captured on this unit, so endpoint
-negotiation, levels and route behavior remain unverified.
+format; the six-channel `mics` source is not capsulad's capture format. A later
+stock `parec` check verified digital silence on `speex` when the switch is muted;
+see the [verification record](../VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+This does not establish an electrical cutoff or capsulad capture behavior.
 
 ### Observed live discovery (one bounded read)
 
@@ -194,24 +190,19 @@ semantics, LED maps or gesture model. Conditional new-support requirements:
 1. Touch and LED mappings use the Capsule-14 operator observations, assumed on a
    hardware-matched Capsule-15 but not device-verified there.
 2. Audio endpoint negotiation and watchdog `Nowayout` remain unverified.
-3. Deployment/boot assumptions require validation of this board's init and
-   free-space behavior; no deploy was attempted.
+3. The initial read-only probe did not exercise deployment or rollback; see the
+   verification record for subsequent operator testing.
 
 ## Open gates
 
-- No capsulad or app binary was run on this unit (ABI only).
-- No framework LED frame was written on the unit; output through its driver is unverified.
-- No PCM was captured; audio levels unmeasured.
 - No watchdog ioctl or disarm experiment was performed; `Nowayout` unmeasured.
-- No gesture or touch coordinate behavior was validated with the deployed
-  resolver.
 - No Amlogic-style or Mini capability-matrix claim is made for this board.
 
 ## Probe provenance and scope
 
-All evidence was read over USB ADB from this one unit. Commands were read-only and
-left no persistent device state beyond the ADB session. Set
-`FAT_ADB_SERIAL` in your shell to the redacted serial; do not paste the serial
+The original stock-state probe used read-only commands over USB ADB on this one
+unit and left no persistent device state. It predates the operator's installer
+and hardware checks. Set `FAT_ADB_SERIAL` to the redacted serial; do not paste it
 into durable docs.
 
 ```
