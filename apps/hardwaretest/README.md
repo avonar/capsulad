@@ -62,19 +62,24 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
 
    Releasing the key returns the display to `12:34` at the current colon phase.
 
-   Without a digit display, after the pixel check, valid normalized coordinates
-   produce a white highlight aligned with the finger, blended between adjacent
-   physical LEDs (pixel 0 is at 12:30). The brightest adjacent LED is always
-   white at 100%; halfway between LEDs both are at 100%. At the outer edge the
-   rest of the ring is dark. Moving toward the centre progressively fills and
-   brightens the background; the exact centre is entirely white at 100%.
-   These percentages describe frame values before daemon brightness scaling,
-   not measured light output. Radius is the distance from
-   `(0.5, 0.5)` divided by `0.5`, capped at 1, so corners remain at edge
-   brightness. Releasing returns to
-   the chase. If multiple contacts are present the lowest contact ID is shown.
-   A tone-failure flash takes precedence. Press and release logs retain normalized
-   coordinates and validity; invalid coordinates do not produce feedback.
+   On a coordinate panel without a display, the startup pixel check runs until
+   interrupted by a touch, then resumes. A valid touch highlights its position
+   in white; if several contacts are down the lowest ID is shown. Invalid
+   coordinates light the whole ring white. After the pixel check the ring is
+   dark whenever no contact is held. Tone-failure flashes take precedence.
+   Frame values are not optical measurements.
+
+   To inspect framework gestures, tap with two fingers together (both must be
+   lifted within 400 ms without moving more than 0.1 normalized units). The app
+   releases full-raw capture and acquires `TOUCH_PARTIAL_GESTURES`; it logs
+   delivered key edges and gesture IDs/phases. This is a one-way switch: stop
+   and restart to return to raw mode. Partial capture supplies opt-in held-contact snapshots without
+   coordinates, alongside resolved key edges and gestures. The ring lights
+   while any physical contact is held and goes dark after the last lift;
+   circular motion remains framework volume control. These snapshots are
+   distinct from delayed synthetic tap edges.
+   The mode requires the panel to advertise partial gestures. The Mini keeps
+   its full-raw key test unchanged.
 
 5. **Physical microphone mute (separate mode).** Stop the visual run, then set
    `capsulad-cli settings app org.capsulad.hardwaretest mute_observe=true`

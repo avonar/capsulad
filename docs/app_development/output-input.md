@@ -170,6 +170,17 @@ Mini advertises partial gestures without raw coordinates; it does not emit raw c
 contacts and never invents them. Fat may advertise raw coordinates, but fixed touchdown key
 and centre-size classification remain pending calibration until measured on-device.
 
+`InputService.WatchInput` accepts `observe_contacts=true` as an opt-in for
+coordinate-panel partial captures. In addition to the usual resolved keys and
+gestures, it emits `raw` events containing a complete snapshot of currently
+held contact IDs (`touching=true`), without coordinates or backend samples;
+an empty list means all contacts are released. An initial snapshot is sent
+when subscribing. These snapshots are observations only: framework volume and
+gesture ownership is unchanged. A slow observer is disconnected rather than
+left with stale held state. Requesting this option for a full-raw capture or
+a non-coordinate panel fails with `FAILED_PRECONDITION`; normal subscriptions
+are unchanged. The Go SDK exposes this as `WatchInputContacts`.
+
 ## Gestures
 
 Gestures are semantic direction events derived from backend touch evidence. The framework

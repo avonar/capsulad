@@ -409,6 +409,21 @@ boot/radio behavior. The Fat centre radius and touchdown-key regions are provisi
 human calibration. No capsulad or app binary has been run on the observed unit; prior host checks
 do not establish device behavior. No published release is claimed.
 
+The Fat mute contract specifies steady red logical pixels 4–7, immediate
+transitions, and distinct framework playback cues on effective mute edges.
+Host regression coverage exercises submitted simulator ring frames and switch
+state reconciliation; it is not optical or acoustic evidence. On an authorized
+device, check all four positions and both sounds while toggling the physical
+switch and software preference, including overlapping mutes, startup and
+restoration of the selected ring baseline.
+
+Hardware Test's Fat partial-mode press feedback tracks held physical contacts
+using opt-in `WatchInput.observe_contacts` ID-only snapshots; default input
+subscribers are unchanged. A stationary two-finger raw chord switches to
+partial gesture logging after both lifts, restart restores raw mode, and press
+feedback releases to black. Partial circles remain framework volume controls.
+Host checks do not establish physical touch behavior or emitted light.
+
 On a deployed Fat unit, use Hardware Test to observe each logical ring pixel
 in red, green and blue, then check the white touch-direction markers and
 all-white centre response. The visual run also performs an audio check; it

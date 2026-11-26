@@ -204,11 +204,13 @@ type Daemon struct {
 	// preference. An unknown physical state fails closed.
 	physicalMicMu sync.Mutex
 	// micMuteApplyMu serializes audio, wakeword and indicator transitions.
-	micMuteApplyMu  sync.Mutex
-	micMuteRequests chan struct{}
-	micMuteDone     chan struct{}
-	physicalMicKnown bool
-	physicalMicMuted bool
+	micMuteApplyMu      sync.Mutex
+	micMuteRequests     chan struct{}
+	micMuteDone         chan struct{}
+	micStateInitialized bool
+	micPhysicalResolved bool
+	physicalMicKnown    bool
+	physicalMicMuted    bool
 	sysMedia   *systemMediaController
 	wake       *wakeword.Manager
 	wd         *watchdogSupervisor

@@ -80,6 +80,7 @@ type app struct {
 
 	ringPixels int
 	coordinateMode bool
+	partialAvailable bool
 	appID string
 	muteStop <-chan error
 
@@ -291,7 +292,8 @@ func (a *app) setup(ctx context.Context) error {
 	}
 	touch := findResource(resources, touchResource, "RESOURCE_TOUCH")
 	if hasTouch(touch) {
-		if err := a.openTouch(ctx); err != nil {
+		a.partialAvailable = a.coordinateMode && touch.Touch.PartialGestures
+		if err := a.openTouch(ctx, capsulad.CaptureModeFullRaw); err != nil {
 			return err
 		}
 		log.Printf("hardwaretest: touch capture: active (full-panel raw)")
@@ -351,13 +353,18 @@ func (a *app) openRing(ctx context.Context) error {
 	return nil
 }
 
-func (a *app) openTouch(ctx context.Context) error {
-	cap, err := a.client.OpenCapture(ctx, touchResource, "", capsulad.CaptureModeFullRaw)
+func (a *app) openTouch(ctx context.Context, mode capsulad.CaptureMode) error {
+	cap, err := a.client.OpenCapture(ctx, touchResource, "", mode)
 	if err != nil {
-		return fmt.Errorf("acquire full touch capture: %w", err)
+		return fmt.Errorf("acquire touch capture (%v): %w", mode, err)
 	}
 	a.touchCap = cap
-	input, err := a.client.WatchInput(ctx, cap.ID())
+	var input *capsulad.InputStream
+	if mode == capsulad.CaptureModePartialGestures {
+		input, err = a.client.WatchInputContacts(ctx, cap.ID())
+	} else {
+		input, err = a.client.WatchInput(ctx, cap.ID())
+	}
 	if err != nil {
 		return fmt.Errorf("watch touch input: %w", err)
 	}
@@ -377,6 +384,11 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 	type point struct{ x, y float64 }
 	contacts := map[uint32]point{}
 	lastStep := -1
+	var chord twoFingerTap
+	rawKeys := 0
+	switchPending := false
+	checkClock := checkTimer{last: started}
+	gestureMode := false
 	checkDone := false
 	toneDelay := toneStartDelay
 	if a.coordinateMode && a.ringPixels <= 64 {
@@ -442,6 +454,18 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 				log.Printf("hardwaretest: touch input subscription closed; stopping")
 				return
 			}
+			if event.Gesture != nil {
+				log.Printf("hardwaretest: gesture %s phase=%s", event.Gesture.GestureID, event.Gesture.Phase)
+				if event.Gesture.GestureID == "cancelled" {
+					chord = twoFingerTap{}
+					clear(contactTouching)
+					clear(contacts)
+					clear(held)
+					rawKeys = 0
+					switchPending = false
+					activeKey = ""
+				}
+			}
 			if event.Key != nil {
 				log.Printf("hardwaretest: key %s %s", event.Key.Key, keyState(event.Key.Pressed))
 				if event.Key.Pressed {
@@ -453,8 +477,28 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 						activeKey = anyHeld(held)
 					}
 				}
+				if !gestureMode {
+					if event.Key.Pressed {
+						rawKeys++
+					} else if rawKeys > 0 {
+						rawKeys--
+					}
+				}
 			}
 			if event.Raw != nil {
+				if gestureMode {
+					clear(contactTouching)
+					for _, c := range event.Raw.Contacts {
+						if c.Touching {
+							contactTouching[c.ContactID] = true
+						}
+					}
+					if a.ringPres != nil {
+						a.renderRing(time.Since(started), time.Now(), pressFrame(a.ringPixels, len(contactTouching) != 0), true)
+					}
+					continue
+				}
+				checkClock.update(time.Now(), len(contactTouching) > 0 || a.redActive(time.Now()))
 				for _, c := range event.Raw.Contacts {
 					prev, seen := contactTouching[c.ContactID]
 					x, y := float64(c.XNormalized), float64(c.YNormalized)
@@ -464,7 +508,11 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 						delete(contacts, c.ContactID)
 					}
 					if !seen || prev != c.Touching {
-						contactTouching[c.ContactID] = c.Touching
+						if c.Touching {
+							contactTouching[c.ContactID] = true
+						} else {
+							delete(contactTouching, c.ContactID)
+						}
 						state := "release"
 						if c.Touching {
 							state = "press"
@@ -472,6 +520,44 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 						log.Printf("hardwaretest: touch contact id=%d %s x=%.4f y=%.4f coordsValid=%v",
 							c.ContactID, state, c.XNormalized, c.YNormalized, event.Raw.CoordinatesValid)
 					}
+				}
+				if a.partialAvailable && chord.report(event.Raw, event.MonotonicTimeNS) {
+					switchPending = true
+				}
+				checkClock.update(time.Now(), len(contactTouching) > 0 || a.redActive(time.Now()))
+				if a.coordinateMode && !gestureMode && a.ringPres != nil {
+					var frame []capsulad.RGB
+					var chosen uint32
+					found := false
+					for id, p := range contacts {
+						if !found || id < chosen {
+							chosen, found = id, true
+							frame = testseq.TouchRing(a.ringPixels, p.x, p.y)
+						}
+					}
+					if frame == nil {
+						frame = pressFrame(a.ringPixels, len(contactTouching) != 0)
+					}
+					a.renderRing(time.Since(started), time.Now(), frame, true)
+				}
+			}
+			if switchPending && rawKeys == 0 {
+				_ = a.input.Close()
+				a.touchCap.Close()
+				a.input, a.touchCap = nil, nil
+				if err := a.openTouch(ctx, capsulad.CaptureModePartialGestures); err != nil {
+					log.Printf("hardwaretest: switching to gesture logging: %v", err)
+					return
+				}
+				gestureMode = true
+				clear(held)
+				clear(contactTouching)
+				activeKey = ""
+				inputEvents, inputDone = a.input.Events(), a.input.Done()
+				touchCapEvents, touchCapDone = a.touchCap.Events(), a.touchCap.Done()
+				log.Printf("hardwaretest: gesture logging active (partial capture); stop and restart for raw mode")
+				if a.ringPres != nil {
+					a.renderRing(time.Since(started), time.Now(), pressFrame(a.ringPixels, false), true)
 				}
 			}
 		case event := <-touchCapEvents:
@@ -484,8 +570,10 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 				log.Printf("hardwaretest: ring capture released; stopping")
 				return
 			}
-		case now := <-ticker.C:
+		case <-ticker.C:
+			now := time.Now()
 			elapsed := now.Sub(started)
+			checkElapsed := checkClock.update(now, len(contactTouching) > 0 || gestureMode || a.redActive(now))
 			if a.segmentPres != nil {
 				a.renderSegment(elapsed, activeKey)
 			}
@@ -500,18 +588,24 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 							touchFrame = testseq.TouchRing(a.ringPixels, p.x, p.y)
 						}
 					}
-					_, step, active := testseq.PixelCheck(a.ringPixels, uint64(elapsed))
-					if active && step != lastStep {
+					_, step, active := testseq.PixelCheck(a.ringPixels, uint64(checkElapsed))
+					if !gestureMode && len(contactTouching) == 0 && !a.redActive(now) && active && step != lastStep {
 						lastStep = step
 						log.Printf("hardwaretest: RGB pixel=%d channel=%s", step/3, [...]string{"red", "green", "blue"}[step%3])
-					} else if !active && !checkDone {
+					} else if !gestureMode && len(contactTouching) == 0 && !a.redActive(now) && !active && !checkDone {
 						checkDone = true
 						log.Printf("hardwaretest: RGB pixel check ended; operator must judge orientation and color")
 					}
 				}
-				a.renderRing(elapsed, now, touchFrame)
+				if a.coordinateMode && !gestureMode && touchFrame == nil && len(contactTouching) > 0 {
+					touchFrame = pressFrame(a.ringPixels, true)
+				}
+				if gestureMode {
+					touchFrame = pressFrame(a.ringPixels, len(contactTouching) != 0)
+				}
+				a.renderRing(checkElapsed, now, touchFrame, gestureMode)
 			}
-			if !toneStarted && elapsed >= toneDelay {
+			if !toneStarted && ((!a.coordinateMode || gestureMode) && elapsed >= toneDelay || a.coordinateMode && !gestureMode && checkElapsed >= toneDelay) {
 				toneStarted = true
 				toneCtx, cancel := context.WithCancel(ctx)
 				done := make(chan struct{})
@@ -526,6 +620,86 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 			}
 		}
 	}
+}
+
+func (a *app) redActive(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.redStart.IsZero() && now.Before(a.redUntil)
+}
+
+// checkTimer accumulates only time for which the RGB check owns the ring.
+type checkTimer struct {
+	last time.Time
+	elapsed time.Duration
+	paused bool
+}
+
+func (c *checkTimer) update(now time.Time, paused bool) time.Duration {
+	if now.Before(c.last) {
+		now = c.last
+	}
+	if !c.paused {
+		c.elapsed += now.Sub(c.last)
+	}
+	c.last, c.paused = now, paused
+	return c.elapsed
+}
+
+// twoFingerTap waits for both lifts before handing the panel to partial capture.
+type twoFingerTap struct {
+	down map[uint32]capsulad.RawTouchContact
+	start uint64
+	count int
+	overlap bool
+	invalid bool
+}
+
+func (t *twoFingerTap) report(report *capsulad.RawTouchReport, now uint64) bool {
+	for _, c := range report.Contacts {
+		start, exists := t.down[c.ContactID]
+		if c.Touching && !exists {
+			if t.down == nil {
+				t.down = make(map[uint32]capsulad.RawTouchContact)
+				t.start = now
+			}
+			t.down[c.ContactID] = c
+			t.count++
+			if len(t.down) == 2 {
+				t.overlap = true
+			}
+			if t.count > 2 {
+				t.invalid = true
+			}
+		} else if exists {
+			dx, dy := c.XNormalized-start.XNormalized, c.YNormalized-start.YNormalized
+			if !report.CoordinatesValid || dx > .1 || dx < -.1 || dy > .1 || dy < -.1 {
+				t.invalid = true
+			}
+			if !c.Touching {
+				delete(t.down, c.ContactID)
+			}
+		}
+		if !report.CoordinatesValid {
+			t.invalid = true
+		}
+	}
+	if t.down != nil && len(t.down) == 0 {
+		match := t.count == 2 && t.overlap && !t.invalid && now != 0 && now >= t.start && now-t.start <= uint64(400*time.Millisecond)
+		*t = twoFingerTap{}
+		return match
+	}
+	return false
+}
+
+func pressFrame(pixels int, pressed bool) []capsulad.RGB {
+	frame := make([]capsulad.RGB, pixels)
+	if pressed {
+		for i := range frame {
+			frame[i] = capsulad.RGB{R: 255, G: 255, B: 255}
+		}
+	}
+	return frame
 }
 
 func keyState(pressed bool) string {
@@ -573,7 +747,7 @@ func (a *app) writeSegment(cells []uint16, colonTop, colonBottom bool) error {
 	return a.segmentPres.SegmentDots(cells, colonTop, colonBottom)
 }
 
-func (a *app) renderRing(elapsed time.Duration, now time.Time, touchFrame []capsulad.RGB) {
+func (a *app) renderRing(elapsed time.Duration, now time.Time, touchFrame []capsulad.RGB, gestureMode bool) {
 	a.mu.Lock()
 	redStart, redUntil := a.redStart, a.redUntil
 	a.mu.Unlock()
@@ -581,13 +755,15 @@ func (a *app) renderRing(elapsed time.Duration, now time.Time, touchFrame []caps
 	var frame []capsulad.RGB
 	if !redStart.IsZero() && now.Before(redUntil) {
 		frame = testseq.RedFlash(a.ringPixels, uint64(now.Sub(redStart)))
+	} else if gestureMode {
+		frame = touchFrame
 	} else if a.coordinateMode {
-		if check, _, active := testseq.PixelCheck(a.ringPixels, uint64(elapsed)); active {
-			frame = check
-		} else if touchFrame != nil {
+		if touchFrame != nil {
 			frame = touchFrame
+		} else if check, _, active := testseq.PixelCheck(a.ringPixels, uint64(elapsed)); active {
+			frame = check
 		} else {
-			frame = testseq.RainbowChase(a.ringPixels, uint64(elapsed))
+			frame = pressFrame(a.ringPixels, false)
 		}
 	} else {
 		frame = testseq.RainbowChase(a.ringPixels, uint64(elapsed))

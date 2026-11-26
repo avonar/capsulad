@@ -560,6 +560,9 @@ message WatchInputRequest {
   // Must reference the caller's current selected touch capture. No bypass
   // subscription exposing system volume/microphone-toggle gestures.
   string capture_id = 2;
+  // Also receive coordinate-panel contact edges (IDs and touching only) in
+  // partial mode. This does not transfer framework-owned gestures.
+  bool observe_contacts = 3;
 }
 message KeyInput {
   string key = 1;
@@ -590,7 +593,7 @@ message InputEvent {
   oneof event {
     KeyInput key = 3;
     GestureInput gesture = 4;
-    RawTouchReport raw = 5; // FULL_RAW only.
+    RawTouchReport raw = 5; // FULL_RAW, or opt-in held snapshots in partial mode.
   }
 }
 

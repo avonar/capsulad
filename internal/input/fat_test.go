@@ -29,6 +29,138 @@ func newFatManager(t *testing.T, mode *atomic.Int32, h Handlers) (*Manager, *Sub
 	return m, sub
 }
 
+func TestFatPartialContactObservation(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchPartial))
+	m, ordinary := newFatManager(t, &mode, Handlers{})
+	observed, err := m.SubscribeContacts("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observed.Close()
+	check := func(ids ...uint32) {
+		t.Helper()
+		select {
+		case ev := <-observed.C:
+			if ev.Report == nil || ev.Report.CoordinatesValid || len(ev.Report.Contacts) != len(ids) {
+				t.Fatalf("snapshot: %+v, want IDs %v", ev, ids)
+			}
+			for _, id := range ids {
+				found := false
+				for _, c := range ev.Report.Contacts {
+					found = found || (c.ID == id && c.Touching)
+				}
+				if !found { t.Fatalf("snapshot missing %d: %+v", id, ev.Report) }
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing contact snapshot")
+		}
+	}
+	check()
+	send := func(id uint32, down bool) {
+		m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: id, X: .5, Y: .5, Touching: down}}}})
+	}
+	send(1, true)
+	check(1)
+	second, err := m.SubscribeContacts("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	initial := <-second.C
+	if initial.Report == nil || len(initial.Report.Contacts) != 1 || initial.Report.Contacts[0].ID != 1 {
+		t.Fatalf("new subscriber initial snapshot: %+v", initial)
+	}
+	select {
+	case ev := <-observed.C:
+		t.Fatalf("existing subscriber received duplicate initial snapshot: %+v", ev)
+	default:
+	}
+	send(2, true)
+	check(1, 2)
+	send(1, false)
+	check(2)
+	send(2, false)
+	// The second lift resolves a semantic double tap before its snapshot.
+	for range 2 {
+		select {
+		case ev := <-observed.C:
+			if ev.Key == nil || ev.Key.Key != "play_pause" { t.Fatalf("semantic event: %+v", ev) }
+		case <-time.After(time.Second): t.Fatal("missing semantic edge")
+		}
+	}
+	check()
+	for range 2 {
+		select {
+		case ev := <-ordinary.C:
+			if ev.Key == nil { t.Fatalf("ordinary subscriber received observation: %+v", ev) }
+		case <-time.After(time.Second): t.Fatal("ordinary subscriber missed semantic edge")
+		}
+	}
+}
+
+func TestContactObserverRejectsUnsupportedCapture(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchFull))
+	m, _ := newFatManager(t, &mode, Handlers{})
+	if _, err := m.SubscribeContacts("cap-1"); err != errContactObservationUnsupported {
+		t.Fatalf("full capture observation error = %v", err)
+	}
+	mode.Store(int32(routing.TouchPartial))
+	m.h.CoordinatePanel = false
+	if _, err := m.SubscribeContacts("cap-1"); err != errContactObservationUnsupported {
+		t.Fatalf("non-coordinate observation error = %v", err)
+	}
+}
+
+func TestContactObserverDoesNotInheritPreviousOwner(t *testing.T) {
+	clock := ids.NewClock()
+	logs, _ := logbus.New(clock, 100, "")
+	var owner atomic.Value
+	owner.Store("old")
+	state := func() (string, string, routing.TouchMode) {
+		return owner.Load().(string), "app", routing.TouchPartial
+	}
+	m := NewManager(context.Background(), clock, logs, backend.TouchCaps{Coordinates: true},
+		state, Handlers{CoordinatePanel: true})
+	defer m.Close()
+	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 9, Touching: true}}}})
+	// Selection changes before its routing callback acquires panelExecMu.
+	owner.Store("new")
+	sub, err := m.SubscribeContacts("new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	initial := <-sub.C
+	if initial.Report == nil || len(initial.Report.Contacts) != 0 {
+		t.Fatalf("new owner inherited old contact: %+v", initial)
+	}
+	m.OnRoutingChanged()
+	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 9, Touching: false}}}})
+	select {
+	case ev := <-sub.C:
+		t.Fatalf("old contact lift reached new owner: %+v", ev)
+	default:
+	}
+}
+
+func TestContactObserverDoesNotInheritPreviousMode(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchFull))
+	m, _ := newFatManager(t, &mode, Handlers{})
+	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 4, Touching: true}}}})
+	mode.Store(int32(routing.TouchPartial))
+	sub, err := m.SubscribeContacts("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if ev := <-sub.C; ev.Report == nil || len(ev.Report.Contacts) != 0 {
+		t.Fatalf("new mode inherited old contact: %+v", ev)
+	}
+}
+
 func TestFatPartialCaptureReceivesTap(t *testing.T) {
 	var mode atomic.Int32
 	mode.Store(int32(routing.TouchPartial))

@@ -13,7 +13,6 @@ import (
 	"capsulad/internal/presets"
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
-	"capsulad/internal/sounds"
 )
 
 // seedDefaults selects an installed provider on first run without overriding
@@ -165,17 +164,6 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	if indicatorChanged {
 		d.refreshMicIndicator()
 	}
-	// The cue follows the durable transition, not the boot snapshot: restoring a
-	// muted device at startup is not a user action and stays silent. Both the
-	// physical key and the RPC/Web UI paths arrive here through the watcher, so
-	// one toggle makes exactly one sound.
-	if prev != nil && prev.MicrophoneMuted != v.MicrophoneMuted {
-		if v.MicrophoneMuted {
-			d.playUISound(sounds.MicrophoneMuted())
-		} else {
-			d.playUISound(sounds.MicrophoneLive())
-		}
-	}
 	d.updateSystemRing()
 	// A cached sensor level belongs to the mode it was sampled in. Dropping it
 	// when the mode changes keeps a re-enabled automatic display from adopting
@@ -307,11 +295,13 @@ func (d *Daemon) updateMicIndicator(muted bool) {
 		d.startMicIndicator()
 		return
 	}
-	// Capture the mute period being ended before the fade goroutine runs. A
-	// mute that lands first bumps the generation, so the fade aborts instead
-	// of hiding the fresh indication.
 	d.indicatorMu.Lock()
 	gen := d.micGen
+	if d.profile().MuteIndicator.NoFade {
+		d.releaseMicIndicatorLocked("unmuted")
+		d.indicatorMu.Unlock()
+		return
+	}
 	d.indicatorMu.Unlock()
 	go d.fadeOutMicIndicatorGen(gen, "unmuted")
 }
@@ -350,7 +340,15 @@ func (d *Daemon) startMicIndicator() {
 		}
 		d.micIndicator = pres
 	}
-	params, err := presets.ValidateParams(mustPreset("system.ring.indicator"), indicatorParams(0.25, 1.0))
+	indicator := d.profile().MuteIndicator
+	params := indicatorParams(0.25, 1.0)
+	if indicator.Count > 0 {
+		params["start"], params["count"] = indicator.Start, indicator.Count
+	}
+	if indicator.NoFade {
+		params["fade_in"] = 0.0
+	}
+	params, err := presets.ValidateParams(mustPreset("system.ring.indicator"), params)
 	if err != nil {
 		d.logs.Errorf("daemon", "", "muted indication: %v", err)
 		return
@@ -415,6 +413,14 @@ func (d *Daemon) expireMicIndicator(timer *time.Timer, gen uint64) {
 	current := d.micTimer == timer && d.micCaptureID != "" && d.micGen == gen
 	d.indicatorMu.Unlock()
 	if !current {
+		return
+	}
+	if d.profile().MuteIndicator.NoFade {
+		d.indicatorMu.Lock()
+		if d.micTimer == timer && d.micGen == gen {
+			d.releaseMicIndicatorLocked("expired")
+		}
+		d.indicatorMu.Unlock()
 		return
 	}
 	d.fadeOutMicIndicatorGen(gen, "expired")

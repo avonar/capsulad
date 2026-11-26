@@ -173,6 +173,9 @@ func (m *Manager) handleFatReport(e backend.InputEvent) {
 			clear(m.fatDown)
 		}
 		m.resetFatContactsLocked(captureID)
+		if mode == routing.TouchPartial {
+			m.deliverContactSnapshot(captureID, backend.InputEvent{MonotonicNS: eventNS(m.clock, e.MonotonicNS), Report: &backend.RawReport{}})
+		}
 		clear(m.fatSwallow)
 		return
 	}
@@ -187,6 +190,7 @@ func (m *Manager) handleFatReport(e backend.InputEvent) {
 	if mode == routing.TouchFull {
 		m.deliver(captureID, backend.InputEvent{MonotonicNS: now, Report: e.Report})
 	}
+	changed := false
 	for _, c := range e.Report.Contacts {
 		if m.fatSwallow[c.ID] {
 			if !c.Touching {
@@ -194,12 +198,31 @@ func (m *Manager) handleFatReport(e backend.InputEvent) {
 			}
 			continue
 		}
+		_, wasDown := m.fatDown[c.ID]
+		changed = changed || wasDown != c.Touching
 		if c.Touching {
 			m.fatTouch(c, now, captureID, appID, mode)
 			continue
 		}
 		m.fatLift(c, now, captureID, appID, mode)
 	}
+	if mode == routing.TouchPartial && changed {
+		m.fatContactSnapshot(captureID, now)
+	}
+}
+
+func (m *Manager) fatContactSnapshot(captureID string, now uint64) {
+	m.mu.Lock()
+	observed := len(m.contactSubs) != 0
+	m.mu.Unlock()
+	if !observed {
+		return
+	}
+	report := &backend.RawReport{}
+	for id := range m.fatDown {
+		report.Contacts = append(report.Contacts, backend.Contact{ID: id, Touching: true})
+	}
+	m.deliverContactSnapshot(captureID, backend.InputEvent{MonotonicNS: now, Report: report})
 }
 
 // fatTouch records a new contact or advances an existing one. A new contact

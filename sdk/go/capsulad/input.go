@@ -18,11 +18,22 @@ type InputStream struct {
 
 // WatchInput subscribes to input for captureID.
 func (c *Client) WatchInput(ctx context.Context, captureID string) (*InputStream, error) {
+	return c.watchInput(ctx, captureID, false)
+}
+
+// WatchInputContacts additionally observes complete held-contact snapshots in
+// partial mode on coordinate panels.
+func (c *Client) WatchInputContacts(ctx context.Context, captureID string) (*InputStream, error) {
+	return c.watchInput(ctx, captureID, true)
+}
+
+func (c *Client) watchInput(ctx context.Context, captureID string, contacts bool) (*InputStream, error) {
 	ctx = orBackground(ctx)
 	request := struct {
 		ResourceID string `json:"resourceId,omitempty"`
 		CaptureID  string `json:"captureId,omitempty"`
-	}{ResourceID: "touch.panel.main", CaptureID: captureID}
+		ObserveContacts bool `json:"observeContacts,omitempty"`
+	}{ResourceID: "touch.panel.main", CaptureID: captureID, ObserveContacts: contacts}
 
 	call, err := c.startCall(ctx, "", inputService, "WatchInput", callKindServerStream, 0)
 	if err != nil {

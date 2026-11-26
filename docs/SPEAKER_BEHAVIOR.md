@@ -14,6 +14,16 @@ EV_SW bit 4 = 0 muted and 1 unmuted, a clockwise G/R/B ring and the touch transf
 combines with the independent software preference. These mappings are assumed on
 hardware-matched Capsule-15, not verified there; its radio/boot behavior is also
 unverified. Neither end-to-end microphone capture nor framework LED output is proven.
+Fat microphone mute uses a normal framework ring capture: four steady red pixels
+at 4:30, 5:30, 6:30 and 7:30 (logical indices 4–7), without a fade on
+appearance or release. Its configured immediate, delayed or until-unmute lifetime
+still applies; another capture may obscure it, and release restores the selected
+baseline. Mini keeps its existing three-pixel faded indication. Effective mute
+is the OR of the physical switch and software preference. Each subsequent
+effective-state edge plays the corresponding mute/unmute cue through normal
+framework playback, not preference writes that leave the effective state
+unchanged. Startup and the first resolution of an initially unknown physical
+switch are silent; unknown or disconnected switch state fails closed.
 
 ## Interaction contract
 
@@ -129,6 +139,13 @@ unverified. Neither end-to-end microphone capture nor framework LED output is pr
   touchdown, with its matching release, and suppresses framework panel effects. Its centre radius
   and touchdown regions are provisional pending calibration; deployed gesture behavior has not
   been verified on the device. See [Fat input evidence](hardware/fat-capsula-input.md).
+  **Hardware Test on Fat:** a stationary two-finger chord in full raw capture
+  switches to partial gesture logging after both fingers lift; restarting the
+  app restores full raw mode. In partial mode its press indication tracks
+  physically held contacts through opt-in `WatchInput.observe_contacts`
+  snapshots of contact IDs only; default subscribers are unchanged. The
+  indication releases to black when no contacts remain. Partial-capture circles
+  continue to control framework volume.
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
   previous/next. Priority after alert/turn dismissal and the stopwatch contract: a standard provider
   that is playing, then one that is paused, then a connected Bluetooth source via the public

@@ -14,10 +14,15 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/backend"
+	"capsulad/internal/input"
+	"capsulad/internal/routing"
 	"capsulad/internal/settings"
 )
 
@@ -263,6 +268,70 @@ func newTestDaemonPrepared(t *testing.T, prepare func(*Daemon), extras ...appIns
 		return err == nil
 	})
 	return d, cancel, done
+}
+
+type contactTestStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	events chan *frameworkv1.InputEvent
+}
+
+func (s *contactTestStream) Context() context.Context { return s.ctx }
+func (s *contactTestStream) Send(event *frameworkv1.InputEvent) error {
+	select {
+	case s.events <- event:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func TestPartialContactObservationRPC(t *testing.T) {
+	d, cancel, _ := newTestDaemonPrepared(t, func(d *Daemon) {
+		d.input.Close()
+		d.input = input.NewManager(context.Background(), d.clock, d.logs,
+			backend.TouchCaps{PartialGestures: true, FullRaw: true, Coordinates: true},
+			d.touchState, input.Handlers{CoordinatePanel: true})
+	})
+	defer cancel()
+	waitFor(t, 5*time.Second, "built-in clock", func() bool { return len(d.sup.List(clockAppID)) > 0 })
+	runID := d.SystemAppRunID(clockAppID)
+	cap, err := d.router.Acquire("touch.panel.main", clockAppID, runID, "", routing.TouchPartial)
+	if err != nil { t.Fatal(err) }
+	defer d.router.Release(cap.ID, clockAppID, runID)
+	ctx, stop := context.WithCancel(metadata.NewIncomingContext(context.Background(),
+		metadata.Pairs("capsulad-run-id", runID, internalTokenKey, d.internalToken)))
+	defer stop()
+	stream := &contactTestStream{ctx: ctx, events: make(chan *frameworkv1.InputEvent, 8)}
+	errs := make(chan error, 1)
+	go func() { errs <- (&inputService{d: d}).WatchInput(&frameworkv1.WatchInputRequest{
+		CaptureId: cap.ID, ObserveContacts: true,
+	}, stream) }()
+	receive := func(want int) {
+		t.Helper()
+		select {
+		case ev := <-stream.events:
+			if ev.GetRaw() == nil || len(ev.GetRaw().Contacts) != want {
+				t.Fatalf("RPC input = %v, want %d held", ev, want)
+			}
+		case err := <-errs: t.Fatalf("input stream ended: %v", err)
+		case <-time.After(time.Second): t.Fatal("missing RPC input")
+		}
+	}
+	receive(0)
+	d.input.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 7, X: .5, Y: .5, Touching: true}}}})
+	receive(1)
+	d.input.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 7, X: .5, Y: .5, Touching: false}}}})
+	receive(0)
+	full, err := d.router.Acquire("touch.panel.main", clockAppID, runID, "", routing.TouchFull)
+	if err != nil { t.Fatal(err) }
+	defer d.router.Release(full.ID, clockAppID, runID)
+	err = (&inputService{d: d}).WatchInput(&frameworkv1.WatchInputRequest{
+		CaptureId: full.ID, ObserveContacts: true,
+	}, stream)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("full capture observation = %v, want FailedPrecondition", err)
+	}
 }
 
 // waitFor observes a condition until it holds. The product contract these

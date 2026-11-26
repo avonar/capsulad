@@ -128,6 +128,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	subs    map[string]map[int]chan backend.InputEvent
+	contactSubs map[int]bool
 	nextSub int
 	seq     *sequence
 	lastTap uint64
@@ -211,6 +212,7 @@ func NewManager(parent context.Context, clock *ids.Clock, logs *logbus.Bus, caps
 	return &Manager{
 		ctx: ctx, cancel: cancel, clock: clock, logs: logs, caps: caps, state: state, h: h,
 		subs:         map[string]map[int]chan backend.InputEvent{},
+		contactSubs: map[int]bool{},
 		panelDown:    map[string]bool{},
 		panelSwallow: map[string]bool{},
 		panelForward: map[string]string{},
@@ -948,11 +950,35 @@ func (m *Manager) deliver(captureID string, e backend.InputEvent) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, ch := range m.subs[captureID] {
+	for id, ch := range m.subs[captureID] {
 		select {
 		case ch <- e:
 		default:
+			if m.contactSubs[id] {
+				close(ch)
+				delete(m.subs[captureID], id)
+				delete(m.contactSubs, id)
+			}
 			m.logs.Warnf("input", "", "input consumer for capture %s is slow; event dropped", captureID)
+		}
+	}
+}
+
+// deliverContactSnapshot sends opt-in partial observers a complete held set.
+// A slow observer is disconnected rather than left with a stale held state.
+func (m *Manager) deliverContactSnapshot(captureID string, e backend.InputEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, ch := range m.subs[captureID] {
+		if !m.contactSubs[id] {
+			continue
+		}
+		select {
+		case ch <- e:
+		default:
+			close(ch)
+			delete(m.subs[captureID], id)
+			delete(m.contactSubs, id)
 		}
 	}
 }
@@ -973,6 +999,7 @@ func (s *Subscription) Close() {
 			if ch, ok := m[s.id]; ok {
 				close(ch)
 				delete(m, s.id)
+				delete(s.mgr.contactSubs, s.id)
 			}
 		}
 		s.mgr.mu.Unlock()
@@ -981,6 +1008,17 @@ func (s *Subscription) Close() {
 
 // Subscribe validates that captureID is the currently selected touch capture.
 func (m *Manager) Subscribe(captureID string) (*Subscription, error) {
+	return m.subscribe(captureID, false)
+}
+
+// SubscribeContacts adds held-contact snapshots to a partial input subscription.
+func (m *Manager) SubscribeContacts(captureID string) (*Subscription, error) {
+	m.panelExecMu.Lock()
+	defer m.panelExecMu.Unlock()
+	return m.subscribe(captureID, true)
+}
+
+func (m *Manager) subscribe(captureID string, contacts bool) (*Subscription, error) {
 	selected, _, mode := m.state()
 	if captureID == "" || captureID != selected {
 		return nil, errNotSelected
@@ -988,19 +1026,38 @@ func (m *Manager) Subscribe(captureID string) (*Subscription, error) {
 	if mode != routing.TouchPartial && mode != routing.TouchFull {
 		return nil, errNotSelected
 	}
+	if contacts && (mode != routing.TouchPartial || !m.h.CoordinatePanel || !m.caps.Coordinates) {
+		return nil, errContactObservationUnsupported
+	}
+	var initial *backend.RawReport
+	if contacts {
+		initial = &backend.RawReport{}
+		if m.fatOwner == captureID && m.fatMode == mode {
+			for id := range m.fatDown {
+				initial.Contacts = append(initial.Contacts, backend.Contact{ID: id, Touching: true})
+			}
+		}
+	}
 	m.mu.Lock()
 	m.nextSub++
 	id := m.nextSub
 	ch := make(chan backend.InputEvent, 32)
+	if contacts {
+		ch <- backend.InputEvent{MonotonicNS: m.clock.NowNS(), Report: initial}
+	}
 	if m.subs[captureID] == nil {
 		m.subs[captureID] = map[int]chan backend.InputEvent{}
 	}
 	m.subs[captureID][id] = ch
+	if contacts {
+		m.contactSubs[id] = true
+	}
 	m.mu.Unlock()
 	return &Subscription{C: ch, id: id, capt: captureID, mgr: m}, nil
 }
 
 var errNotSelected = errString("capture_id is not the caller's currently selected touch capture")
+var errContactObservationUnsupported = errString("contact observation requires a coordinate-panel partial capture")
 
 type errString string
 
@@ -1069,6 +1126,7 @@ func (m *Manager) OnRoutingChanged() {
 			for id, ch := range subs {
 				close(ch)
 				delete(subs, id)
+				delete(m.contactSubs, id)
 			}
 			delete(m.subs, capID)
 		}
@@ -1123,6 +1181,7 @@ func (m *Manager) Close() {
 		for id, ch := range subs {
 			close(ch)
 			delete(subs, id)
+			delete(m.contactSubs, id)
 		}
 	}
 	m.mu.Unlock()

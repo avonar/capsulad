@@ -21,6 +21,7 @@ import (
 	"capsulad/internal/backend"
 	"capsulad/internal/grpcpeer"
 	"capsulad/internal/ids"
+	"capsulad/internal/input"
 	"capsulad/internal/presentations"
 	"capsulad/internal/presets"
 	"capsulad/internal/routing"
@@ -519,7 +520,12 @@ func (s *inputService) WatchInput(req *frameworkv1.WatchInputRequest, stream fra
 	if !found || sel.SelectedCaptureID != req.CaptureId {
 		return status.Error(codes.FailedPrecondition, "capture_id must be the caller's currently selected touch capture")
 	}
-	sub, err := s.d.input.Subscribe(req.CaptureId)
+	var sub *input.Subscription
+	if req.ObserveContacts {
+		sub, err = s.d.input.SubscribeContacts(req.CaptureId)
+	} else {
+		sub, err = s.d.input.Subscribe(req.CaptureId)
+	}
 	if err != nil {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}

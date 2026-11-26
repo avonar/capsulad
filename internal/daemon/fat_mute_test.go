@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"capsulad/internal/backend"
+	"capsulad/internal/backend/profile"
 	"capsulad/internal/settings"
 )
 
@@ -114,6 +116,58 @@ func TestPhysicalMuteIndicator(t *testing.T) {
 	})
 	d.handlePhysicalMicSwitch(1)
 	waitFor(t, 3*time.Second, "physical unmute releases indicator", func() bool {
+		d.indicatorMu.Lock()
+		defer d.indicatorMu.Unlock()
+		return d.micCaptureID == ""
+	})
+}
+
+// The physical switch and software preference share one effective state.
+// The ring capture uses the Fat geometry, and releases directly to the
+// baseline on unmute rather than leaving a fading privacy indication.
+func TestFatMuteRingFrames(t *testing.T) {
+	d, cancel, _ := newTestDaemonPrepared(t, func(d *Daemon) {
+		p := profile.RK3308FatStock
+		d.cfg.Profile = &p
+	})
+	defer cancel()
+	if err := d.writeUserSettings([]string{"muted_microphone_indicator"}, func(v *settings.UserSettings) {
+		v.MutedIndicator = settings.MutedUntilUnmute
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.handlePhysicalMicSwitch(1)
+	waitFor(t, 3*time.Second, "physical unmute", func() bool {
+		d.micMuteApplyMu.Lock()
+		defer d.micMuteApplyMu.Unlock()
+		return d.micStateInitialized && d.micPhysicalResolved && !d.lastMuted && !d.audio.Muted()
+	})
+	d.handlePhysicalMicSwitch(0)
+	sim := d.dev.(*backend.Simulator)
+	waitFor(t, 3*time.Second, "four red mute pixels submitted", func() bool {
+		frame := sim.RingSnapshot()
+		if len(frame.Pixels) != 12 {
+			return false
+		}
+		for i, px := range frame.Pixels {
+			if i >= 4 && i <= 7 {
+				if px != (backend.RGB{R: 255}) {
+					return false
+				}
+			} else if px != (backend.RGB{}) {
+				return false
+			}
+		}
+		return true
+	})
+	d.indicatorMu.Lock()
+	fade := d.micParams["fade_in"]
+	d.indicatorMu.Unlock()
+	if fade != float64(0) {
+		t.Fatalf("Fat mute fade-in = %v, want zero", fade)
+	}
+	d.handlePhysicalMicSwitch(1)
+	waitFor(t, 3*time.Second, "mute capture released", func() bool {
 		d.indicatorMu.Lock()
 		defer d.indicatorMu.Unlock()
 		return d.micCaptureID == ""

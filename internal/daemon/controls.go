@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"capsulad/internal/settings"
+	"capsulad/internal/sounds"
 )
 
 // Canonical system control paths.
@@ -158,14 +159,28 @@ func (d *Daemon) applyEffectiveMicMute() {
 	}
 	d.physicalMicMu.Lock()
 	effective = d.effectiveMicMutedLocked()
+	known := d.physicalMicKnown
 	if !effective && !d.audio.Muted() {
 		d.wake.SetMuted(false)
 	}
 	d.physicalMicMu.Unlock()
-	if effective != d.lastMuted {
+	changed := effective != d.lastMuted
+	initialResolution := known && !d.micPhysicalResolved
+	if known {
+		d.micPhysicalResolved = true
+	}
+	if changed {
 		d.lastMuted = effective
 		d.updateMicIndicator(effective)
+		if d.micStateInitialized && !initialResolution {
+			if effective {
+				d.playUISound(sounds.MicrophoneMuted())
+			} else {
+				d.playUISound(sounds.MicrophoneLive())
+			}
+		}
 	}
+	d.micStateInitialized = true
 }
 
 // refreshMicIndicator reapplies an updated indication policy without racing a

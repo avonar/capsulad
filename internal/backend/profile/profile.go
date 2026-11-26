@@ -226,6 +226,13 @@ type Brightness struct {
 	AnimationStep float64
 }
 
+// MuteIndicator selects the contiguous logical pixels and transition timing.
+type MuteIndicator struct {
+	Start  int64
+	Count  int64
+	NoFade bool
+}
+
 // Profile is one device configuration. It is inert data.
 type Profile struct {
 	ID       string
@@ -242,6 +249,8 @@ type Profile struct {
 	Architecture Architecture
 	Memory       Memory
 	Brightness   Brightness
+	// MuteIndicator describes the framework's muted microphone ring capture.
+	MuteIndicator MuteIndicator
 
 	// VendorProcesses is the stock assistant chain replaced by -supersede auto.
 	VendorProcesses []string
@@ -444,6 +453,7 @@ var RK3308FatStock = Profile{
 		GCPercent:   50,
 	},
 	Brightness: RK3308Rev4Stock.Brightness,
+	MuteIndicator: MuteIndicator{Start: 4, Count: 4, NoFade: true},
 	VendorProcesses: []string{"sysmon", "voice-agent"},
 }
 
