@@ -43,10 +43,15 @@ replace the presentation's content in place; they do not create new resources.
 | Payload | Fields | Validation |
 |---|---|---|
 | `SegmentFrame` | `cells[{mask, decimal_point}]`, `colon`, `colon_top`, `colon_bottom` | `mask` must fit 16 bits. Each cell is one digit, left to right; bit `i` selects segment `i`, and `0x7f` lights the whole digit. `colon` lights both separator dots; `colon_top` and `colon_bottom` light one dot each, so a frame may blink the dots independently. A dot is lit when its own field or `colon` is true. The Mini has four digits and two colon dots; extra cells are ignored and missing cells are dark. |
-| `RingFrame` | `pixels[{red, green, blue}]` | Each channel is clamped to 0–255. The Mini has 12 pixels; extra pixels are dropped and missing pixels stay dark. |
+| `RingFrame` | `pixels[{red, green, blue}]` | Each channel is clamped to 0–255. Mini and Fat have 12 pixels; extra pixels are dropped and missing pixels stay dark. |
 | `RingEffect` | `effect_id`, `arguments[{name, value}]` | The ID must be a built-in ring effect returned by `ListPresets`; arguments are validated against its typed parameters. |
 | `SegmentFace` | `face_id`, `arguments` | The ID must be a built-in segment face returned by `ListPresets`. |
 | `BlankPresentation` | — | Explicit blank. It counts as valid content. |
+
+On both Mini and Fat, physical pixel 0 is centered at 12:30, exactly 15° clockwise from
+12:00, and indices increase clockwise. The 12:00 position lies between pixels 11 and 0.
+An animation's logical top reference should not be confused with the physical LED center;
+this alignment is operator-reported, not a new electrical or optical test.
 
 `PresetValue` is a oneof of `text`, `integer`, `number`, `boolean` or `color`. Unknown effects,
 faces or parameters are `INVALID_ARGUMENT` and end the stream.

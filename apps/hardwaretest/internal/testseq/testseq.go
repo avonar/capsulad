@@ -108,31 +108,34 @@ func PixelCheck(pixels int, elapsedNS uint64) (frame []capsulad.RGB, step int, a
 	return frame, step, true
 }
 
-// TouchRing maps normalized panel coordinates to a white direction marker.
-// Centre illuminates the whole ring; pixel zero is north, clockwise thereafter.
+// TouchRing maps normalized panel coordinates to a radial white highlight.
+// Physical pixel zero is 15 degrees clockwise from north; indices run clockwise.
 func TouchRing(pixels int, x, y float64) []capsulad.RGB {
 	if pixels <= 0 || math.IsNaN(x) || math.IsNaN(y) || x < 0 || x > 1 || y < 0 || y > 1 {
 		return nil
 	}
 	frame := make([]capsulad.RGB, pixels)
 	dx, dy := x-0.5, y-0.5
-	if math.Abs(dx) <= 0.2 && math.Abs(dy) <= 0.2 {
-		for i := range frame {
-			frame[i] = capsulad.RGB{R: 255, G: 255, B: 255}
-		}
-		return frame
+	radius := math.Min(1, 2*math.Hypot(dx, dy))
+	position := (math.Atan2(dx, -dy) - math.Pi/12) * float64(pixels) / (2 * math.Pi)
+	position = math.Mod(position, float64(pixels))
+	if position < 0 {
+		position += float64(pixels)
 	}
-	index := 0
-	if math.Abs(dx) > math.Abs(dy) {
-		if dx > 0 {
-			index = pixels / 4
-		} else {
-			index = 3 * pixels / 4
+	first := int(math.Floor(position)) % pixels
+	fraction := position - math.Floor(position)
+	base := 1 - radius
+	for i := range frame {
+		weight := 0.0
+		if i == first {
+			weight += 1 - fraction
 		}
-	} else if dy > 0 {
-		index = pixels / 2
+		if i == (first+1)%pixels {
+			weight += fraction
+		}
+		level := uint8(math.Round(255 * (base + 0.05*radius*weight)))
+		frame[i] = capsulad.RGB{R: level, G: level, B: level}
 	}
-	frame[index] = capsulad.RGB{R: 255, G: 255, B: 255}
 	return frame
 }
 

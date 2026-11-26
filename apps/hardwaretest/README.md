@@ -28,13 +28,14 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
    seconds the lower dot blinks twice per second while the upper dot stays dark.
    The two phases repeat. The colon phase is absolute, so showing a held-key
    digit does not restart the blink.
-2. **Ring.** Runs a clockwise rainbow chase. Pixel 0 is the top and indices
-   advance clockwise; the hue pattern takes two seconds per revolution. The
-   ring is updated through the normal presentation and capture services, so the
-   daemon's output loop remains the physical writer.
+2. **Ring.** Runs a clockwise rainbow chase. Logical pixel 0 is the top
+   reference and indices advance clockwise; on Mini and Fat its physical LED
+   sits 15° clockwise from the top. The hue pattern takes two seconds per
+   revolution. The ring is updated through the normal presentation and capture
+   services, so the daemon's output loop remains the physical writer.
    On a device with an RGB ring but no four-digit display, startup first runs
    an operator check: logical pixels 0 through N-1 each show red, green, then
-   blue for 300 ms per channel. Pixel 0 should be at the top and the sequence
+   blue for 300 ms per channel. On Fat, pixel 0 is at 12:30 and the sequence
    should advance clockwise. The log identifies each pixel and channel; the
    operator must judge the colors and orientation. This is not an automatic
    pass/fail measurement. Rings over 64 pixels skip this bounded check.
@@ -62,10 +63,16 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
    Releasing the key returns the display to `12:34` at the current colon phase.
 
    Without a digit display, after the pixel check, valid normalized coordinates
-   instead light a white ring pixel north, east, south or west according to the
-   touched region; the centre lights the whole ring. Releasing returns to the
-   chase. If multiple contacts are present the lowest contact ID is shown. A
-   tone-failure flash takes precedence. Press and release logs retain normalized
+   produce a white highlight aligned with the finger, interpolated between
+   adjacent physical LEDs (pixel 0 is at 12:30). At the outer edge the highlight
+   peaks at 5% and the rest of the ring is dark. Moving toward the centre
+   progressively fills and brightens the ring; the exact centre is entirely
+   white at 100%. These percentages describe frame values before daemon
+   brightness scaling, not measured light output. Radius is the distance from
+   `(0.5, 0.5)` divided by `0.5`, capped at 1, so corners remain at edge
+   brightness. Releasing returns to
+   the chase. If multiple contacts are present the lowest contact ID is shown.
+   A tone-failure flash takes precedence. Press and release logs retain normalized
    coordinates and validity; invalid coordinates do not produce feedback.
 
 5. **Physical microphone mute (separate mode).** Stop the visual run, then set

@@ -101,6 +101,11 @@ This reverses the ring order and swaps R and G within each pixel, matching WS281
 The backend applies it to `RingFrame` pixels. The encoder applies a 2.2 gamma curve; the stock
 frames are binary 0/255, so there is no vendor curve to match.
 
+Operator-reported physical alignment on both Mini and Fat places pixel 0 at 12:30, exactly
+15° clockwise from 12:00; pixel indices increase clockwise. On these 12-pixel rings, 12:00
+lies between pixels 11 and 0. A logical animation reference at the top is not the physical
+center of pixel 0. This position report is not a new electrical or optical test.
+
 **Segment map.** Lighting all 30 channels produces "88:88" — four seven-segment digits plus two
 colon dots — driven entirely through `LEDS_MULTI_CTRL_IOCTL_MULTI_SET`. The driver record order is
 neither digit-major nor segment-major; the measured digit/segment → channel table
@@ -505,7 +510,7 @@ Kernel 4.4.167 on a Capsula Mini rev 4, probed over `adb`.
 | `/proc/bus/input/devices` | one node, `gpio-keys` (event0); no touch panel | probe |
 | `pactl list short sinks/sources` | `alsa_playback` + `alarm`/`ring`/`call`/`purr`/`master`/`snapcast`; `speex` + `call_src`/`mics`/`mics_loopback`/`loopback` at 16 kHz mono | probe |
 | all 30 display channels lit | "88:88" — 4 digits + 2 colon dots | optical |
-| ring pixel 0 | top of the ring; indices 0→11 travel smoothly clockwise; `R,G,B=(255,0,0)` renders red | optical |
+| ring pixel 0 | near the top of the ring; indices 0→11 travel smoothly clockwise; `R,G,B=(255,0,0)` renders red. The exact 12:30 center (15° clockwise from 12:00) is a separate operator position report, not a new optical test | optical |
 | `/sys/class/gpio` | `gpio21` exported at boot by `S50mic-enable` | probe |
 | `WDIOC_GETTIMEOUT` on `/dev/watchdog` | 21 s | probe |
 | `WDIOC_SETOPTIONS(WDIOS_DISABLECARD)` | `ENOTTY` — unsupported | probe |

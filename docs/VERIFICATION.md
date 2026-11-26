@@ -69,8 +69,11 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 ### Display, ring and brightness
 
 - Channel counts and both channel maps match the device tree and render correctly on hardware: the
-  clock face is correct, ring pixel 0 is at the top, travel is clockwise, and RGB order is correct.
-  All 30 segment channels lit produce "88:88" (optical). The maps are in
+  clock face is correct, ring travel is clockwise, and RGB order is correct. The operator reports
+  that physical pixel 0 on both Mini and Fat is centered at 12:30, exactly 15° clockwise from
+  12:00, which lies between pixels 11 and 0. This position report is not a new electrical or
+  optical test; a logical top reference is distinct from the LED center. All 30 segment channels
+  lit produce "88:88" (optical). The maps are in
   [HARDWARE.md](HARDWARE.md#displays-and-led-ring).
 - The clock wrote a real segment frame; the ring's active window outside the current local time
   produced its explicit all-zero baseline frame, and a bounded window opened and closed the

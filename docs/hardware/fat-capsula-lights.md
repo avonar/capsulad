@@ -21,8 +21,9 @@ Proof levels used below: `probe` (kernel/device state), `vendor` (stock vendor p
 - Separate RGB top indicator.
 
 Subsequent operator calibration identified `led1`–`led36` as twelve clockwise ring pixels,
-each consecutive triplet ordered green, red, blue. The top lies between channels 7–9
-and 10–12; logical pixel 0 is channels 10–12 and subsequent pixels advance clockwise,
+each consecutive triplet ordered green, red, blue. The physical LED centers are offset exactly
+15° clockwise from 12:00: pixel 0 is at 12:30, and 12:00 lies between pixels 11 and 0
+(channels 7–9 and 10–12). Pixel 0 is channels 10–12 and subsequent pixels advance clockwise,
 wrapping after 34–36 to 1–3. The separate indicator has `led37` = green, `led38` = red
 and `led39` = blue. The ring driver writes only channels 1–36; there is no runtime/app
 output contract or inferred mute indication for the separate indicator. These are physical

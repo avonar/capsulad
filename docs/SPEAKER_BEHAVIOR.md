@@ -37,9 +37,12 @@ unverified. Neither end-to-end microphone capture nor framework LED output is pr
   application's manifest boot default. The change affects the next daemon start, not the current
   run. Selected providers still start independently; background and built-in apps always start.
 - **Timer.** The nearest running timer appears on the segment display and takes an orange ring
-  capture (RGB 255/96/24). The ring starts full; pixel 0 is at the top, indices increase clockwise,
-  and pixels extinguish in the order 0, N−1, N−2, …, 1. Another application's capture may interrupt
-  it; the countdown resumes when that capture ends. Cancelling releases the countdown.
+  capture (RGB 255/96/24). The ring starts full; pixel 0 is the logical top reference, indices
+  increase clockwise, and pixels extinguish in the order 0, N−1, N−2, …, 1. Physically, on both
+  Mini and Fat, pixel 0 is centered at 12:30 (15° clockwise from 12:00), with 12:00 between
+  pixels 11 and 0; the logical reference does not place a LED center at 12:00. Another
+  application's capture may interrupt it; the countdown resumes when that capture ends.
+  Cancelling releases the countdown.
 - **Timer completion.** 00:00 with a blinking colon, an orange ring pulse, and a jingle that repeats
   until dismissal. Timer and alarm alerts do not silently expire; the clock's blinking digits never
   reset the ring pulse phase.

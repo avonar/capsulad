@@ -141,23 +141,61 @@ func TestPixelCheckSequenceAndBounds(t *testing.T) {
 	}
 }
 
-func TestTouchRingDirectionsAndCentre(t *testing.T) {
+func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
+	point := func(radius, degrees float64) (float64, float64) {
+		angle := degrees * math.Pi / 180
+		return 0.5 + radius*0.5*math.Sin(angle), 0.5 - radius*0.5*math.Cos(angle)
+	}
+	white := func(level uint8) capsulad.RGB {
+		return capsulad.RGB{R: level, G: level, B: level}
+	}
 	for _, tc := range []struct {
-		x, y float64
-		index int
-	}{{0.5, 0, 0}, {1, 0.5, 3}, {0.5, 1, 6}, {0, 0.5, 9}} {
-		frame := TouchRing(12, tc.x, tc.y)
-		want := make([]capsulad.RGB, 12)
-		want[tc.index] = capsulad.RGB{R: 255, G: 255, B: 255}
-		if !slices.Equal(frame, want) {
-			t.Fatalf("touch %v,%v: %v", tc.x, tc.y, frame)
+		name          string
+		radius, angle float64
+		base          uint8
+		highlight     map[int]uint8
+	}{
+		{"centre", 0, 15, 255, nil},
+		{"inside at pixel zero", 0.4, 15, 153, map[int]uint8{0: 158}},
+		{"inside between pixels", 0.4, 30, 153, map[int]uint8{0: 156, 1: 156}},
+		{"edge at pixel zero", 1, 15, 0, map[int]uint8{0: 13}},
+		{"edge at next pixel", 1, 45, 0, map[int]uint8{1: 13}},
+		{"edge between pixels", 1, 30, 0, map[int]uint8{0: 6, 1: 6}},
+		{"north wraps around", 1, 0, 0, map[int]uint8{11: 6, 0: 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y := point(tc.radius, tc.angle)
+			frame := TouchRing(12, x, y)
+			want := filled(12, white(tc.base))
+			for i, level := range tc.highlight {
+				want[i] = white(level)
+			}
+			if !slices.Equal(frame, want) {
+				t.Fatalf("touch %v,%v: got %v, want %v", x, y, frame, want)
+			}
+		})
+	}
+	// Corners lie outside the inscribed touch circle and stay at edge brightness.
+	corner := TouchRing(12, 1, 0)
+	if corner[1] != white(13) {
+		t.Fatalf("corner should be edge-localized: %v", corner)
+	}
+	if got := TouchRing(1, 0.5, 0); !slices.Equal(got, filled(1, white(13))) {
+		t.Fatalf("single-pixel ring: %v", got)
+	}
+	north := TouchRing(24, 0.5, 0)
+	wantNorth := filled(24, white(0))
+	wantNorth[23] = white(13)
+	if !slices.Equal(north, wantNorth) {
+		t.Fatalf("24-pixel north: %v", north)
+	}
+	for _, tc := range []struct {
+		pixels int
+		x, y   float64
+	}{{0, 0.5, 0.5}, {-1, 0.5, 0.5}, {12, math.NaN(), 0}, {12, 0, math.NaN()}, {12, 1.1, 0}, {12, 0, -0.1}, {12, math.Inf(1), 0}} {
+		if TouchRing(tc.pixels, tc.x, tc.y) != nil {
+			t.Fatalf("invalid touch accepted: %+v", tc)
 		}
-	}
-	if !slices.Equal(TouchRing(12, 0.5, 0.5), filled(12, capsulad.RGB{R: 255, G: 255, B: 255})) {
-		t.Fatal("centre should illuminate the ring")
-	}
-	if TouchRing(12, math.NaN(), 0) != nil || TouchRing(12, 1.1, 0) != nil {
-		t.Fatal("invalid coordinates accepted")
 	}
 }
 
