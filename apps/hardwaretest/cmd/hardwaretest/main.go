@@ -1,13 +1,5 @@
-// Command hardwaretest is the foreground Hardware Test app for Capsula Mini.
-//
-// One run owns the segment display, the LED ring and a full-panel touch capture
-// for its whole lifetime. It shows 12:34 with the upper colon dot blinking at
-// 1 Hz for ten seconds, then the lower dot blinking at 2 Hz, repeating; paints a
-// clockwise rainbow chase; and three seconds after the chase starts plays a
-// soft 20% 440 Hz tone while recording the microphone. If the recording does not
-// contain the tone the whole ring blinks red and the chase resumes. Every held
-// panel key replaces the clock with its number (north 1, east 2, south 3, west
-// 4, centre 5).
+// Command hardwaretest is the foreground Hardware Test app for Capsula.
+// It uses the available framework surfaces for visual, touch and audio tests.
 //
 // The app never writes hardware directly: all output goes through the
 // framework's presentation and capture services, and the daemon's output loop
@@ -87,6 +79,9 @@ type app struct {
 	input       *capsulad.InputStream
 
 	ringPixels int
+	coordinateMode bool
+	appID string
+	muteStop <-chan error
 
 	toneCancel context.CancelFunc
 	toneDone   chan struct{}
@@ -114,11 +109,14 @@ func main() {
 	}
 	defer client.Close()
 
-	a := &app{client: client}
+	a := &app{client: client, appID: env.AppID}
 	client.SetHandlers(capsulad.Handlers{
 		Ready: func() {
 			log.Printf("hardwaretest: ready app=%s run=%s", env.AppID, env.RunID)
 			go a.run(ctx)
+		},
+		Invocation: func(_ context.Context, inv *capsulad.LaunchInvocation) {
+			_ = client.NotifyInvocationResult(inv.ID, true, "already running; mode is fixed until restart")
 		},
 		Disconnected: func(err error) {
 			if err != nil && !errors.Is(err, context.Canceled) {
@@ -131,8 +129,97 @@ func main() {
 	}
 }
 
+type appSettingState struct {
+	Key       string `json:"key"`
+	ValueJSON string `json:"valueJson"`
+	HasValue  bool   `json:"hasValue"`
+}
+
+func muteObservation(values []appSettingState) (bool, error) {
+	for _, value := range values {
+		if value.Key == "mute_observe" && value.HasValue {
+			switch value.ValueJSON {
+			case "true":
+				return true, nil
+			case "false":
+				return false, nil
+			default:
+				return false, errors.New("invalid mute_observe setting")
+			}
+		}
+	}
+	return false, nil
+}
+
+func (a *app) readMuteObservation(ctx context.Context) (bool, error) {
+	var snapshot struct {
+		Values []appSettingState `json:"values"`
+	}
+	request := struct {
+		AppID string `json:"appId"`
+	}{AppID: a.appID}
+	if err := a.client.CallJSON(ctx, "", "capsulad.framework.v1.ApplicationConfigurationService", "Get", request, &snapshot, callTimeout); err != nil {
+		return false, err
+	}
+	return muteObservation(snapshot.Values)
+}
+
+func selectedCapture(info capsulad.CaptureInfo) bool { return info.Selected }
+
+func muteAllowed(state capsulad.AudioState) bool {
+	return !state.MicrophoneMuted && !state.MicrophoneMuteIsHardware
+}
+
+func (a *app) requireUnmuted(ctx context.Context) error {
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	state, err := a.client.AudioState(callCtx)
+	if err != nil {
+		return fmt.Errorf("microphone state unavailable: %w", err)
+	}
+	if !muteAllowed(state) {
+		return errors.New("microphone is muted; unmute before starting the ring test")
+	}
+	return nil
+}
+
+func (a *app) stopOnMute(ctx context.Context) <-chan error {
+	stopped := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := a.requireUnmuted(ctx); err != nil {
+					if ctx.Err() == nil {
+						a.ringCap.Close()
+						stopped <- err
+					}
+					return
+				}
+			}
+		}
+	}()
+	return stopped
+}
+
 func (a *app) run(ctx context.Context) {
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	defer a.client.Close()
+	observeMute, err := a.readMuteObservation(ctx)
+	if err != nil {
+		log.Printf("hardwaretest: app settings unavailable: %v", err)
+		return
+	}
+	if observeMute {
+		log.Printf("hardwaretest: mute observation mode: toggle the physical switch; no test captures or audio are opened")
+		a.watchMute(ctx)
+		return
+	}
 	if err := a.setup(ctx); err != nil {
 		log.Printf("hardwaretest: unavailable: %v", err)
 		a.shutdown()
@@ -157,8 +244,9 @@ func (a *app) run(ctx context.Context) {
 		}
 	}()
 
-	log.Printf("hardwaretest: controls: hold a panel key to show its number; stop the app to leave")
-	a.loop(ctx)
+	log.Printf("hardwaretest: controls: hold a panel key or touch the panel; stop the app to leave")
+	a.loop(ctx, a.muteStop)
+	cancelRun()
 }
 
 func (a *app) setup(ctx context.Context) error {
@@ -177,10 +265,27 @@ func (a *app) setup(ctx context.Context) error {
 	}
 	ring := findResource(resources, ringResource, "RESOURCE_LED_RING")
 	if hasRing(ring) {
+		a.ringPixels = int(ring.Ring.PixelCount)
+		a.coordinateMode = !hasSegment(segment) && ring.Ring.SupportsRGB
+		if a.coordinateMode {
+			if err := a.requireUnmuted(ctx); err != nil {
+				return err
+			}
+		}
 		if err := a.openRing(ctx); err != nil {
 			return err
 		}
+		if a.coordinateMode {
+			a.muteStop = a.stopOnMute(ctx)
+		}
 		log.Printf("hardwaretest: LED ring: active (%d pixels)", a.ringPixels)
+		if a.coordinateMode {
+			if a.ringPixels <= 64 {
+				log.Printf("hardwaretest: RGB pixel check: logical pixels 0..%d, red/green/blue, 300ms per channel; observe orientation and color", a.ringPixels-1)
+			} else {
+				log.Printf("hardwaretest: RGB pixel check skipped: ring exceeds 64 pixels")
+			}
+		}
 	} else {
 		log.Printf("hardwaretest: LED ring: skip (not available)")
 	}
@@ -221,7 +326,13 @@ func (a *app) openRing(ctx context.Context) error {
 		return fmt.Errorf("open ring presentation: %w", err)
 	}
 	a.ringPres = pres
-	if err := pres.Ring(testseq.RainbowChase(a.ringPixels, 0)); err != nil {
+	frame := testseq.RainbowChase(a.ringPixels, 0)
+	if a.coordinateMode {
+		if check, _, active := testseq.PixelCheck(a.ringPixels, 0); active {
+			frame = check
+		}
+	}
+	if err := pres.Ring(frame); err != nil {
 		return fmt.Errorf("write ring frame: %w", err)
 	}
 	cap, err := a.client.OpenCapture(ctx, ringResource, pres.ID(), capsulad.CaptureModeUnspecified)
@@ -229,6 +340,14 @@ func (a *app) openRing(ctx context.Context) error {
 		return fmt.Errorf("acquire ring capture: %w", err)
 	}
 	a.ringCap = cap
+	if !selectedCapture(cap.Info()) {
+		return errors.New("ring capture was not selected")
+	}
+	if a.coordinateMode {
+		if err := a.requireUnmuted(ctx); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -246,7 +365,7 @@ func (a *app) openTouch(ctx context.Context) error {
 	return nil
 }
 
-func (a *app) loop(ctx context.Context) {
+func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 	started := time.Now()
 	ticker := time.NewTicker(frameInterval)
 	defer ticker.Stop()
@@ -255,6 +374,14 @@ func (a *app) loop(ctx context.Context) {
 	activeKey := ""
 	toneStarted := false
 	contactTouching := map[uint32]bool{}
+	type point struct{ x, y float64 }
+	contacts := map[uint32]point{}
+	lastStep := -1
+	checkDone := false
+	toneDelay := toneStartDelay
+	if a.coordinateMode && a.ringPixels <= 64 {
+		toneDelay += time.Duration(a.ringPixels*3) * 300 * time.Millisecond
+	}
 
 	var inputEvents <-chan capsulad.InputEvent
 	var inputDone <-chan struct{}
@@ -269,12 +396,14 @@ func (a *app) loop(ctx context.Context) {
 		touchCapDone = a.touchCap.Done()
 	}
 	var segmentCapDone, ringCapDone <-chan struct{}
+	var ringCapEvents <-chan capsulad.CaptureEvent
 	var segmentPresDone, ringPresDone <-chan struct{}
 	if a.segmentCap != nil {
 		segmentCapDone = a.segmentCap.Done()
 	}
 	if a.ringCap != nil {
 		ringCapDone = a.ringCap.Done()
+		ringCapEvents = a.ringCap.Events()
 	}
 	if a.segmentPres != nil {
 		segmentPresDone = a.segmentPres.Done()
@@ -286,6 +415,9 @@ func (a *app) loop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case err := <-muteStop:
+			log.Printf("hardwaretest: stopping ring test to protect microphone indicator: %v", err)
 			return
 		case <-inputDone:
 			log.Printf("hardwaretest: touch input ended; stopping")
@@ -325,6 +457,12 @@ func (a *app) loop(ctx context.Context) {
 			if event.Raw != nil {
 				for _, c := range event.Raw.Contacts {
 					prev, seen := contactTouching[c.ContactID]
+					x, y := float64(c.XNormalized), float64(c.YNormalized)
+					if c.Touching && event.Raw.CoordinatesValid && x >= 0 && x <= 1 && y >= 0 && y <= 1 {
+						contacts[c.ContactID] = point{x, y}
+					} else {
+						delete(contacts, c.ContactID)
+					}
 					if !seen || prev != c.Touching {
 						contactTouching[c.ContactID] = c.Touching
 						state := "release"
@@ -341,15 +479,39 @@ func (a *app) loop(ctx context.Context) {
 				log.Printf("hardwaretest: full touch capture released (%s); stopping", event.Reason)
 				return
 			}
+		case event, ok := <-ringCapEvents:
+			if !ok || !event.Selected {
+				log.Printf("hardwaretest: ring capture released; stopping")
+				return
+			}
 		case now := <-ticker.C:
 			elapsed := now.Sub(started)
 			if a.segmentPres != nil {
 				a.renderSegment(elapsed, activeKey)
 			}
 			if a.ringPres != nil {
-				a.renderRing(elapsed, now)
+				var touchFrame []capsulad.RGB
+				if a.coordinateMode {
+					var chosen uint32
+					found := false
+					for id, p := range contacts {
+						if !found || id < chosen {
+							chosen, found = id, true
+							touchFrame = testseq.TouchRing(a.ringPixels, p.x, p.y)
+						}
+					}
+					_, step, active := testseq.PixelCheck(a.ringPixels, uint64(elapsed))
+					if active && step != lastStep {
+						lastStep = step
+						log.Printf("hardwaretest: RGB pixel=%d channel=%s", step/3, [...]string{"red", "green", "blue"}[step%3])
+					} else if !active && !checkDone {
+						checkDone = true
+						log.Printf("hardwaretest: RGB pixel check ended; operator must judge orientation and color")
+					}
+				}
+				a.renderRing(elapsed, now, touchFrame)
 			}
-			if !toneStarted && elapsed >= toneStartDelay {
+			if !toneStarted && elapsed >= toneDelay {
 				toneStarted = true
 				toneCtx, cancel := context.WithCancel(ctx)
 				done := make(chan struct{})
@@ -411,7 +573,7 @@ func (a *app) writeSegment(cells []uint16, colonTop, colonBottom bool) error {
 	return a.segmentPres.SegmentDots(cells, colonTop, colonBottom)
 }
 
-func (a *app) renderRing(elapsed time.Duration, now time.Time) {
+func (a *app) renderRing(elapsed time.Duration, now time.Time, touchFrame []capsulad.RGB) {
 	a.mu.Lock()
 	redStart, redUntil := a.redStart, a.redUntil
 	a.mu.Unlock()
@@ -419,11 +581,48 @@ func (a *app) renderRing(elapsed time.Duration, now time.Time) {
 	var frame []capsulad.RGB
 	if !redStart.IsZero() && now.Before(redUntil) {
 		frame = testseq.RedFlash(a.ringPixels, uint64(now.Sub(redStart)))
+	} else if a.coordinateMode {
+		if check, _, active := testseq.PixelCheck(a.ringPixels, uint64(elapsed)); active {
+			frame = check
+		} else if touchFrame != nil {
+			frame = touchFrame
+		} else {
+			frame = testseq.RainbowChase(a.ringPixels, uint64(elapsed))
+		}
 	} else {
 		frame = testseq.RainbowChase(a.ringPixels, uint64(elapsed))
 	}
 	if err := a.ringPres.Ring(frame); err != nil {
 		log.Printf("hardwaretest: write ring: %v", err)
+	}
+}
+
+// watchMute observes the public mixer state only; it never changes mute or
+// replaces the daemon-owned microphone indicator.
+func (a *app) watchMute(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var last capsulad.AudioState
+	seen := false
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		state, err := a.client.AudioState(callCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("hardwaretest: microphone state unavailable: %v", err)
+			}
+			return
+		}
+		if !seen || state.MicrophoneMuted != last.MicrophoneMuted || state.MicrophoneMuteIsHardware != last.MicrophoneMuteIsHardware {
+			log.Printf("hardwaretest: microphone state muted=%v hardware=%v (public audio state)", state.MicrophoneMuted, state.MicrophoneMuteIsHardware)
+			last, seen = state, true
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 

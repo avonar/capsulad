@@ -13,10 +13,13 @@ logged with their normalized IDs and coordinates.
 | Needs | Segment display, RGB LED ring, full-panel touch capture, speaker and microphone when available; capability-checked at launch |
 | Package | `manifest.toml`, `bin/hardwaretest`, this guide |
 
-For Fat Capsula, `capsulad-cli platform fatcal` is a separate explicit administrator
-action, not run by this app. LED calibration requires safely released exclusive
-ownership; `-switch` is read-only. See `docs/hardware/fat-capsula-lights.md` for
-the ownership precautions. Stop or cancel the app to release captures and audio.
+Stop or cancel the app to release captures and audio. All visual checks use
+normal framework presentations; this app does not access hardware directly.
+On a no-display RGB device the visual run requires an available, unmuted public
+audio state and a selected ring capture. It stops and releases the ring when
+mute or a state-read failure is detected. The state is polled, so a brief race
+between a physical switch change and release remains; this is not an atomic
+indicator-priority guarantee. Use the separate observation mode for switch tests.
 
 ## What it does
 
@@ -29,14 +32,20 @@ the ownership precautions. Stop or cancel the app to release captures and audio.
    advance clockwise; the hue pattern takes two seconds per revolution. The
    ring is updated through the normal presentation and capture services, so the
    daemon's output loop remains the physical writer.
-3. **Tone and microphone.** Three seconds after the chase starts the app opens
-   the processed microphone endpoint and measures a short pre-tone floor. It
-   then plays a soft 440 Hz tone at 20% of full scale (not a change to the
-   device master volume) for 800 ms while recording the microphone. The
-   recording is checked for the 440 Hz component against the pre-tone floor. If
-   the tone is absent (or the microphone cannot open), the whole ring blinks red
-   for three seconds and the rainbow chase resumes. The test runs once per app
-   run.
+   On a device with an RGB ring but no four-digit display, startup first runs
+   an operator check: logical pixels 0 through N-1 each show red, green, then
+   blue for 300 ms per channel. Pixel 0 should be at the top and the sequence
+   should advance clockwise. The log identifies each pixel and channel; the
+   operator must judge the colors and orientation. This is not an automatic
+   pass/fail measurement. Rings over 64 pixels skip this bounded check.
+3. **Tone and microphone.** Three seconds after the chase starts (after the
+   pixel check on devices without a display) the app opens the processed
+   microphone endpoint and measures a short pre-tone floor. It then plays a
+   soft 440 Hz tone at 20% of full scale (not a change to device master volume)
+   for 800 ms while recording. If the tone is absent, the whole ring blinks red
+   for three seconds and the chase resumes. If microphone capture cannot open,
+   the speaker is tested independently without bypassing the microphone
+   indicator. The test runs once per app run.
 4. **Touch.** A `TOUCH_FULL_RAW` capture makes the four side keys and the centre
    test input, with the framework's volume, mute, media and assistant actions
    suppressed. While a key is held the display shows its number and the colon
@@ -52,6 +61,25 @@ the ownership precautions. Stop or cancel the app to release captures and audio.
 
    Releasing the key returns the display to `12:34` at the current colon phase.
 
+   Without a digit display, after the pixel check, valid normalized coordinates
+   instead light a white ring pixel north, east, south or west according to the
+   touched region; the centre lights the whole ring. Releasing returns to the
+   chase. If multiple contacts are present the lowest contact ID is shown. A
+   tone-failure flash takes precedence. Press and release logs retain normalized
+   coordinates and validity; invalid coordinates do not produce feedback.
+
+5. **Physical microphone mute (separate mode).** Stop the visual run, then set
+   `capsulad-cli settings app org.capsulad.hardwaretest mute_observe=true`
+   and start the app normally. This mode opens no test ring, touch or audio
+   capture. Toggle the physical switch and compare the normal system indicator
+   with the once-per-second public audio state logs (`muted` and `hardware`).
+   These fields are system state, not an independent electrical switch
+   measurement; unavailable state is logged. To return to the visual test,
+   stop the run, set `mute_observe=false` with the same settings command and
+   start again. The setting is persisted and read once at startup; further
+   launch requests do not change the running mode. The app never changes mute
+   or overrides the indicator.
+
 ## Run and stop
 
 ```sh
@@ -65,7 +93,9 @@ The app stays in the foreground until it is stopped. `capsulad-cli app stop
 blanks and closes both presentations, releases the captures and the input
 subscription, and returns the configured clock and panel behaviour. Losing a
 presentation or capture stream is treated as a terminal interruption rather
-than continuing with invisible output.
+than continuing with invisible output. An interrupted pixel check has no result;
+restart the app to repeat it. Visual, touch and mute results require operator
+judgment; audio detection is logged separately.
 
 ## Build
 
@@ -82,8 +112,8 @@ runtime that understands the `colonTop`/`colonBottom` segment fields.
 
 ## Verification
 
-`go test ./...` in this directory covers the seven-segment glyphs, the absolute
-colon schedule, the held-key map, the clockwise rainbow and red flash frames,
-and the tone detector. Those are host-level assertions about values sent to the
-framework; they are not optical, acoustic or electrical measurements. The
-device proof levels remain the ones in `docs/VERIFICATION.md`.
+`go test ./...` in this directory covers the segment and ring schedules, the
+bounded RGB sequence, coordinate markers and tone detector. These are
+host-level assertions about values sent to the framework, not optical,
+acoustic or electrical measurements.
+Device proof levels remain the ones in `docs/VERIFICATION.md`.

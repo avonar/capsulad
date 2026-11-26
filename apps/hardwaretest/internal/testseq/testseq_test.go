@@ -114,6 +114,53 @@ func filled(n int, px capsulad.RGB) []capsulad.RGB {
 	return out
 }
 
+func TestPixelCheckSequenceAndBounds(t *testing.T) {
+	for step := range 6 {
+		frame, got, active := PixelCheck(2, uint64(step)*300_000_000)
+		if !active || got != step {
+			t.Fatalf("step %d: got %d active=%v", step, got, active)
+		}
+		want := make([]capsulad.RGB, 2)
+		switch step % 3 {
+		case 0:
+			want[step/3].R = 255
+		case 1:
+			want[step/3].G = 255
+		case 2:
+			want[step/3].B = 255
+		}
+		if !slices.Equal(frame, want) {
+			t.Fatalf("step %d: got %v want %v", step, frame, want)
+		}
+	}
+	if _, _, active := PixelCheck(2, 1_800_000_000); active {
+		t.Fatal("sequence did not end")
+	}
+	if _, _, active := PixelCheck(65, 0); active {
+		t.Fatal("unbounded ring sequence")
+	}
+}
+
+func TestTouchRingDirectionsAndCentre(t *testing.T) {
+	for _, tc := range []struct {
+		x, y float64
+		index int
+	}{{0.5, 0, 0}, {1, 0.5, 3}, {0.5, 1, 6}, {0, 0.5, 9}} {
+		frame := TouchRing(12, tc.x, tc.y)
+		want := make([]capsulad.RGB, 12)
+		want[tc.index] = capsulad.RGB{R: 255, G: 255, B: 255}
+		if !slices.Equal(frame, want) {
+			t.Fatalf("touch %v,%v: %v", tc.x, tc.y, frame)
+		}
+	}
+	if !slices.Equal(TouchRing(12, 0.5, 0.5), filled(12, capsulad.RGB{R: 255, G: 255, B: 255})) {
+		t.Fatal("centre should illuminate the ring")
+	}
+	if TouchRing(12, math.NaN(), 0) != nil || TouchRing(12, 1.1, 0) != nil {
+		t.Fatal("invalid coordinates accepted")
+	}
+}
+
 func TestToneDetector(t *testing.T) {
 	format := capsulad.AudioFormat{
 		SampleFormat: capsulad.SampleFormatPCM16LE,

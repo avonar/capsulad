@@ -406,6 +406,19 @@ boot/radio behavior. The Fat centre radius and touchdown-key regions are provisi
 human calibration. No capsulad or app binary has been run on the observed unit; prior host checks
 do not establish device behavior. No published release is claimed.
 
+On a deployed Fat unit, use Hardware Test to observe each logical ring pixel
+in red, green and blue, then check the white touch-direction markers and
+all-white centre response. The visual run also performs an audio check; it
+requires an unmuted public state and terminates if mute or an unavailable state
+is detected. Stop that run, set `capsulad-cli settings app
+org.capsulad.hardwaretest mute_observe=true`, then start the app to observe switch
+state logs and the normal indicator without ring, touch or audio captures. Stop
+it and set `mute_observe=false` before restarting the visual test; the setting is
+read once at startup. Polling is not atomic.
+These use normal app and daemon interfaces, not raw channel or switch probing;
+visual and mute checks require an operator and are not automatic passes. Device
+observations are still needed to close the physical gates.
+
 Physical gates remain open. Evidence:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)

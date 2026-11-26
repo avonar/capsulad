@@ -88,6 +88,54 @@ func RainbowChase(pixels int, elapsedNS uint64) []capsulad.RGB {
 	return frame
 }
 
+// PixelCheck shows each logical pixel in red, green and blue for 300 ms.
+// The cap bounds the operator sequence even on unexpectedly large rings.
+func PixelCheck(pixels int, elapsedNS uint64) (frame []capsulad.RGB, step int, active bool) {
+	const stepNS = uint64(300_000_000)
+	if pixels <= 0 || pixels > 64 || elapsedNS/stepNS >= uint64(pixels*3) {
+		return nil, 0, false
+	}
+	step = int(elapsedNS / stepNS)
+	frame = make([]capsulad.RGB, pixels)
+	switch step % 3 {
+	case 0:
+		frame[step/3].R = 255
+	case 1:
+		frame[step/3].G = 255
+	case 2:
+		frame[step/3].B = 255
+	}
+	return frame, step, true
+}
+
+// TouchRing maps normalized panel coordinates to a white direction marker.
+// Centre illuminates the whole ring; pixel zero is north, clockwise thereafter.
+func TouchRing(pixels int, x, y float64) []capsulad.RGB {
+	if pixels <= 0 || math.IsNaN(x) || math.IsNaN(y) || x < 0 || x > 1 || y < 0 || y > 1 {
+		return nil
+	}
+	frame := make([]capsulad.RGB, pixels)
+	dx, dy := x-0.5, y-0.5
+	if math.Abs(dx) <= 0.2 && math.Abs(dy) <= 0.2 {
+		for i := range frame {
+			frame[i] = capsulad.RGB{R: 255, G: 255, B: 255}
+		}
+		return frame
+	}
+	index := 0
+	if math.Abs(dx) > math.Abs(dy) {
+		if dx > 0 {
+			index = pixels / 4
+		} else {
+			index = 3 * pixels / 4
+		}
+	} else if dy > 0 {
+		index = pixels / 2
+	}
+	frame[index] = capsulad.RGB{R: 255, G: 255, B: 255}
+	return frame
+}
+
 // RedFlash renders the failure blink. The whole ring is red for one half of
 // each 500 ms period and dark for the other half.
 func RedFlash(pixels int, elapsedNS uint64) []capsulad.RGB {
