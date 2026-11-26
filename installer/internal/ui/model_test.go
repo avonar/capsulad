@@ -1,43 +1,127 @@
 package ui
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
+	"capsulad/installer/internal/release"
 )
 
-func TestNavigationAndDisabledCapsula(t *testing.T) {
+func TestFatCapsulaSelectionRouteAndMiniFirmware(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 
-	// The original Capsula is refused with a reason, not silently skipped.
 	m.firstIx = 2
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenDevice {
-		t.Fatalf("Capsula should stay on the device screen, got %v", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	if !strings.Contains(m.status, "not supported") {
-		t.Fatalf("status = %q", m.status)
+	firmwareView := m.View()
+	if !strings.Contains(firmwareView, m.cat.firmwareStock) || strings.Contains(firmwareView, m.cat.firmwareAlpine) {
+		t.Fatalf("Fat firmware choices must be stock-only: %q", firmwareView)
+	}
+	if !strings.Contains(firmwareView, "microphone") || !strings.Contains(firmwareView, "ring") {
+		t.Fatalf("Fat limitations must be shown before install: %q", firmwareView)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 0 {
+		t.Fatalf("Fat firmware cursor = %d, want stock only", m.firmwareIx)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
+		t.Fatalf("Fat firmware selection: screen=%v firmware=%v", m.screen, m.firmware)
+	}
+	if !strings.Contains(m.View(), "<address>:5555") {
+		t.Fatal("Fat Capsula should use the stock ADB address path")
 	}
 
+	m.setLanguage(langRU)
+	if !strings.Contains(m.View(), "Адрес устройства") {
+		t.Fatal("Russian address translation was not applied")
+	}
+	m.screen = screenDevice
+	m.firstIx = 2
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("Russian Fat Capsula route: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	}
+	if !strings.Contains(m.View(), "Известные ограничения") || !strings.Contains(m.View(), "микрофона") {
+		t.Fatalf("Russian Fat limitations are missing: %q", m.View())
+	}
+	m.screen = screenDevice
 	m.firstIx = 3
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware {
-		t.Fatalf("screen = %v, want firmware", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || m.fatCapsula {
+		t.Fatalf("select Mini: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	m.firmwareIx = 1
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress {
-		t.Fatalf("screen = %v, want address", m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 1 {
+		t.Fatalf("Mini firmware cursor = %d, want Alpine option", m.firmwareIx)
 	}
-	if m.firmware != device.FirmwareAlpine {
-		t.Fatalf("firmware = %v", m.firmware)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareAlpine {
+		t.Fatalf("Mini Alpine route: screen=%v firmware=%v", m.screen, m.firmware)
 	}
 }
+
+func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
+	m := newModel(Options{ConfigDir: t.TempDir()})
+	m.width, m.height = 100, 40
+	m.firstIx = 2
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
+		t.Fatalf("select Fat stock: screen=%v firmware=%v", m.screen, m.firmware)
+	}
+	inst, err := install.New(noopDevice{}, nil, device.PlatformFatCapsulaStock, m.opts.ConfigDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := install.SpaceCheck{AvailableBytes: 1 << 30, RequiredBytes: 8 << 20, OK: true}
+	if _, _ = m.Update(opDoneMsg{
+		kind: opPrepare, inst: inst, space: &space,
+		det:      device.Detection{Platform: device.PlatformFatCapsulaStock, Arch: "aarch64"},
+		auth:     install.AuthState{Configured: false, Known: true},
+		host:     "capsula-fat",
+		identity: device.Identity{Serial: "FAT12345", Hostname: "capsula-fat"},
+	}); m.screen != screenConfirm {
+		t.Fatalf("prepare -> %v, want options", m.screen)
+	}
+	m.formIx = len(m.formRows()) - 1
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
+		t.Fatalf("continue -> %v, want installation summary", m.screen)
+	}
+	view := m.View()
+	if !strings.Contains(view, "Fat Capsula") || !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
+		t.Fatalf("Fat limitations missing before install: %q", view)
+	}
+}
+func TestFatCapsulaRequiresARealReleaseBundle(t *testing.T) {
+	manifest := &release.Manifest{
+		Firmwares: map[string]release.Platform{
+			"rockchip-stock": {},
+		},
+	}
+	if err := requireFatCapsulaBundle(true, manifest); err == nil {
+		t.Fatal("Fat Capsula must not proceed when the selected release has no bundle")
+	}
+	manifest.Firmwares[string(device.PlatformFatCapsulaStock)] = release.Platform{}
+	if err := requireFatCapsulaBundle(true, manifest); err != nil {
+		t.Fatalf("Fat Capsula bundle in manifest rejected: %v", err)
+	}
+	if err := requireFatCapsulaBundle(false, manifest); err != nil {
+		t.Fatalf("Mini route should not require a Fat Capsula bundle: %v", err)
+	}
+}
+
 
 func TestCustomPasswordEditing(t *testing.T) {
 	m := newModel(Options{})
@@ -116,6 +200,203 @@ func (noopDevice) Push(context.Context, string, string) error { return nil }
 func (noopDevice) Addr() string                               { return "192.168.1.20:5555" }
 func (noopDevice) Kind() string                               { return "adb" }
 func (noopDevice) Close() error                               { return nil }
+
+// blockingReviewDevice prevents deployment from advancing beyond its first
+// identity read, without contacting or modifying a device.
+type blockingReviewDevice struct {
+	noopDevice
+	started chan struct{}
+	once    sync.Once
+}
+
+func (d *blockingReviewDevice) Run(ctx context.Context, _ device.Command) (device.Result, error) {
+	d.once.Do(func() { close(d.started) })
+	<-ctx.Done()
+	return device.Result{}, ctx.Err()
+}
+
+type reviewObservation struct {
+	screen screen
+	view   string
+}
+
+// observeReviewModel runs the real model in Bubble Tea's event loop while
+// recording what the user can see after each key.
+type observeReviewModel struct {
+	model *model
+	keys  chan reviewObservation
+}
+
+func (o *observeReviewModel) Init() tea.Cmd { return o.model.Init() }
+func (o *observeReviewModel) View() string { return o.model.View() }
+func (o *observeReviewModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := o.model.Update(msg)
+	if _, ok := msg.(tea.KeyMsg); ok {
+		o.keys <- reviewObservation{o.model.screen, o.model.View()}
+	}
+	return o, cmd
+}
+
+func TestKeepPasswordReviewRemainsResponsive(t *testing.T) {
+	for _, stopKey := range []tea.KeyType{tea.KeyEsc, tea.KeyCtrlC} {
+		t.Run(tea.KeyMsg{Type: stopKey}.String(), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			programCtx, cancelProgram := context.WithCancel(context.Background())
+			defer cancel()
+			defer cancelProgram()
+			dev := &blockingReviewDevice{started: make(chan struct{})}
+			inst, err := install.New(dev, nil, device.PlatformRockchipStock, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := newModel(Options{})
+			m.ctx, m.cancel = ctx, cancel
+			m.width, m.height = 100, 40
+			m.inst = inst
+			m.det = device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"}
+			m.authState = install.AuthState{Configured: true, Known: true}
+			m.passMode = passKeep
+			m.screen = screenConfirm
+			m.formIx = m.formRowIndex(rowContinue)
+			observed := &observeReviewModel{model: m, keys: make(chan reviewObservation, 4)}
+			p := tea.NewProgram(observed, tea.WithContext(programCtx), tea.WithInput(nil), tea.WithOutput(io.Discard))
+			m.prog = p
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				_, runErr = p.Run()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				cancelProgram()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Error("installer program did not exit during cleanup")
+				}
+			})
+
+			press := func(key tea.KeyType) reviewObservation {
+				t.Helper()
+				go p.Send(tea.KeyMsg{Type: key})
+				select {
+				case got := <-observed.keys:
+					return got
+				case <-time.After(2 * time.Second):
+					t.Fatal("installer stopped responding to keyboard input")
+					return reviewObservation{}
+				}
+			}
+			if got := press(tea.KeyEnter); got.screen != screenReview || !strings.Contains(got.view, "Install capsulad") {
+				t.Fatalf("continue did not show installation review: %+v", got)
+			}
+			select {
+			case <-dev.started:
+				t.Fatal("device accessed before installation was confirmed")
+			default:
+			}
+			if got := press(tea.KeyEsc); got.screen != screenConfirm {
+				t.Fatalf("escape from review returned to %v", got.screen)
+			}
+			if got := press(tea.KeyEnter); got.screen != screenReview {
+				t.Fatalf("return to review: screen %v", got.screen)
+			}
+			if got := press(tea.KeyEnter); got.screen != screenWorking || !strings.Contains(got.view, m.cat.opDeploy) {
+				t.Fatalf("install did not show deployment progress: %+v", got)
+			}
+			select {
+			case <-dev.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("deployment did not reach the identity check")
+			}
+			if got := press(stopKey); got.screen != screenAbort {
+				t.Fatalf("stop key did not open stop dialog: screen %v", got.screen)
+			}
+			press(tea.KeyCtrlC)
+			select {
+			case <-done:
+				if runErr != nil {
+					t.Fatalf("installer program exited: %v", runErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("installer program did not quit after confirming stop")
+			}
+		})
+	}
+}
+
+type uiReleaseProvider struct {
+	bundle release.Artifact
+}
+
+func (p *uiReleaseProvider) Version() string { return "test" }
+func (p *uiReleaseProvider) Bundle(context.Context, string) (release.Artifact, error) {
+	return p.bundle, nil
+}
+func (p *uiReleaseProvider) App(context.Context, string, string) (release.Artifact, error) {
+	return release.Artifact{}, errors.New("unexpected app fetch")
+}
+func (p *uiReleaseProvider) Apps(string) ([]release.AppRef, error) { return nil, nil }
+
+type stockPreflightDevice struct{ noopDevice }
+
+func (stockPreflightDevice) Run(_ context.Context, cmd device.Command) (device.Result, error) {
+	if len(cmd.Args) > 0 && cmd.Args[0] == "df" {
+		return device.Result{Stdout: []byte("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/data 1000000 100 900000 1% /data\n")}, nil
+	}
+	return device.Result{}, nil
+}
+
+func TestMissingOptionalAppsManifestFallsBackToCoreProviderForStockPreflight(t *testing.T) {
+	bundlePath := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	file, err := os.Create(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(file)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "capsulad", Typeflag: tar.TypeReg, Mode: 0o755, Size: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("daemon")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	core := &uiReleaseProvider{bundle: release.Artifact{Path: bundlePath}}
+	appsErr := errors.New("optional app manifest unavailable")
+	provider, err := selectAppProvider(core, nil, appsErr, false)
+	if err != nil {
+		t.Fatalf("optional app manifest error: %v", err)
+	}
+	if provider != core {
+		t.Fatal("missing optional app manifest should retain the core provider")
+	}
+	if got, err := selectAppProvider(core, nil, appsErr, true); err != appsErr || got != nil {
+		t.Fatalf("explicit app channel error = (%v, %v), want (nil, original error)", got, err)
+	}
+
+	inst, err := install.New(stockPreflightDevice{}, provider, device.PlatformRockchipStock, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	space, err := inst.PreflightStock(context.Background())
+	if err != nil {
+		t.Fatalf("stock preflight with core provider fallback: %v", err)
+	}
+	if !space.OK || space.StagedDaemon != 6 {
+		t.Fatalf("stock preflight = %+v", space)
+	}
+}
 
 func TestOpDoneTransitions(t *testing.T) {
 	m := newModel(Options{ConfigDir: t.TempDir()})
@@ -659,5 +940,140 @@ func TestManualSSIDRejectsUnsafeValue(t *testing.T) {
 	}
 	if !strings.Contains(m.status, "starts with") {
 		t.Fatalf("status = %q", m.status)
+	}
+}
+
+func TestUSBDiscoveryOnlyAutoSelectsOneAuthorizedDevice(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.usbTransport = true
+	m.screen = screenWorking
+	m.usbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+		{Serial: "usb-two", State: device.ADBConnected, USB: true},
+	}
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: m.usbDevices})
+	if m.screen != screenUSB || m.usbSerial != "" {
+		t.Fatalf("multiple devices selected silently: screen=%v serial=%q", m.screen, m.usbSerial)
+	}
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+		{Serial: "usb-two", State: device.ADBUnauthorized, USB: true},
+	}})
+	if m.screen != screenUSB || m.usbSerial != "" {
+		t.Fatalf("authorized and unauthorized devices require chooser: screen=%v serial=%q", m.screen, m.usbSerial)
+	}
+
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true},
+	}})
+	if m.usbSerial != "usb-one" || m.op != opPrepare {
+		t.Fatalf("single eligible device = serial %q, op %v", m.usbSerial, m.op)
+	}
+}
+
+func TestUSBWiFiSummaryKeepsDeviceLocalCLIEndpoint(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.usbTransport = true
+	m.usbSerial = "usb-one"
+	m.inst = &install.Installer{WebURL: "https://127.0.0.1:8443", CertificateNames: []string{"capsula.local"}}
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{kind: opWiFiConnect, wifi: install.WiFi{
+		State: "connected", SSID: "Home", IPAddress: "192.168.2.4",
+	}})
+	m.screen = screenSummary
+	if m.inst.WebURL != "https://127.0.0.1:8443" {
+		t.Fatalf("device CLI endpoint changed: %q", m.inst.WebURL)
+	}
+	summary := m.viewSummary(100)
+	if !strings.Contains(summary, "https://capsula.local:8443") || strings.Contains(summary, "https://192.168.2.4:8443") || strings.Contains(summary, "https://usb-one") {
+		t.Fatalf("USB Wi-Fi summary = %q", summary)
+	}
+	m.inst.CertificateNames = []string{"192.168.2.4"}
+	if !strings.Contains(m.viewSummary(100), "https://192.168.2.4:8443") {
+		t.Fatal("matching certificate IP SAN not displayed")
+	}
+	m.inst.CertificateNames = []string{"192.168.2.99"}
+	if strings.Contains(m.viewSummary(100), "https://192.168.2.99:8443") {
+		t.Fatal("stale certificate IP must not be advertised")
+	}
+	m.inst.CertificateNames = nil // loopback-only certificate has no network SANs
+	summary = m.viewSummary(100)
+	if !strings.Contains(summary, m.cat.usbNoWebAddress) || strings.Contains(summary, "https://localhost") {
+		t.Fatalf("loopback-only certificate summary = %q", summary)
+	}
+	m.wifi = install.WiFi{}
+	summary = m.viewSummary(100)
+	if !strings.Contains(summary, m.cat.usbNoWebAddress) || strings.Contains(summary, "https://127.0.0.1:8443") {
+		t.Fatalf("USB-only summary = %q", summary)
+	}
+}
+
+func TestUSBDiscoveryErrorCanRetryOrReturnToTransport(t *testing.T) {
+	m := newModel(Options{})
+	m.showError(opDoneMsg{kind: opDiscoverUSB, err: errors.New("adb unavailable")})
+	actions := m.errorActions()
+	if len(actions) < 3 || actions[0].key != "r" || actions[len(actions)-1].key != "q" {
+		t.Fatalf("USB discovery recovery actions = %#v", actions)
+	}
+	if !m.errCanBack || m.backScreen != screenAddress {
+		t.Fatal("discovery error cannot return to transport selection")
+	}
+	m.runErrAction("b")
+	if m.screen != screenAddress {
+		t.Fatalf("back went to screen %v", m.screen)
+	}
+}
+
+func TestUSBReplacementAfterPreparationStopsBeforeWrites(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "calls")
+	replaced := filepath.Join(dir, "replaced")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "-t 41 get-state") if [ -e "$ADB_REPLACED" ]; then echo 'device not found' >&2; exit 1; fi; echo device ;;
+  "-s same get-state") echo device ;;
+  *) echo unexpected >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	t.Setenv("ADB_REPLACED", replaced)
+	adb, err := device.NewUSBADB(adbPath, "same").BindUSBTransport("41")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := install.New(adb, nil, device.PlatformRockchipStock, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replaced, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(Options{})
+	m.ctx = context.Background()
+	m.inst = inst
+	msg := m.deployCmd()().(opDoneMsg)
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "rediscover") {
+		t.Fatalf("expected actionable reprepare error, got %v", msg.err)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if line != "-t 41 get-state" {
+			t.Fatalf("unexpected command after replacement: %s", calls)
+		}
 	}
 }

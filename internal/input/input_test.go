@@ -94,7 +94,7 @@ func TestSystemControlsInPartialAndFullCapture(t *testing.T) {
 	}
 	select {
 	case ev := <-sub.C:
-		if ev.Key == nil || ev.Key.Key != "volume_up" {
+		if ev.Key == nil || ev.Key.Key != "right" {
 			t.Fatalf("unexpected full-capture event: %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -515,7 +515,7 @@ func TestFullCaptureForwardsControlsWithoutDismissal(t *testing.T) {
 		t.Fatalf("full capture did not receive the primary press: %+v", ev)
 	}
 	pressKey(m, "play_pause", true)
-	if ev := nextEvent(t, sub); ev.Key == nil || ev.Key.Key != "play_pause" {
+	if ev := nextEvent(t, sub); ev.Key == nil || ev.Key.Key != "down" {
 		t.Fatalf("full capture did not receive the talk key: %+v", ev)
 	}
 	if got := dismissed.Load(); got != 0 {

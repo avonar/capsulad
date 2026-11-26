@@ -279,11 +279,7 @@ func (c *builtinClock) start() {
 
 	// Open the internal streams outside lifecycle/settings locks. A slow
 	// daemon endpoint must not block Launch/Stop, RPCs or settings updates.
-	var pres *appPresentation
-	var openErr error
-	if c.segmentID != "" {
-		pres, openErr = client.OpenPresentation(ctx, c.segmentID)
-	}
+	pres, openErr := client.OpenPresentation(ctx, c.segmentID)
 	format, formatErr := client.PlaybackFormat(ctx)
 
 	c.mu.Lock()
@@ -974,7 +970,7 @@ func (c *builtinClock) publishAlert(display clockDisplay, active bool, gen uint6
 		return
 	}
 
-	if segment == nil && c.segmentID != "" {
+	if segment == nil {
 		p, err := client.OpenPresentation(ctx, c.segmentID)
 		if err != nil {
 			c.logAlertFailure("alert segment presentation", err)
@@ -999,7 +995,7 @@ func (c *builtinClock) publishAlert(display clockDisplay, active bool, gen uint6
 	if segment != nil && segmentChanged {
 		if err := segment.UpdateFrame(segmentPresentationFrame(display.cells[:], display.colon)); err != nil {
 			c.logAlertFailure("alert segment", err)
-		} else if c.segmentID != "" {
+		} else {
 			c.mu.Lock()
 			c.alertSig[c.segmentID] = display
 			c.mu.Unlock()

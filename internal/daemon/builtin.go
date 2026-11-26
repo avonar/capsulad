@@ -58,8 +58,9 @@ func newBuiltins(d *Daemon) *builtinProviders {
 	if out.clock != nil {
 		d.RegisterAppSettingsValidator(clockAppID, validateClockSettings)
 		app := out.clock
+		manifest := clockManifest()
 		if err := d.RegisterSystemApp(SystemApp{
-			Manifest:       clockManifest(),
+			Manifest:       manifest,
 			FrameworkOwned: true,
 			Interfaces:     []registry.Interface{clockInterface()},
 			Start:          app.start,

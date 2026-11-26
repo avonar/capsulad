@@ -39,10 +39,14 @@ func TestPlatformProtoMapsAmlogic(t *testing.T) {
 		{backend.PlatformRockchipStock, frameworkv1.TargetPlatform_CAPSULA_MINI_ROCKCHIP_STOCK},
 		{backend.PlatformAmlogicStock, frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_STOCK},
 		{backend.PlatformAmlogicAlpine, frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_ALPINE},
+		{backend.PlatformFatCapsulaStock, frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK},
 	} {
 		d := &Daemon{dev: fixedPlatformBackend{platform: tc.platform}}
 		if got := d.platformProto(); got != tc.want {
 			t.Fatalf("platformProto(%s) = %s, want %s", tc.platform, got, tc.want)
+		}
+		if tc.want == frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK && tc.want.String() != "FAT_CAPSULA_STOCK" {
+			t.Fatalf("enum string = %q", tc.want.String())
 		}
 	}
 }

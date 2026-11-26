@@ -1,11 +1,10 @@
 # Fat Capsula lights: durable hardware evidence
 
-Scope: evidence collected for future Fat Capsula support. This is a docs-only evidence record;
-no runtime, profile, or API changes are made here. Commands were run read-only against an
-authorized USB serial (referred to below as `$FAT_ADB_SERIAL`); the ADB-reported `Nexus_4`/`occam`/
-`mako` alias is not trusted and is contradicted by the device itself. Evidence was gathered via
-the authorized USB serial. A network ADB endpoint was present and was reconnected after the USB
-device dropped; no device reads were intentionally performed against it.
+Scope: stock-state probe evidence and subsequent operator observations on one Capsule-14.
+The original probes were read-only against an authorized USB serial (referred to below as
+`$FAT_ADB_SERIAL`); the ADB-reported `Nexus_4`/`occam`/`mako` alias is not trusted.
+A network ADB endpoint was present and was reconnected after the USB device dropped; no
+device reads were intentionally performed against it.
 
 Proof levels used below: `probe` (kernel/device state), `vendor` (stock vendor payload or FD),
 `inference` (backend/reuse reasoning), `unverified` (not yet measured).
@@ -21,6 +20,16 @@ Proof levels used below: `probe` (kernel/device state), `vendor` (stock vendor p
 - Visually matching LED ring.
 - Separate RGB top indicator.
 
+Subsequent operator calibration identified `led1`–`led36` as twelve clockwise ring pixels,
+each consecutive triplet ordered green, red, blue. The physical LED centers are offset exactly
+15° clockwise from 12:00: pixel 0 is at 12:30, and 12:00 lies between pixels 11 and 0
+(channels 7–9 and 10–12). Pixel 0 is channels 10–12 and subsequent pixels advance clockwise,
+wrapping after 34–36 to 1–3. The separate indicator has `led37` = green, `led38` = red
+and `led39` = blue. The ring driver writes only channels 1–36; there is no runtime/app
+output contract or inferred mute indication for the separate indicator. These are physical
+observations, not photometric measurements or proof of framework driver output. The same
+mapping is assumed for hardware-matched Capsule-15, but has not been device-verified there.
+
 ## Stock-state / kernel / proc / config evidence (probe)
 
 ### LED controllers (device tree)
@@ -29,8 +38,8 @@ Proof levels used below: `probe` (kernel/device state), `vendor` (stock vendor p
 
 | Node | Compatible | Address | Children | Role (inference) |
 |---|---|---|---|---|
-| `led-controller@3c` | `issi,is31fl3236` | `0x3c` | `led@1` .. `led@36` (36 channels) | Candidate ring: 12/13-entry stock frames; channel grouping unverified |
-| `led-controller@45` | `awinic,aw2013` | `0x45` | `led@37` .. `led@39` (3 channels) | Candidate top indicator; ABI/channel order unverified |
+| `led-controller@3c` | `issi,is31fl3236` | `0x3c` | `led@1` .. `led@36` (36 channels) | Ring: twelve G/R/B triplets (operator observation) |
+| `led-controller@45` | `awinic,aw2013` | `0x45` | `led@37` .. `led@39` (3 channels) | Separate G/R/B indicator (operator observation) |
 
 `/proc/device-tree/spi@ff120000` is `status = disabled`; there is no WS2812B SPI chain and no
 `/dev/topleds` node on this unit. This is a real platform difference from Capsula Mini, which
@@ -54,7 +63,7 @@ adb -s "$FAT_ADB_SERIAL" shell 'tr "\0" " " < /proc/device-tree/i2c@ff060000/led
   `max_brightness=255`, observed `trigger=default-on`, `brightness=190` (sample).
 
 This matches the two DT controllers: `is31fl32xx` binds `2-003c`; `aw2013_led` binds `2-0045`.
-Both expose standard LED class devices. The physical roles of those channels are not verified.
+Their physical roles were established separately by the operator observations above.
 
 Reproducible probe:
 
@@ -84,9 +93,8 @@ The active stock writers for these channels were not established. Resolve owners
 frames; do not perform concurrent stock and framework writes. LED class availability alone does not
 prove that writes succeed.
 
-Treat the ring and top indicator as separate candidate surfaces. Start with the public LED class
-interface for both controllers. Consider the private AW2013 ioctl only if the public path cannot
-meet confirmed requirements. Do not assume a shared frame, channel map, or writer.
+Treat the ring and top indicator as separate surfaces. The ring uses the public LED class
+interface; the private AW2013 ioctl ABI remains unverified and no top output is exposed.
 
 Reproducible probes:
 
@@ -140,43 +148,73 @@ PY
 rm -rf "$tmp"
 ```
 
+### Volume animation recovered from public stock firmware (static analysis)
 
-## Backend inferences (not device proof)
+The public [Capsule-14 44.90 OTA](https://vcfw.vkcdn.ru/Capsule-14/44.90)
+has SHA-256 `b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26`.
+Its embedded `usr/bin/voice-agent` has SHA-256
+`566e30bd0059428d5f46d6134ab538ea862f2b993ff525e8499b1304f8434209`.
+`volume.json` and `volume_night.json` contain 360 frames at 16.6 ms intervals;
+each frame has 13 RGB colors. `volume_mute.json` contains 51 frames. The day
+palette moves from teal through green to orange; the night palette is purple.
+Stock `FUN_0036b480` selects `floor(359 * percent / 100)` and routes zero to
+the mute animation. The 13th color is not intrinsically the top indicator:
+the channel table at `0xb06270` maps asset entry 8 to the separate AW2013
+channels. Its remaining entry-to-logical-pixel mapping is 0–7 → 1–8,
+9–12 → 10, 11, 0, 9, when combined with the operator's physical calibration.
+In particular entry 12 targets channels 1–3, while entry 11 targets channels
+10–12; the final table triplet is in channel order 1, 2, 3 rather than
+the usual red/green swap. In stock day frame 3 (1%), entry 0 is the
+strongest (`00/46/3c`); entry 12 is a dimmer companion (`00/13/10`).
+Across later frames the leading fill advances through entries 1–11, including
+entry 8, while entry 12 tracks entry 0. The operator observed the prior
+framework mapping light channels 1–3 at low volume rather than 12:30. This
+is separate physical feedback, not an optical capture of the stock effect.
 
-1. **No Mini ring path.** The 36 IS31FL3236 channels are a ring candidate; the three AW2013
-   channels are a top-indicator candidate. No Mini WS2812B interface is exposed.
-2. **Keep geometry unverified.** Stock files encode 12- and 13-entry frames; neither proves a
-   pixel count or the role of the thirteenth entry. Keep the existing dimension-driven RingFrame
-   contract.
-3. **No segment display.** No digit assets and no 30-channel IS31FL3236 segment controller;
-   the `display.segment.front` surface from Mini is not applicable. A Fat Capsula backend should
-   not instantiate the segment display app or colon handling.
-4. **Top indicator is a candidate separate surface.** The AW2013 at `0x45` provides 3 channels
-   and exposes `/dev/led_multi_ctrl`. It is a plausible RGB top indicator, but its animation ABI
-   and channel order are unverified.
-5. **Public LED class on both controllers.** Both arrays are exposed as public LED class
-   devices. Prefer that path; a new channel map is still required before rendering.
+For framework ring progress, entries 0–11 therefore map in order to calibrated
+logical pixels 0–11 and entry 12 is omitted as the wrap companion. This
+deliberately differs from the stock physical table: entry 8 contributes to
+the ring instead of the separate indicator, which the framework does not
+drive. The global hardware map is unchanged. The corrected effect still
+needs a device check; this is not literal stock channel parity.
+
+The stock default volume-in, still and fade-out settings are 330, 270 and
+730 ms respectively; the animated path, night-mode selection and overlap
+behavior have not been measured on hardware. The framework loads the installed
+day and mute assets once, without bundling vendor files, and omits the separate
+top indicator. Missing or malformed stock assets do not provide a Fat volume
+ring. Output arbitration uses a framework system capture, not concurrent writes
+alongside the vendor process.
+
+
+## Backend considerations
+
+1. **No Mini ring path.** Use the observed Fat-specific mapping above, not the Mini
+   WS2812B interface or channel map.
+2. **No segment display.** The `display.segment.front` surface from Mini is not applicable.
+3. **Separate indicator.** The AW2013 exposes three LED class channels; its private ioctl ABI
+   and the vendor's use of a possible thirteenth animation entry remain unverified.
+4. **Public LED class on both controllers.** Both arrays are exposed as public LED class
+   devices. Output ownership must be resolved before writing.
 
 ## Unverified electrical / optical behavior
 
-- Whether the 36 IS31FL3236 channels are grouped as 12 RGB pixels and, if so, the
-  channel-to-pixel and R/G/B order.
-- Physical ring order and zero pixel location (top?).
+- The Capsule-14 operator tested the ring channels and layout; no calibrated optical
+  measurement of framework output was recorded.
 - Gamma/color curve of the IS31FL3236 path; vendor frames are 8-bit hex colors, but no
   photometric or electrical measurement was taken.
 - Whether `/dev/led_multi_ctrl` on AW2013 accepts the same ioctl constants as Mini's
   `LEDS_MULTI_CTRL_IOCTL_GET_COUNT` / `LEDS_MULTI_CTRL_IOCTL_MULTI_SET`, and its reported
   count (expected 3).
-- Top indicator channel order and color wiring.
+- The AW2013 private ioctl ABI and vendor animation mapping.
 - LED class trigger state after vendor boot animation; `S59disable_led_animation.sh` behavior
   on this unit was not exercised.
 - Any optical output was not measured (no photometer, no camera capture in this evidence).
 
 ## Open gates
 
-1. **Ring channel map.** Needs a Fat Capsula-specific calibration equivalent to Mini's
-   `cmd/ledmap`, or static recovery from the vendor binary, before any ring rendering.
-   Do not reuse Mini's `multiCtrlChannelMap` or WS2812B ring map.
+1. **Ring output.** Verify the observed channel mapping through the deployed framework driver;
+   do not reuse Mini's `multiCtrlChannelMap` or WS2812B ring map.
 2. **Top indicator ABI.** Confirm whether the AW2013 misc device uses the same ioctl numbers
    and record layout as Mini, or a different ABI. Static inspection of
    `/usr/bin/voice-agent` or driver source is preferred; opening the device is not required
@@ -196,24 +234,13 @@ rm -rf "$tmp"
 - **Do not** reuse Mini's 30-channel IS31FL3236 segment map (`multiCtrlChannelMap`,
   colon channels 15/16, four 7-segment digits) or segment display surface.
 - **Do not** assume Mini's ring channel map applies to the visually similar ring.
-- **Prefer public Linux LED class first** for both arrays. Consider a private AW2013 ABI only
-  if the public path cannot deliver confirmed requirements; the ABI is not a hard gate if the
-  public path suffices.
-- **Can reuse conceptually:** the LED class sysfs pattern (`/sys/class/leds/ledN`, `brightness`,
-  `trigger=none` claim) and profile-driven geometry/config, with ring pixel count derived from
-  verified dimensions rather than assumed.
-- **Can reuse:** the dimension-driven `RingFrame`/ring rendering contract and gamma application,
-  once a verified Fat Capsula channel map exists. Gamma is unknown for this unit.
-- **Public interface:** keep any Fat Capsula backend behind the existing backend interface;
-  expose only the same ring frame/brightness surfaces already used by Mini/Amlogic. Add a
-  Fat Capsula profile only after channel-map verification; until then report LED support as
-  `PARTIAL`/`UNVERIFIED`, mirroring Mini's unvalidated vendor paths.
+- **Prefer public Linux LED class** for both arrays. Consider a private AW2013 ABI only
+  if the public path cannot deliver confirmed requirements.
+- **Can reuse:** the dimension-driven `RingFrame`/ring rendering contract. Gamma is unknown
+  for this unit; operator observations do not establish driver or optical performance.
 - **Evidence hygiene:** preserve the separation between user observations, stock-state probe
   evidence, backend inferences, and unverified electrical/optical behavior in future updates.
 
-All probes above are read-only: device tree, sysfs, procfs, `/dev` metadata, process FD
-symlinks, and vendor asset files. No LED/GPIO writes, no char device opens, no process
-signals, no settings changes, and no audio capture were performed. Device evidence was gathered
-via the authorized USB serial `$FAT_ADB_SERIAL`; a network ADB endpoint was present and was
-reconnected after the USB device dropped, but no device reads were intentionally performed
-against it. No hardware writes or disruption were authorized or performed.
+The original probes above were read-only: device tree, sysfs, procfs, `/dev` metadata, process
+FD symlinks, and vendor asset files. No audio capture was performed during those probes.
+The later operator observations are separate physical evidence, not proof of framework output.

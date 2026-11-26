@@ -4,6 +4,60 @@ The physical-speaker contract of Capsula Mini: clock/timers/alarms, input, assis
 mute/volume/brightness, ring ownership, Bluetooth feedback, and app start/stop. It binds every layer
 from routing to driver submission; acoustics and photons are separate, explicitly marked gates.
 
+## Fat Capsula notes
+
+Fat Capsula has no segment display or built-in Clock; the built-in timers, alarms and
+stopwatch are not available. It has no `/dev/topleds` and no known software-controlled
+microphone GPIO gate. Capsule-14 operator observations establish EV_SW bit 4 = 0 muted
+and 1 unmuted, a clockwise G/R/B ring and the
+touch transform `x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
+combines with the independent software preference. These mappings are assumed on
+hardware-matched Capsule-15, not verified there; its radio/boot behavior is also unverified.
+The switch silences the stock `speex` capture path on Capsule-14; see
+[verification](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+An electrical cutoff remains unverified. The verification record separates operator testing
+from host evidence.
+Fat microphone mute uses a normal framework ring capture: four steady red pixels
+at 4:30, 5:30, 6:30 and 7:30 (logical indices 4–7), without a fade on
+appearance or release. Its configured immediate, delayed or until-unmute lifetime
+still applies; another capture may obscure it, and release restores the selected
+baseline. Mini keeps its existing three-pixel faded indication. Effective mute
+is the OR of the physical switch and software preference. Each subsequent
+effective-state edge plays the corresponding mute/unmute cue through normal
+framework playback, not preference writes that leave the effective state
+unchanged. Startup and the first resolution of an initially unknown physical
+switch are silent; unknown or disconnected switch state fails closed.
+On Fat, touch volume feedback uses a transient framework ring capture when the stock image
+retains `/usr/share/voice-agent/led/volume.json` and `volume_mute.json`; the daemon reads them
+once at startup and does not distribute them. Their absence or invalid format leaves the normal
+segment OSD path in place (Fat has no segment display). The vendor's 360-frame day palette is
+selected by integer volume; zero uses its mute animation. To align progress with
+the calibrated ring, asset entries 0–11 map clockwise from pixel 0 (12:30)
+and the wrap companion entry 12 is omitted. This differs from the stock
+channel table, which directs entry 8 to the separate indicator; the framework
+does not drive that indicator.
+The ring uses the recovered 330 ms fill, 270 ms hold and 730 ms fade defaults; the sole output
+loop samples at the assets' 16.6 ms cadence, subject to hardware write latency. A new step
+preserves the current frame and retargets from it; a repeated level extends the indication.
+That retargeting and fade are framework approximations, not proven stock continuous-adjustment
+behavior. Mute follows the stock JSON timestamps. Optical parity has not been verified.
+Release restores the selected baseline, including when another capture obscures the indication.
+
+On Mini profiles, each physical volume step also captures the available ring
+and displays green clockwise progress from pixel 0, with a proportional leading
+pixel. This framework-generated frame does not require stock assets. The
+segment percentage remains visible at the same time when a segment display is
+available. A zero level shows an empty ring and the segment digit `0`, not a
+microphone-mute cue. Repeated steps refresh both captures for 900 ms after the
+last step; cancellation and expiry restore the selected baselines. Ring
+progress is below other ring captures, so a captured microphone indication
+remains selected. Mini ring progress yields before microphone admission and is
+skipped during admission and while audio input is active, to protect a
+microphone indication supplied by a baseline; segment feedback remains
+available. An unavailable display does not prevent the other from showing
+feedback.
+
+
 ## Interaction contract
 
 - **Idle baseline.** The selected clock/ring provider supplies the baseline. Choosing no provider
@@ -26,9 +80,12 @@ from routing to driver submission; acoustics and photons are separate, explicitl
   application's manifest boot default. The change affects the next daemon start, not the current
   run. Selected providers still start independently; background and built-in apps always start.
 - **Timer.** The nearest running timer appears on the segment display and takes an orange ring
-  capture (RGB 255/96/24). The ring starts full; pixel 0 is at the top, indices increase clockwise,
-  and pixels extinguish in the order 0, N−1, N−2, …, 1. Another application's capture may interrupt
-  it; the countdown resumes when that capture ends. Cancelling releases the countdown.
+  capture (RGB 255/96/24). The ring starts full; pixel 0 is the logical top reference, indices
+  increase clockwise, and pixels extinguish in the order 0, N−1, N−2, …, 1. Physically, on both
+  Mini and Fat, pixel 0 is centered at 12:30 (15° clockwise from 12:00), with 12:00 between
+  pixels 11 and 0; the logical reference does not place a LED center at 12:00. Another
+  application's capture may interrupt it; the countdown resumes when that capture ends.
+  Cancelling releases the countdown.
 - **Timer completion.** 00:00 with a blinking colon, an orange ring pulse, and a jingle that repeats
   until dismissal. Timer and alarm alerts do not silently expire; the clock's blinking digits never
   reset the ring pulse phase.
@@ -88,53 +145,40 @@ from routing to driver submission; acoustics and photons are separate, explicitl
   (0x2c0 or 0x246) instead. A bare volume edge is therefore indistinguishable from a deliberate
   volume tap, so the **centre key is the measured gesture evidence on a single contact**; a
   whole-pad crossing that reports only its two end-stop edges is recognised from their order and
-  timing. The hardware event shape is in [HARDWARE.md](HARDWARE.md#touch-and-keys).
+  timing. **Mini single-edge physical limitation:** on real Mini hardware a physical swipe may be
+  reported as a single indistinguishable key edge pair. The contract does not claim multi-contact
+  swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe, and
+  otherwise the event remains its normal key action. No hardware claim is made beyond the observed
+  reporting contract. The hardware event shape is in [HARDWARE.md](HARDWARE.md#touch-and-keys).
 
-  **No contact is ever deferred.** Every press and release resolves its own action on its own edge,
-  so a lone volume tap has zero added latency and a release stops the volume ramp as before. Three
-  gesture forms are recognised:
-  - *centre gate*: a `center` press followed by a `volume_up`/`volume_down` press → `swipe_right` /
-    `swipe_left`. The panel reports one key at a time, so the usable form is a **centre tap followed
-    by an edge within 700 ms of the centre's release**; a centre that is still held when the edge is
-    pressed needs no press-gap allowance (only the 1500 ms total gesture budget applies). Only that
-    edge is suppressed; the centre keeps its own action, and the gate costs no volume latency because
-    nothing waits for it.
-  - *full-panel crossing*: `volume_down` then `volume_up`, or `volume_up` then `volume_down`, with
-    **no centre between them** and a press-to-press gap of at most 400 ms → `swipe_right` (west →
-    east, next) / `swipe_left` (east → west, previous). The first edge keeps its immediate action;
-    when the second edge resolves the gesture it is suppressed and the leading step is **reverted**
-    to the master level captured immediately before it, through the same canonical volume path. The
-    step is audible only for the length of the crossing, and a slow opposite pair (> 400 ms) or a
-    lone tap is unchanged: two deliberate steps or one step, with no deferral and no revert.
-    A crossing leaves **no volume side effect**: the volume overlay is closed rather than flashed for
-    a level the gesture takes back, and the source's mirrored level never carries the transient step,
-    because the mirror coalescer (450 ms) outlasts the 400 ms crossing window and only the restored
-    level is written.
-  - *chain*: opposite → centre → direction (`W,C,E` right; `E,C,W` left; `S,C,N` up; `N,C,S` down)
-    with each press gap at most 250 ms and at most 1500 ms in total. Only the direction contact is
-    suppressed — because nothing is deferred, the leading opposite edge has **already** produced
-    its own volume step or media toggle by the time the gesture resolves.
+  **Uncaptured Mini:** each key acts on its own edge without waiting for a possible gesture.
+  A centre contact followed by a volume edge, an opposite → centre → direction chain, or
+  a sufficiently close opposite-volume pair can resolve as a swipe. On a full-panel pair
+  the leading volume step has already acted and is reverted when the pair resolves. A lone
+  edge remains its ordinary key action. This inference does not make a single reported
+  physical key pair distinguishable from a tap.
 
-  Everything else is plain keys, immediately: a bare volume edge is one step, opposite edges more
-  than 400 ms apart are two steps, and a vertical pair or a perimeter traversal without the centre
-  keeps its individual actions (the transport key's 700 ms hold still applies). Circles
-  (`circle_cw`/`circle_ccw`, one closed perimeter traversal from any key with each contact beginning
-  while the previous is still down) are recognised **in full capture only**; a partial capture must
-  keep its individual contacts, so the framework never turns a perimeter press into a circle.
-  Recognition is a bounded shadow of at most five contacts: a press more than 250 ms after the
-  previous one (400 ms for the opposite volume edge of a full-panel crossing), or a sixth contact,
-  abandons it and starts fresh — except a volume edge that follows a centre tap, which has the
-  700 ms released window — and nothing is ever replayed. The shadow also carries the pre-step level
-  of a volume contact, so the full-panel revert restores exactly one leading step and is cleared with
-  the sequence. The user's map is authoritative (east volume up, west volume down) and direction is
-  never inverted from a single passive trace. Gesture windows and the 700 ms hold use the kernel
-  event timestamp converted to the daemon clock; only an invalid event older than 5 s falls back to
-  receive time. An abandoned sequence produces no gesture and suppresses nothing, while a recognised
-  gesture suppresses only its completing contact; a standalone volume tap or held ramp still works.
-  Partial capture receives `play_pause`/`center` keys and recognized swipes, with volume and
-  microphone framework-owned; full capture additionally shadow-recognizes circles while forwarding
-  every key, with all system effects suppressed. Raw coordinates are delivered only when the backend
-  advertises them (`coordinates_available=false` on the Mini, `full_panel_available=true`).
+  **Mini partial capture:** app-owned `center` and `play_pause` edges are buffered for bounded
+  gesture resolution. A winning swipe suppresses its buffered constituent edges; otherwise the
+  edges are delivered in order, with a tap for a short standalone centre. Volume and microphone
+  remain framework-owned. This capture buffering does not change uncaptured key latency.
+  **Mini full capture** forwards cardinal and centre key edges immediately and adds inferred
+  gestures, suppressing framework panel effects; it never invents coordinates.
+
+  **Fat capture:** partial capture delays a single tap anywhere before delivering `center` edges
+  and a tap, while a rapid double tap delivers only `play_pause` edges. Directional swipes are
+  exclusive; circular movement controls framework volume rather than delivering a circle.
+  Full capture forwards normalized raw coordinates and the cardinal or centre key fixed at
+  touchdown, with its matching release, and suppresses framework panel effects. The operator
+  tested gestures and the centre radius on Capsule-14; the exact touchdown boundaries are not
+  a cross-revision hardware contract. See [Fat input evidence](hardware/fat-capsula-input.md).
+  **Hardware Test on Fat:** a stationary two-finger chord in full raw capture
+  switches to partial gesture logging after both fingers lift; restarting the
+  app restores full raw mode. In partial mode its press indication tracks
+  physically held contacts through opt-in `WatchInput.observe_contacts`
+  snapshots of contact IDs only; default subscribers are unchanged. The
+  indication releases to black when no contacts remain. Partial-capture circles
+  continue to control framework volume.
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
   previous/next. Priority after alert/turn dismissal and the stopwatch contract: a standard provider
   that is playing, then one that is paused, then a connected Bluetooth source via the public
@@ -208,8 +252,10 @@ from routing to driver submission; acoustics and photons are separate, explicitl
   cannot blank or release a newer owner (a newer indication merely wins selection while the
   introduction remains privately owned and is destroyed by its own release).
   Cues are framework playback streams under the master gain: they never block boot or input
-  handling, and each toggle or step produces exactly one cue. The persisted 0–1 master position
-  is mapped once to an exponential 60 dB taper (linear in dB, so 5% is about -57 dBFS) and is the
+  handling, and each toggle or step produces exactly one cue. On Fat, the persisted 0–1 master
+  position is rounded to an integer percent and mapped through the stock PulseAudio curve,
+  including its percent and PulseAudio-volume quantization and cubic gain. Other platforms use
+  an exponential 60 dB taper (linear in dB, so 5% is about -57 dBFS). The resulting gain is the
   ceiling on every app's contribution, the mixer holds its output below full scale with a soft limiter, and
   the PulseAudio **sink** is pinned at unity at startup and on volume changes, so the sink stage
   cannot rescale framework output. That pin covers the sink (device) volume only: `pacat`'s
@@ -695,6 +741,7 @@ and a documentation-only change needs only the relevant rows.
 |---|---|---|
 | Idle → start | What input starts it? Is there a hold threshold? What immediate feedback tells the user it worked? | Exercise the real handler/API path and observe the first selected/rendered output. |
 | Active/progress | What does each light, glyph and sound mean? Is progress direction/geometry correct? Are volume/brightness and safety controls respected? | Inspect frames/PCM and time-based progress, including static content with changed settings. |
+| Touch panel gesture/input | What hardware evidence exists (discrete key edges vs coordinates)? Is the recognized path distinguishable from a physical limitation? Does level 1 act on its own edge? Does level 2 require complete distinguishable evidence? Can the gesture be claimed without fabricating missing contacts? | Unit tests for edge ordering/windows/mode ownership; device pass only for physical feel and hardware-reporting confirmation. |
 | Active → interrupted | What happens when another capture, activation, settings change or device event arrives? | Prove preemption and correct resumption; an older completion must not modify a newer owner. |
 | Complete → dismiss | Does an alert repeat until its documented stop condition? Which physical action dismisses it? Is the matching release consumed? | Observe repetition, drive dismissal through input, verify it does not also activate another action. |
 | Finish/cancel/error → baseline | Which streams, captures, presentations, timers and conversations must end? What replaces them? | Check resource cleanup plus the next successful backend output; test normal audio drain separately from abort. |

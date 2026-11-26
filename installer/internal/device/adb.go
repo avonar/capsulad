@@ -29,13 +29,15 @@ const (
 type ADB struct {
 	Path     string
 	Address  string
+	USB      bool
 	Timeout  time.Duration
 	Log      func(string, ...any)
 	Interval time.Duration
 	execOut  *bool
+	transportID string
 }
 
-// NewADB returns an ADB transport. An empty path resolves `adb` from PATH.
+// NewADB returns a network ADB transport. An empty path resolves adb from PATH.
 func NewADB(path, addr string) *ADB {
 	if strings.TrimSpace(path) == "" {
 		path = "adb"
@@ -46,9 +48,148 @@ func NewADB(path, addr string) *ADB {
 	return &ADB{Path: path, Address: addr, Timeout: adbDefaultTimeout, Interval: 2 * time.Second}
 }
 
+// NewUSBADB returns a transport pinned to one USB serial. It never runs
+// `adb connect`; all later commands use `adb -s <serial>`.
+func NewUSBADB(path, serial string) *ADB {
+	if strings.TrimSpace(path) == "" {
+		path = "adb"
+	}
+	return &ADB{Path: path, Address: serial, USB: true, Timeout: adbDefaultTimeout, Interval: 2 * time.Second}
+}
+
 func (a *ADB) Addr() string { return a.Address }
 func (a *ADB) Kind() string { return "adb" }
 func (a *ADB) Close() error { return nil }
+
+// ADBDevice is one row from `adb devices -l`.
+type ADBDevice struct {
+	Serial string
+	State  ADBState
+	USB    bool
+	TransportID string
+}
+
+// ListADBDevices reads attached transports without connecting to any device.
+func ListADBDevices(ctx context.Context, path string) ([]ADBDevice, error) {
+	if strings.TrimSpace(path) == "" {
+		path = "adb"
+	}
+	c := exec.CommandContext(ctx, path, "devices", "-l")
+	out, err := c.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("adb devices: %w", err)
+	}
+	return ParseADBDevices(string(out)), nil
+}
+
+// ParseADBDevices retains transport metadata and status but intentionally
+// ignores model/product text: those values can be misleading or duplicated.
+func ParseADBDevices(out string) []ADBDevice {
+	var devices []ADBDevice
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] == "List" || fields[0] == "daemon" {
+			continue
+		}
+		row := ADBDevice{Serial: fields[0]}
+		switch fields[1] {
+		case "device":
+			row.State = ADBConnected
+		case "unauthorized":
+			row.State = ADBUnauthorized
+		case "offline":
+			row.State = ADBOffline
+		default:
+			continue
+		}
+		for _, field := range fields[2:] {
+			if strings.HasPrefix(field, "usb:") {
+				row.USB = true
+			}
+			if strings.HasPrefix(field, "transport_id:") {
+				row.TransportID = strings.TrimPrefix(field, "transport_id:")
+			}
+		}
+		if row.USB {
+			devices = append(devices, row)
+		}
+	}
+	return devices
+}
+
+// BindUSBTransport pins a copy to the ID from the user's USB discovery result.
+// A disconnected transport cannot select a replacement with the same serial.
+func (a *ADB) BindUSBTransport(id string) (*ADB, error) {
+	if !a.USB {
+		return nil, errors.New("cannot bind a non-USB adb transport")
+	}
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil || n == 0 {
+		return nil, fmt.Errorf("USB device %s has no valid adb transport ID; install current Android platform-tools and rediscover the device", a.Address)
+	}
+	bound := *a
+	bound.transportID = id
+	bound.execOut = nil
+	return &bound, nil
+}
+
+// USBTransportBound reports whether preparation is still tied to its original
+// transport; an unbound session needs a fresh discovery and review.
+func (a *ADB) USBTransportBound() bool {
+	return a.USB && a.transportID != ""
+}
+
+// AllowReconnect releases the temporary transport binding after detached launch.
+func (a *ADB) AllowReconnect() {
+	a.transportID = ""
+	a.execOut = nil
+}
+
+func (a *ADB) selectTransport(args []string) []string {
+	if a.transportID != "" && len(args) >= 2 && args[0] == "-s" && args[1] == a.Address {
+		args[0], args[1] = "-t", a.transportID
+	}
+	return args
+}
+
+// ForwardArgs creates a host-side TCP forward for the selected device only.
+func ForwardArgs(serial string, localPort, remotePort int) []string {
+	return []string{"-s", serial, "forward", fmt.Sprintf("tcp:%d", localPort), fmt.Sprintf("tcp:%d", remotePort)}
+}
+
+// RemoveForwardArgs removes one host-side forward on the selected serial.
+func RemoveForwardArgs(serial string, localPort int) []string {
+	return []string{"-s", serial, "forward", "--remove", fmt.Sprintf("tcp:%d", localPort)}
+}
+
+// Forward creates an ephemeral host port forwarded to the daemon on this
+// specific device. The returned port is allocated by adb itself.
+func (a *ADB) Forward(ctx context.Context, remotePort int) (int, error) {
+	if !a.USB {
+		return 0, errors.New("adb forwarding is only used for USB transports")
+	}
+	out, err := a.exec(ctx, ForwardArgs(a.Address, 0, remotePort))
+	if err != nil {
+		return 0, fmt.Errorf("adb forward: %w", err)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("adb forward returned invalid local port")
+	}
+	return port, nil
+}
+
+// RemoveForward releases one local forward, and always targets this serial.
+func (a *ADB) RemoveForward(ctx context.Context, localPort int) error {
+	if !a.USB {
+		return errors.New("adb forwarding is only used for USB transports")
+	}
+	_, err := a.exec(ctx, RemoveForwardArgs(a.Address, localPort))
+	if err != nil {
+		return fmt.Errorf("adb forward cleanup: %w", err)
+	}
+	return nil
+}
 
 // ConnectArgs is the adb command that attaches a network device.
 func ConnectArgs(addr string) []string { return []string{"connect", addr} }
@@ -145,21 +286,22 @@ func ParseStateOutput(out string) ADBState {
 	return ADBUnknown
 }
 
-// Connect attaches the device. An unauthorized device returns ErrUnauthorized
-// immediately: the caller shows the on-device prompt and then calls
-// WaitAuthorized, instead of blocking a screen silently.
+// Connect attaches a network device; USB devices are already attached and are
+// only inspected by their explicit serial.
 func (a *ADB) Connect(ctx context.Context) error {
-	out, err := a.exec(ctx, ConnectArgs(a.Address))
-	if err != nil {
-		return fmt.Errorf("adb connect: %w (is Android platform-tools installed?)", err)
-	}
-	state := ParseConnectOutput(out)
-	a.logf("adb %s: %s", a.Address, firstNonEmptyLine(out))
-	switch state {
-	case ADBUnauthorized:
-		return ErrUnauthorized
-	case ADBFailed:
-		return fmt.Errorf("%w: %s", ErrUnreachable, firstNonEmptyLine(out))
+	if !a.USB {
+		out, err := a.exec(ctx, ConnectArgs(a.Address))
+		if err != nil {
+			return fmt.Errorf("adb connect: %w (is Android platform-tools installed?)", err)
+		}
+		state := ParseConnectOutput(out)
+		a.logf("adb %s: %s", a.Address, firstNonEmptyLine(out))
+		switch state {
+		case ADBUnauthorized:
+			return ErrUnauthorized
+		case ADBFailed:
+			return fmt.Errorf("%w: %s", ErrUnreachable, firstNonEmptyLine(out))
+		}
 	}
 	return a.checkState(ctx)
 }
@@ -183,7 +325,10 @@ func (a *ADB) WaitAuthorized(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w: still unauthorized after waiting; accept the on-device debugging prompt and reach the same network", ctx.Err())
+			if a.USB {
+				return fmt.Errorf("%w: still unauthorized after waiting; accept the on-device USB debugging prompt and keep the cable connected", ctx.Err())
+			}
+			return fmt.Errorf("%w: still unauthorized after waiting; accept the on-device debugging prompt and check that the device remains reachable", ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -325,6 +470,7 @@ func (a *ADB) Push(ctx context.Context, local, remote string) error {
 }
 
 func (a *ADB) exec(ctx context.Context, args []string) (string, error) {
+	args = a.selectTransport(args)
 	cctx, cancel := context.WithTimeout(ctx, a.timeout())
 	defer cancel()
 	out := &limitedBuffer{limit: MaxTextRead}
@@ -346,6 +492,7 @@ func (a *ADB) exec(ctx context.Context, args []string) (string, error) {
 }
 
 func (a *ADB) run(ctx context.Context, args []string, cmd Command) (Result, error) {
+	args = a.selectTransport(args)
 	c := exec.CommandContext(ctx, a.Path, args...)
 	if len(cmd.Stdin) > 0 {
 		c.Stdin = bytes.NewReader(cmd.Stdin)

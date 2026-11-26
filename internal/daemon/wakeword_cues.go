@@ -73,6 +73,82 @@ func (d *Daemon) beginRecordingIndicator() error {
 	return nil
 }
 
+// recordingIndicationActive requires the recording overlay itself, not merely
+// another system-owned indication, to be selected and successfully displayed.
+func (d *Daemon) recordingIndicationActive() bool {
+	return d.recordingIndicationStatus() == indicationReady
+}
+
+func (d *Daemon) recordingIndicationStatus() indicationStatus {
+	d.recIndMu.Lock()
+	capture := d.recCaptureID
+	pres := d.recIndicator
+	d.recIndMu.Unlock()
+	if capture == "" || pres == nil {
+		return indicationLost
+	}
+	sel := d.router.Current(pres.ResourceID)
+	if sel.SelectedCaptureID != capture || sel.SelectedPresentation != pres.ID ||
+		sel.SelectedAppID != routing.SystemAppID {
+		return indicationLost
+	}
+	if d.dev.Platform() != backend.PlatformFatCapsulaStock {
+		if d.indicationActive(routing.SystemAppID) {
+			return indicationReady
+		}
+		return indicationLost
+	}
+	if !pres.Ready() || !pres.Visible() || pres.ContentKind() == presentations.ContentBlank {
+		return indicationLost
+	}
+	updateNS := pres.LastUpdateNS()
+	if pres.ContentKind() != presentations.ContentRingEffect &&
+		d.clock.NowNS()-updateNS >= uint64(2*time.Second) {
+		return indicationLost
+	}
+	b, present := d.effectiveBrightness(pres.ResourceID)
+	if !present {
+		b = 1
+	}
+	if b <= 0 {
+		return indicationLost
+	}
+	return d.ringSubmission.status(ringSubmission{
+		resource: pres.ResourceID, presentation: pres.ID, capture: capture,
+		updateNS: updateNS, brightness: b,
+	})
+}
+
+// The output loop runs independently, so a new overlay needs time to receive
+// its first hardware submission. The wait never holds a lock across I/O.
+func (d *Daemon) waitRecordingIndication(ctx context.Context) error {
+	timeout := time.NewTimer(500 * time.Millisecond)
+	defer timeout.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-d.ctx.Done():
+			return fmt.Errorf("daemon stopping")
+		default:
+		}
+		if d.recordingIndicationActive() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-d.ctx.Done():
+			return fmt.Errorf("daemon stopping")
+		case <-timeout.C:
+			return fmt.Errorf("recording indication is not visible; dismiss other captures and try again")
+		case <-ticker.C:
+		}
+	}
+}
+
 func (d *Daemon) endRecordingIndicator() {
 	d.recIndMu.Lock()
 	defer d.recIndMu.Unlock()

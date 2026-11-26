@@ -61,6 +61,7 @@ type Config struct {
 	LEDTopPath           string
 	LEDMultiCtrlPath     string
 	LEDSysfsClassDir     string
+	LEDRingChannelPrefix string
 	LEDWS2812Channels    int
 	LEDWS2812Pixels      int
 	LEDMultiCtrlChannels int
@@ -72,6 +73,9 @@ type Config struct {
 	InputEventDir         string
 	InputEventPrefix      string
 	InputKeymapCompatible string
+	InputRotateTouch      bool
+	// Platform is the backend platform identity reported by Info()/Platform().
+	Platform backend.Platform
 	// Warnf and Infof receive backend diagnostics so the daemon can route them
 	// into its log bus (rotated log file and Web UI). Both are optional: a nil
 	// hook discards the message, so a Config built for offline inspection or a
@@ -97,6 +101,7 @@ func ConfigFor(p profile.Profile) Config {
 		LEDTopPath:            p.LED.TopLEDsPath,
 		LEDMultiCtrlPath:      p.LED.MultiCtrlPath,
 		LEDSysfsClassDir:      p.LED.SysfsClassDir,
+		LEDRingChannelPrefix:  p.LED.RingChannelPrefix,
 		LEDWS2812Channels:     p.LED.WS2812Channels,
 		LEDWS2812Pixels:       p.LED.WS2812Pixels,
 		LEDMultiCtrlChannels:  p.LED.MultiCtrlChannels,
@@ -106,6 +111,13 @@ func ConfigFor(p profile.Profile) Config {
 		InputEventDir:         p.Input.EventDir,
 		InputEventPrefix:      p.Input.EventPrefix,
 		InputKeymapCompatible: p.Input.KeymapCompatible,
+		InputRotateTouch:      p.Input.RotateTouch,
+		Platform: func() backend.Platform {
+			if p.Platform == "fat-capsula-stock" {
+				return backend.PlatformFatCapsulaStock
+			}
+			return backend.PlatformRockchipStock
+		}(),
 	}
 }
 
@@ -123,6 +135,13 @@ type Backend struct {
 }
 
 func New(cfg Config) (*Backend, error) {
+	platform := "rockchip-stock"
+	if cfg.Platform == backend.PlatformFatCapsulaStock {
+		platform = "fat-capsula-stock"
+	}
+	if err := BoardCompatible(platform, cfg.RootPrefix); err != nil {
+		return nil, err
+	}
 	def := DefaultConfig()
 	if cfg.AudioSink == "" {
 		cfg.AudioSink = def.AudioSink
@@ -136,9 +155,9 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.AudioCaptureFormat.RateHz <= 0 || cfg.AudioCaptureFormat.Channels <= 0 {
 		cfg.AudioCaptureFormat = def.AudioCaptureFormat
 	}
-	if cfg.MicEnableGPIO <= 0 {
-		cfg.MicEnableGPIO = def.MicEnableGPIO
-	}
+	// MicEnableGPIO is profile-owned: 0 means "no hardware gate" (Fat) and must
+	// not be replaced with the Capsula Mini pin.
+
 	if cfg.ModelFallback == "" {
 		cfg.ModelFallback = def.ModelFallback
 	}
@@ -154,12 +173,10 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.KernelFallback == "" {
 		cfg.KernelFallback = def.KernelFallback
 	}
-	if cfg.LEDTopPath == "" {
-		cfg.LEDTopPath = def.LEDTopPath
-	}
-	if cfg.LEDMultiCtrlPath == "" {
-		cfg.LEDMultiCtrlPath = def.LEDMultiCtrlPath
-	}
+	// LED char-device paths are profile-owned: an empty path means the device
+	// is absent (Fat Capsula has neither /dev/topleds nor a segment display)
+	// and must not fall back to the Capsula Mini vendor nodes.
+
 	if cfg.LEDSysfsClassDir == "" {
 		cfg.LEDSysfsClassDir = def.LEDSysfsClassDir
 	}
@@ -190,24 +207,51 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.InputKeymapCompatible == "" {
 		cfg.InputKeymapCompatible = def.InputKeymapCompatible
 	}
-	// S50mic-enable is the authoritative source for the gate GPIO on this
-	// firmware; an explicit non-default Config value still wins.
-	if gpio, ok := probeMicEnableGPIO(cfg.RootPrefix); ok && cfg.MicEnableGPIO == def.MicEnableGPIO {
-		cfg.MicEnableGPIO = gpio
+	if cfg.Platform == "" {
+		cfg.Platform = def.Platform
+	}
+	// Only the Mini has an S50mic-enable gate; a stale script on Fat must not
+	// turn its physical switch into a GPIO-controlled microphone gate.
+	if cfg.Platform != backend.PlatformFatCapsulaStock && cfg.MicEnableGPIO == 0 {
+		if gpio, ok := probeMicEnableGPIO(cfg.RootPrefix); ok {
+			cfg.MicEnableGPIO = gpio
+		}
 	}
 	b := &Backend{cfg: cfg}
 	b.info = b.probeInfo()
 	dt := probeLEDDeviceTree(cfg.RootPrefix)
+	// Fat uses a different ring and has no segment display. Never interpret
+	// its device-tree nodes as the Mini vendor controllers.
+	if cfg.Platform == backend.PlatformFatCapsulaStock {
+		dt.Ring = nil
+		dt.Segment = nil
+	}
 	// The live device tree is authoritative. When it is unavailable (offline
 	// inspection or an unusual boot), the observed vendor geometry is used so
 	// an existing char device is still driven with the recovered ABI.
-	if dt.Ring == nil && linuxdev.NodeExists(cfg.RootPrefix, cfg.LEDTopPath) {
+	if dt.Ring == nil && cfg.LEDTopPath != "" && linuxdev.NodeExists(cfg.RootPrefix, cfg.LEDTopPath) {
 		dt.Ring = &ws2812RingNode{DeviceName: filepath.Base(cfg.LEDTopPath), Channels: cfg.LEDWS2812Channels}
 	}
-	if dt.Segment == nil && linuxdev.NodeExists(cfg.RootPrefix, cfg.LEDMultiCtrlPath) {
+	if dt.Segment == nil && cfg.LEDMultiCtrlPath != "" && linuxdev.NodeExists(cfg.RootPrefix, cfg.LEDMultiCtrlPath) {
 		dt.Segment = &multiCtrlNode{Cells: cfg.LEDMultiCtrlChannels}
 	}
 	ringLEDs, monoLEDs := linuxdev.ProbeSysfsLEDs(cfg.RootPrefix, cfg.LEDSysfsClassDir, cfg.LEDWS2812Pixels, cfg.LEDMultiCtrlChannels, []string{"top-led"})
+
+	if cfg.LEDRingChannelPrefix != "" {
+		ring, err := openChannelRing(cfg)
+		if err == nil {
+			b.ring = ring
+			b.caps = append(b.caps, backend.SubsystemStatus{
+				Subsystem: "ring", BackendID: "rockchip.sysfs.channel-ring", Status: backend.Partial,
+				Detail: "12 RGB pixels via LED class channels 1–36; mapping measured on Capsule-14, Capsule-15 unverified",
+			})
+		} else {
+			b.caps = append(b.caps, backend.SubsystemStatus{
+				Subsystem: "ring", BackendID: "rockchip.sysfs.channel-ring", Status: backend.Unavailable,
+				Detail: fmt.Sprintf("LED class ring unavailable: %v", err),
+			})
+		}
+	}
 
 	var ringErr error
 	if dt.Ring != nil {
@@ -225,7 +269,7 @@ func New(cfg Config) (*Backend, error) {
 			ringErr = err
 		}
 	}
-	if b.ring == nil && len(ringLEDs) > 0 {
+	if cfg.Platform != backend.PlatformFatCapsulaStock && b.ring == nil && len(ringLEDs) > 0 {
 		if cfg.RootPrefix == "" {
 			for _, led := range ringLEDs {
 				linuxdev.ClaimLED(led)
@@ -237,7 +281,7 @@ func New(cfg Config) (*Backend, error) {
 			Detail: fmt.Sprintf("%d RGB LED class devices", len(ringLEDs)),
 		})
 	}
-	if b.ring == nil {
+	if b.ring == nil && cfg.LEDRingChannelPrefix == "" {
 		if dt.Ring != nil {
 			pixels := dt.Ring.Channels / 3
 			if pixels <= 0 {
@@ -269,7 +313,7 @@ func New(cfg Config) (*Backend, error) {
 			segmentErr = err
 		}
 	}
-	if b.seg == nil && len(monoLEDs) >= cfg.LEDSegmentsPerDigit {
+	if cfg.Platform != backend.PlatformFatCapsulaStock && b.seg == nil && len(monoLEDs) >= cfg.LEDSegmentsPerDigit {
 		if cfg.RootPrefix == "" {
 			for _, led := range monoLEDs {
 				linuxdev.ClaimLED(led)
@@ -317,7 +361,7 @@ func New(cfg Config) (*Backend, error) {
 		}
 	}
 
-	if t := linuxdev.ProbeEvdev(cfg.RootPrefix, cfg.InputEventDir, cfg.InputEventPrefix, linuxdev.ProbeKeyMap(cfg.RootPrefix, cfg.InputKeymapCompatible)); t != nil {
+	if t := linuxdev.ProbeEvdevWithRotation(cfg.RootPrefix, cfg.InputEventDir, cfg.InputEventPrefix, linuxdev.ProbeKeyMap(cfg.RootPrefix, cfg.InputKeymapCompatible), cfg.InputRotateTouch); t != nil {
 		b.touch = t
 		caps := t.Caps()
 		status := backend.Partial
@@ -414,7 +458,7 @@ func (b *Backend) probeInfo() backend.DeviceInfo {
 	}
 	return backend.DeviceInfo{
 		DeviceID: serial, Model: model, BoardRevision: b.cfg.BoardRevision, SoC: soc, Kernel: kernel,
-		Firmware: firmware, Platform: backend.PlatformRockchipStock,
+		Firmware: firmware, Platform: b.cfg.Platform,
 	}
 }
 

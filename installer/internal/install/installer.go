@@ -33,9 +33,10 @@ type Installer struct {
 	DataDir  string
 	Plan     device.DeployPlan
 	CLI      string // remote pushed CLI
-
 	ConfigDir string
 	WebURL    string
+	TLSName   string // certificate DNS identity for USB-forwarded health checks
+	CertificateNames []string // network-relevant SANs from the pinned leaf
 
 	Log   func(string, ...any)
 	Now   func() time.Time
@@ -467,6 +468,10 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		}
 		return DeployResult{CredentialsApplied: credentialsApplied}, errors.New(msg)
 	}
+	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+		// Only the deliberately detached deployment may disconnect ADB.
+		adb.AllowReconnect()
+	}
 
 	log, exit, err := i.waitDeploy(ctx)
 	result := DeployResult{
@@ -662,6 +667,90 @@ func (i *Installer) VerifyIdentity(ctx context.Context, expected device.Identity
 	return nil
 }
 
+// PrepareUSBInstall runs only after confirmation and identity verification.
+// Network ADB and SSH devices retain their existing clock policy and trust.
+func (i *Installer) PrepareUSBInstall(ctx context.Context) error {
+	adb, ok := i.Dev.(*device.ADB)
+	if !ok || !adb.USB || !i.Platform.Stock() {
+		return nil
+	}
+	return i.prepareUSBInstall(ctx)
+}
+
+func (i *Installer) prepareUSBInstall(ctx context.Context) error {
+	if err := i.prepareClock(ctx); err != nil {
+		return err
+	}
+	return i.checkExistingCertificate(ctx)
+}
+
+func (i *Installer) prepareClock(ctx context.Context) error {
+	const tolerance = 60 * time.Second
+	read := func() (time.Time, error) {
+		res, err := i.run(ctx, device.Command{Args: []string{"date", "-u", "+%s"}, MaxStdout: 128})
+		if err != nil {
+			return time.Time{}, err
+		}
+		seconds, err := strconv.ParseInt(strings.TrimSpace(string(res.Stdout)), 10, 64)
+		if err != nil || seconds < 0 {
+			return time.Time{}, fmt.Errorf("invalid device UTC timestamp %q", strings.TrimSpace(string(res.Stdout)))
+		}
+		return time.Unix(seconds, 0), nil
+	}
+	host := i.now()
+	if host.Year() < 2020 || host.Year() >= 2100 {
+		return fmt.Errorf("host clock is not plausible; correct it before installing")
+	}
+	deviceTime, err := read()
+	if err != nil {
+		return fmt.Errorf("read device clock: %w", err)
+	}
+	skew := host.Sub(deviceTime)
+	if skew >= -tolerance && skew <= tolerance {
+		return nil
+	}
+	i.logf("correcting the USB device UTC clock from the installer host")
+	if _, err := i.run(ctx, device.Command{Args: []string{"date", "-u", "-s", "@" + strconv.FormatInt(host.Unix(), 10)}}); err != nil {
+		return fmt.Errorf("set device clock; installation was not started: %w", err)
+	}
+	deviceTime, err = read()
+	if err != nil {
+		return fmt.Errorf("verify device clock; installation was not started: %w", err)
+	}
+	skew = i.now().Sub(deviceTime)
+	if skew < -tolerance || skew > tolerance {
+		return fmt.Errorf("device clock readback differs from host by %s; installation was not started", skew)
+	}
+	return nil
+}
+
+func (i *Installer) checkExistingCertificate(ctx context.Context) error {
+	certPath := path.Join(i.DataDir, "security", "server.crt")
+	res, err := i.Dev.Run(ctx, device.Command{Args: []string{"test", "-e", certPath}})
+	if err != nil {
+		return fmt.Errorf("check existing certificate: %w", err)
+	}
+	if res.ExitCode == 1 {
+		return nil
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("check existing certificate: exit %d", res.ExitCode)
+	}
+	data, err := i.ReadServerCert(ctx)
+	if err != nil {
+		return err
+	}
+	_, cert, err := certificatePool(data)
+	if err != nil {
+		return fmt.Errorf("existing device certificate is malformed; see installer README certificate recovery before retrying: %w", err)
+	}
+	now := i.now()
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return fmt.Errorf("existing device certificate is not valid at the current time (%s to %s); it was not replaced and the password was not changed. See installer README certificate recovery to renew it explicitly and reimport trust", cert.NotBefore.UTC().Format(time.RFC3339), cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 // ApplyPassword creates the certificate if needed and then always sets the
 // displayed password. `auth init` no-ops when a password already exists, so
 // init alone would leave a different password in place.
@@ -678,8 +767,13 @@ func (i *Installer) AuthInit(ctx context.Context, password, hostname, address st
 	if err := ValidatePassword(password); err != nil {
 		return err
 	}
+	authAddress := hostOnly(address)
+	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+		// A USB serial is a transport selector, not a routable or cert SAN IP.
+		authAddress = ""
+	}
 	cmd := device.Command{
-		Args:  AuthInitArgs(i.CLI, i.DataDir, hostname, hostOnly(address)),
+		Args:  AuthInitArgs(i.CLI, i.DataDir, hostname, authAddress),
 		Stdin: []byte(password + "\n"),
 	}
 	if _, err := i.runSecret(ctx, cmd, "auth init"); err != nil {
@@ -725,8 +819,26 @@ func (i *Installer) WaitHealthy(ctx context.Context) (string, error) {
 		return "", err
 	}
 	base := i.HealthBaseURL
+	var forwarded bool
+	var localPort int
 	if base == "" {
-		base = HTTPSBase(i.Dev.Addr(), 8443)
+		if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
+			forwarded = true
+			localPort, err = adb.Forward(ctx, 8443)
+			if err != nil {
+				return "", err
+			}
+			base = HTTPSBase("127.0.0.1", localPort)
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				if err := adb.RemoveForward(cleanupCtx, localPort); err != nil {
+					i.logf("warning: could not remove USB health forward: %v", err)
+				}
+			}()
+		} else {
+			base = HTTPSBase(i.Dev.Addr(), 8443)
+		}
 	}
 	timeout := i.HealthTimeout
 	if timeout <= 0 {
@@ -735,7 +847,22 @@ func (i *Installer) WaitHealthy(ctx context.Context) (string, error) {
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	i.logf("polling %s%s (trust anchored to the device certificate)", base, HealthPath)
-	if err := WaitHealth(hctx, cert, base, time.Second, i.logf); err != nil {
+	if forwarded {
+		name := i.TLSName
+		if name == "" {
+			_, name, err = pinnedPool(cert, "")
+			if err != nil {
+				return "", err
+			}
+		}
+		err = WaitHealthWithName(hctx, cert, base, name, time.Second, i.logf)
+		if err == nil {
+			i.CertificateNames = browserCertificateNames(cert)
+		}
+	} else {
+		err = WaitHealth(hctx, cert, base, time.Second, i.logf)
+	}
+	if err != nil {
 		return "", err
 	}
 	fp, err := CertFingerprint(cert)

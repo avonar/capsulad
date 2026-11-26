@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/audio"
@@ -48,6 +49,85 @@ func mustUserStore(t *testing.T, logs *logbus.Bus) *settings.UserStore {
 		t.Fatal(err)
 	}
 	return user
+}
+
+func TestRecordingIndicationWaitsForCurrentRingSubmission(t *testing.T) {
+	const ringID = "light.ring.main"
+	d := feedbackTestDaemon(t, &frameworkv1.ResourceInfo{
+		ResourceId: ringID, Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING,
+	})
+	ring := &fatIndicationRing{visible: true}
+	d.dev = fatIndicationBackend{ring: ring}
+	d.user = mustUserStore(t, d.logs)
+	p := d.pres.Open(ringID, routing.SystemAppID, "", presentations.Ring)
+	if err := d.pres.Update(p, presentations.RingFrame([]backend.RGB{{R: 255}})); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := d.router.Acquire(ringID, p.AppID, p.RunID, p.ID, routing.TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.recIndicator, d.recCaptureID = p, capture.ID
+	b, present := d.effectiveBrightness(ringID)
+	if !present {
+		b = 1
+	}
+	submission := ringSubmission{
+		resource: ringID, presentation: p.ID, capture: capture.ID,
+		updateNS: p.LastUpdateNS(), brightness: b,
+	}
+	frame := backend.RingFrame{Pixels: []backend.RGB{{R: 255}}, Brightness: b}
+	result := make(chan error, 1)
+	go func() { result <- d.waitRecordingIndication(context.Background()) }()
+	select {
+	case err := <-result:
+		t.Fatalf("wait returned before the first submission: %v", err)
+	default:
+	}
+	if err := d.ringSubmission.writeFatRing(ring, frame, submission); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("wait after successful submission: %v", err)
+	}
+
+	// A refresh in flight is neither visible proof nor a failed write.
+	ring.entered, ring.release = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- d.ringSubmission.writeFatRing(ring, frame, submission) }()
+	<-ring.entered
+	if got := d.recordingIndicationStatus(); got != indicationPending {
+		t.Fatalf("status during refresh = %v, want pending", got)
+	}
+	if d.recordingIndicationActive() {
+		t.Fatal("pending submission qualified as visible")
+	}
+	close(ring.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ring.entered, ring.release = nil, nil
+	if got := d.recordingIndicationStatus(); got != indicationReady {
+		t.Fatalf("status after refresh = %v, want ready", got)
+	}
+
+	// Rechecking after the cue must not accept a submission that has since
+	// failed, even if the same presentation remains selected.
+	ring.visible = false
+	if err := d.ringSubmission.writeFatRing(ring, frame, submission); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.recordingIndicationStatus(); got != indicationLost {
+		t.Fatalf("status after zero submission = %v, want lost", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := d.waitRecordingIndication(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("recheck after zero submission = %v, want deadline exceeded", err)
+	}
+	if d.recordingIndicationActive() {
+		t.Fatal("zero submission qualified during sample delivery")
+	}
 }
 
 // A production take must store the processed samples and declare their tap.

@@ -48,7 +48,7 @@ func TestMicrophoneCueIsConsumedBeforeCapture(t *testing.T) {
 	defer logs.Close()
 	sim := backend.NewSimulator(backend.SimulatorOptions{})
 	defer sim.Close()
-	manager := audio.NewManager(ctx, clock, logs, sim.Audio(), audio.Options{})
+	manager := audio.NewManager(ctx, clock, logs, sim.Audio(), audio.Options{StockVolumeCurve: true})
 	if err := manager.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +77,17 @@ func TestMicrophoneCueIsConsumedBeforeCapture(t *testing.T) {
 	manager.SetMasterVolume(0)
 	if err := d.audibleMicIndication("test.app"); err == nil {
 		t.Fatal("zero master volume was accepted as an audible indication")
+	}
+	manager.SetMasterVolume(0.001)
+	if err := d.audibleMicIndication("test.app"); err == nil {
+		t.Fatal("positive Fat volume with zero applied gain was accepted")
+	}
+	manager.SetMasterVolume(0.02)
+	if manager.MasterGain() <= 0 {
+		t.Fatal("expected positive Fat gain at 2%")
+	}
+	if err := d.audibleMicIndication("test.app"); err == nil {
+		t.Fatal("quantized-silent Fat cue was accepted as audible")
 	}
 	manager.SetMasterVolume(0.5)
 	manager.SetMuted(true)
@@ -311,6 +322,38 @@ func startDaemonWithRing(t *testing.T, base string, ring backend.RingDevice) *Da
 		}
 	})
 	return d
+}
+
+func TestMiniVolumeBackendFrames(t *testing.T) {
+	base := shortTempDir(t)
+	if err := os.WriteFile(filepath.Join(base, startupSoundMarker), []byte("played\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ring := newObservedRing(12)
+	d := startDaemonWithRing(t, base, ring)
+	ringID := d.ringResourceID()
+	waitForAppSelection(t, d, ringID, ringAppID)
+	d.showVolumeOSD(50)
+	waitFor(t, time.Second, "50% volume ring frame", func() bool {
+		pixels := ring.Snapshot().Pixels
+		if len(pixels) != 12 { return false }
+		for i, pixel := range pixels {
+			want := backend.RGB{}
+			if i < 6 { want.G = 255 }
+			if pixel != want { return false }
+		}
+		return true
+	})
+	d.showVolumeOSD(0)
+	waitFor(t, time.Second, "zero volume ring frame", func() bool {
+		pixels := ring.Snapshot().Pixels
+		if len(pixels) != 12 { return false }
+		for _, pixel := range pixels { if pixel != (backend.RGB{}) { return false } }
+		return true
+	})
+	waitFor(t, 2*time.Second, "volume ring release", func() bool {
+		return d.router.Current(ringID).SelectedAppID == ringAppID
+	})
 }
 
 // TestStartupRingLightsEveryPixelOfAdvertisedRing drives the cue through the

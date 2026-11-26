@@ -167,6 +167,8 @@ type Daemon struct {
 
 	resources map[string]*frameworkv1.ResourceInfo
 	resOrder  []string
+	// ringSubmission is published without holding a lock across hardware I/O.
+	ringSubmission ringSubmissionState
 
 	pres     *presentations.Manager
 	builtins *builtinProviders
@@ -198,6 +200,17 @@ type Daemon struct {
 	mdnsPubs   map[string]mdnsPublication
 	audio      *audio.Manager
 	input      *input.Manager
+	// physicalMic* tracks the read-only switch independently of the software
+	// preference. An unknown physical state fails closed.
+	physicalMicMu sync.Mutex
+	// micMuteApplyMu serializes audio, wakeword and indicator transitions.
+	micMuteApplyMu      sync.Mutex
+	micMuteRequests     chan struct{}
+	micMuteDone         chan struct{}
+	micStateInitialized bool
+	micPhysicalResolved bool
+	physicalMicKnown    bool
+	physicalMicMuted    bool
 	sysMedia   *systemMediaController
 	wake       *wakeword.Manager
 	wd         *watchdogSupervisor
@@ -276,8 +289,13 @@ type Daemon struct {
 	osdMu        sync.Mutex
 	osdPres      *presentations.Presentation
 	osdCapture   string
+	osdRingPres    *presentations.Presentation
+	osdRingCapture string
+	osdMicAdmissions int
 	osdTimer     *time.Timer
 	osdGen       uint64
+	stockVolume  *stockVolumeAnimation
+	stockVolumeState stockVolumeState
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
 	// ring owner.
@@ -362,6 +380,9 @@ func profileOrDefault(p *profile.Profile, platform string) *profile.Profile {
 	switch platform {
 	case "rockchip-stock", "rockchip":
 		v := profile.RK3308Rev4Stock
+		return &v
+	case "fat-capsula-stock", "fat-capsula":
+		v := profile.RK3308FatStock
 		return &v
 	case "amlogic-stock":
 		v := profile.AmlogicA113XStock
@@ -471,13 +492,19 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		closing:           make(chan struct{}),
 		uiChanges:         uichanges.New(),
 		installSlot:       make(chan struct{}, 1),
-		installIdleBudget: defaultInstallIdleBudget,
+		physicalMicKnown:  !cfg.Profile.Input.PhysicalMicSwitch,
+	}
+	if cfg.Profile.LED.StockVolumeAnimation != "" {
+		d.stockVolume, err = loadStockVolumeAnimation(cfg.Profile.LED.StockVolumeAnimation, cfg.Profile.LED.StockVolumeMuteAnimation)
+		if err != nil {
+			logs.Warnf("daemon", "", "stock volume ring unavailable: %v", err)
+		}
 	}
 
 	switch cfg.Platform {
 	case "simulator", "":
 		d.dev = backend.NewSimulator(backend.SimulatorOptions{DeviceID: cfg.DeviceID, Model: cfg.DeviceModel})
-	case "rockchip-stock", "rockchip", "amlogic-stock", "amlogic-alpine":
+	case "rockchip-stock", "rockchip", "fat-capsula-stock", "fat-capsula", "amlogic-stock", "amlogic-alpine":
 		if cfg.NewBackend == nil {
 			logs.Close()
 			cancel()
@@ -498,7 +525,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	default:
 		logs.Close()
 		cancel()
-		return nil, fmt.Errorf("unknown platform %q (simulator, rockchip-stock, amlogic-stock, amlogic-alpine)", cfg.Platform)
+		return nil, fmt.Errorf("unknown platform %q (simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine)", cfg.Platform)
 	}
 
 	if cfg.Platform == "simulator" {
@@ -616,6 +643,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 			RateHz:   cfg.Profile.Audio.PlaybackRateHz,
 			Channels: cfg.Profile.Audio.PlaybackChannels,
 		},
+		StockVolumeCurve: cfg.Profile.Audio.StockVolumeCurve,
 		IndicationActive: d.indicationActive,
 		IndicationCue:    d.audibleMicIndication,
 		WatchdogGraceMS:  5000,
@@ -630,7 +658,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		VolumeLevel:      func() float64 { return d.user.Get().Values.MasterVolume },
 		VolumeRestore:    d.restoreVolumeAfterFullSwipe,
 		MicToggle:        func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
-		Activation:       func(origin string) { d.triggerWakeword(origin, "") },
+		MicSwitch:        func(state int) { d.handlePhysicalMicSwitch(state) },
+		CoordinatePanel:  d.dev.Platform() == backend.PlatformFatCapsulaStock,
+		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
 		Release:          d.sendTouchRelease,
 		HoldToTalk:       func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:     d.dismissFrameworkAlerts,
@@ -644,6 +674,8 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	go d.sysMedia.Run(ctx)
 	d.wake = wakeword.NewManager(ctx, clock, logs, d.wakeModels())
 	d.wake.SetOnFire(d.deliverActivation)
+	d.audio.SetMuted(d.effectiveMicMuted())
+	d.wake.SetMuted(d.effectiveMicMuted())
 	d.startWakewordEngine()
 
 	d.autoLvl = map[string]float64{}
@@ -653,6 +685,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	if err := d.audio.Start(); err != nil {
 		logs.Warnf("daemon", "", "audio service unavailable: %v", err)
 	}
+	d.micMuteRequests = make(chan struct{}, 1)
+	d.micMuteDone = make(chan struct{})
+	go d.runPhysicalMicMute()
 	return d, nil
 }
 
@@ -1057,9 +1092,11 @@ func (d *Daemon) shutdown() {
 			}
 		}
 		d.sup.Shutdown(5 * time.Second)
+		<-d.micMuteDone
 		// The boot introduction owns a system capture; release it through the
 		// router before the presentation manager tears every stream down.
 		d.stopStartupRing("shutdown")
+		d.hideVolumeOSD()
 		d.pres.CloseAll()
 		d.audio.Close()
 		d.wake.Close()
@@ -1208,6 +1245,8 @@ func (d *Daemon) platformProto() frameworkv1.TargetPlatform {
 		return frameworkv1.TargetPlatform_TARGET_PLATFORM_UNSPECIFIED
 	case backend.PlatformRockchipStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_ROCKCHIP_STOCK
+	case backend.PlatformFatCapsulaStock:
+		return frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK
 	case backend.PlatformAmlogicStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_STOCK
 	case backend.PlatformAmlogicAlpine:

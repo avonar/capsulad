@@ -74,16 +74,16 @@ var CELL_COUNT = 4;
 // cue and the shorter press confirmation); the error tone is a deliberately
 // low, falling buzz outside the four colour frequencies.
 var SYMBOLS = [
-  { name: "red", key: "mic_toggle",
+  { name: "red", key: "up",
     longWav: "audio/red-long.wav", shortWav: "audio/red-short.wav",
     red: 255, green: 0, blue: 0 },
-  { name: "yellow", key: "volume_up",
+  { name: "yellow", key: "right",
     longWav: "audio/yellow-long.wav", shortWav: "audio/yellow-short.wav",
     red: 255, green: 180, blue: 0 },
-  { name: "green", key: "play_pause",
+  { name: "green", key: "down",
     longWav: "audio/green-long.wav", shortWav: "audio/green-short.wav",
     red: 0, green: 200, blue: 0 },
-  { name: "blue", key: "volume_down",
+  { name: "blue", key: "left",
     longWav: "audio/blue-long.wav", shortWav: "audio/blue-short.wav",
     red: 0, green: 80, blue: 255 }
 ];
@@ -732,7 +732,16 @@ function handleKey(key, pressed, eventNs, ignoreSide) {
 }
 
 function handleInput(event, ignoreSide) {
-  if (!event || !event.key) return; // gestures and raw reports are not game input
+  if (!event) return;
+  if (event.gesture && event.gesture.phase === "cancelled") {
+    if (centerDown) {
+      centerDown = false;
+      centerDownNs = 0;
+      restoreOutput();
+    }
+    return;
+  }
+  if (!event.key) return; // other gestures and raw reports are not game input
   var eventNs = Number(event.monotonicTimeNs);
   if (!(eventNs > 0)) eventNs = 0;
   handleKey(String(event.key.key), !!event.key.pressed, eventNs, ignoreSide === true);

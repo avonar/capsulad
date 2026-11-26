@@ -146,6 +146,24 @@ func (r *Router) Default(resourceID string) string {
 
 // Acquire adds a capture. mode must be non-zero exactly for touch resources.
 func (r *Router) Acquire(resourceID, appID, runID, presentationID string, mode TouchMode) (*Capture, error) {
+	return r.acquire(resourceID, appID, runID, presentationID, mode, false)
+}
+
+// AcquireBackgroundRing adds a framework overlay below all ordinary captures
+// but above the selected baseline. The insertion order is decided under the
+// same lock as ordinary captures, so a foreground capture always wins.
+func (r *Router) AcquireBackgroundRing(resourceID, presentationID string) (*Capture, error) {
+	if r.class(resourceID) != "ring" {
+		return nil, fmt.Errorf("background overlay requires a ring")
+	}
+	p, ok := r.pres.Get(presentationID)
+	if !ok || p.AppID != SystemAppID || p.ResourceID != resourceID {
+		return nil, fmt.Errorf("background presentation does not belong to the ring")
+	}
+	return r.acquire(resourceID, SystemAppID, "", presentationID, TouchNone, true)
+}
+
+func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode TouchMode, background bool) (*Capture, error) {
 	if resourceID == "" {
 		return nil, fmt.Errorf("resource_id is required")
 	}
@@ -191,7 +209,14 @@ func (r *Router) Acquire(resourceID, appID, runID, presentationID string, mode T
 		done: make(chan struct{}),
 	}
 	r.mu.Lock()
-	r.captures[resourceID] = append(r.captures[resourceID], c)
+	if background {
+		list := append(r.captures[resourceID], c)
+		copy(list[1:], list[:len(list)-1])
+		list[0] = c
+		r.captures[resourceID] = list
+	} else {
+		r.captures[resourceID] = append(r.captures[resourceID], c)
+	}
 	r.mu.Unlock()
 	r.Recompute(resourceID, "capture acquired")
 	return c, nil

@@ -51,6 +51,7 @@ type catalog struct {
 	hintHostKey        string
 	hintAbort          string
 	hintScroll         string
+	hintUSB            string
 
 	// Step 1.
 	deviceHeading            string
@@ -61,10 +62,9 @@ type catalog struct {
 	deviceOriginal           string
 	deviceMini               string
 	supported                string
-	notSupported             string
 	originalNote             string
 	miniNote                 string
-	statusCapsulaUnsupported string
+	fatLimitations           string
 
 	// Step 2.
 	firmwareHeading    string
@@ -91,6 +91,19 @@ type catalog struct {
 	addressAlpineNote    string
 	statusAddressEmpty   string
 	statusAlpineCreds    string
+	adbTransportLabel string
+	transportNetwork  string
+	transportUSB      string
+	usbPrerequisite   string
+	usbHeading        string
+	usbEmpty          string
+	usbSelectHint     string
+	usbAuthorized     string
+	usbUnauthorized   string
+	usbOffline        string
+	opDiscoverUSB     string
+	usbNoWebAddress   string
+	usbCertAccessNote string
 
 	// Step 4: installation options.
 	optionsHeading         string
@@ -131,6 +144,7 @@ type catalog struct {
 	installAction         string
 	installActionHint     string
 	deployDetachedNote    string
+	usbClockNote          string
 
 	// Working state.
 	opPrepare        string
@@ -304,8 +318,9 @@ var enCatalog = catalog{
 
 	hintDevice:         "↑/↓ select · enter choose/continue · ctrl+c quit",
 	hintFirmware:       "↑/↓ select · enter continue · esc back · ctrl+c quit",
-	hintAddressStock:   "enter connect · esc back",
+	hintAddressStock:   "tab switch network or USB · enter continue · esc back",
 	hintAddressAlpine:  "tab/shift+tab fields · enter connect · esc back",
+	hintUSB:            "↑/↓ select · enter connect · esc back",
 	hintForm:           "↑/↓ move · enter/space change · esc back",
 	hintFormEditing:    "enter capture · esc cancel",
 	hintSummary:        "enter install · esc back",
@@ -328,13 +343,12 @@ var enCatalog = catalog{
 	langEnglish:              "English (UK)",
 	langRussian:              "Русский",
 	deviceLabel:              "Device",
-	deviceOriginal:           "Capsula (fat)",
+	deviceOriginal:           "Capsula (Fat Capsula)",
 	deviceMini:               "Capsula Mini",
-	supported:                "soon",
-	notSupported:             "not supported",
-	originalNote:             "For now capsulad does not support the fat Capsula.",
+	supported:                "supported",
+	originalNote:             "Jailbroken stock firmware only. The currently published core release has no Fat Capsula bundle; installation needs an offline tree containing the matching bundle.",
 	miniNote:                 "Jailbroken Rockchip or Amlogic with Alpine Linux or stock software.",
-	statusCapsulaUnsupported: "The original Capsula is not supported by capsulad.",
+	fatLimitations:            "Known limitations: LED-ring output and microphone capture are unsupported; LED, mute and control mappings are unverified.",
 
 	firmwareHeading:    "What software is your device running?",
 	firmwareStock:      "Jailbroken stock (capsula-jb)",
@@ -355,10 +369,22 @@ var enCatalog = catalog{
 	wifiSSIDPlaceholder:  "Wi-Fi network name",
 	wifiPassPlaceholder:  "Wi-Fi passphrase (hidden)",
 	tokenPlaceholder:     "VK access token (hidden, optional)",
-	addressStockNote:     "ADB connects to <address>:5555.",
+	addressStockNote:     "Network ADB connects to <address>:5555.",
 	addressAlpineNote:    "A password or a private key is required. The host key is pinned on first use.",
 	statusAddressEmpty:   "Enter the device address first.",
 	statusAlpineCreds:    "Alpine needs an SSH password or a private key.",
+	adbTransportLabel:    "ADB transport",
+	transportNetwork:     "Network (TCP/IP)",
+	transportUSB:         "USB cable",
+	usbPrerequisite:      "Connect the speaker with a data-capable USB cable and enable USB debugging. Allow this computer on the speaker when prompted.",
+	usbHeading:           "Choose a USB device",
+	usbEmpty:             "No USB ADB devices found. Check the data cable, USB debugging and the device's authorization prompt, then go back and retry.",
+	usbSelectHint:        "Select a serial explicitly. Unauthorized devices will wait for the speaker's allow prompt; offline devices cannot be used until they recover.",
+	usbAuthorized:        "authorized",
+	usbUnauthorized:      "unauthorized",
+	usbOffline:           "offline",
+	usbNoWebAddress:      "No certificate-valid network URL is available. The temporary USB health tunnel is closed; connect Wi-Fi and check the certificate names.",
+	usbCertAccessNote:    "The certificate name must resolve to the speaker on your network. The Wi-Fi IP may not match its certificate. To use the IP, explicitly run `capsulad-cli cert renew -hostname <name> -ip <ip>` on the device, restart capsulad and re-import the new certificate.",
 
 	optionsHeading:         "Installation options",
 	passwordHeading:        "Administrator password",
@@ -397,8 +423,10 @@ var enCatalog = catalog{
 	installAction:         "Install capsulad",
 	installActionHint:     "press enter",
 	deployDetachedNote:    "Deploy is detached: ADB/SSH drops while the daemon stops, then reconnects.",
+	usbClockNote:          "For USB, a device clock over 60 seconds out will be set from this computer. An invalid existing certificate is never replaced automatically; follow the recovery instructions and reimport it.",
 
 	opPrepare:        "Connecting to the device and preparing the installation",
+	opDiscoverUSB:     "Discovering USB ADB devices",
 	opDeploy:         "Deploying capsulad (detached; the link may drop)",
 	opWiFiStatus:     "Reading Wi-Fi state",
 	opWiFiConnect:    "Joining the Wi-Fi network",
@@ -542,9 +570,10 @@ var enCatalog = catalog{
 	errSSIDControl:          "SSID contains a control character",
 
 	platformLabels: map[device.Platform]string{
-		device.PlatformRockchipStock: "Jailbroken stock (Rockchip RK3308)",
-		device.PlatformAmlogicStock:  "Jailbroken stock (Amlogic A113X)",
-		device.PlatformAmlogicAlpine: "Alpine Linux (Amlogic A113X)",
+		device.PlatformRockchipStock:   "Jailbroken stock (Rockchip RK3308)",
+		device.PlatformFatCapsulaStock: "Jailbroken stock (Fat Capsula RK3308)",
+		device.PlatformAmlogicStock:    "Jailbroken stock (Amlogic A113X)",
+		device.PlatformAmlogicAlpine:   "Alpine Linux (Amlogic A113X)",
 	},
 }
 
@@ -567,8 +596,9 @@ var ruCatalog = catalog{
 
 	hintDevice:         "↑/↓ выбор · enter выбрать/продолжить · ctrl+c выход",
 	hintFirmware:       "↑/↓ выбор · enter продолжить · esc назад · ctrl+c выход",
-	hintAddressStock:   "enter подключиться · esc назад",
+	hintAddressStock:   "tab сменить сеть/USB · enter продолжить · esc назад",
 	hintAddressAlpine:  "tab/shift+tab поля · enter подключиться · esc назад",
+	hintUSB:            "↑/↓ выбор · enter подключиться · esc назад",
 	hintForm:           "↑/↓ выбор · enter/space изменить · esc назад",
 	hintFormEditing:    "enter сохранить · esc отмена",
 	hintSummary:        "enter установить · esc назад",
@@ -591,13 +621,13 @@ var ruCatalog = catalog{
 	langEnglish:              "English (UK)",
 	langRussian:              "Русский",
 	deviceLabel:              "Устройство",
-	deviceOriginal:           "Капсула (большая)",
+	deviceOriginal:           "Капсула (Fat Capsula)",
 	deviceMini:               "Капсула Мини",
+
 	supported:                "поддерживается",
-	notSupported:             "скоро",
-	originalNote:             "На данный момент capsulad не поддерживает большую Капсулу.",
-	miniNote:                 "Прошитая Rockchip или Amlogic с Alpine Linux или стоковой прошивкой.",
-	statusCapsulaUnsupported: "Оригинальная Capsula не поддерживается capsulad.",
+	originalNote:             "Только взломанная стоковая прошивка. В опубликованном основном релизе сейчас нет пакета Fat Capsula; используйте офлайн-каталог с подходящим пакетом.",
+	miniNote:                 "Взломанные Rockchip или Amlogic с Alpine Linux либо стоковой прошивкой.",
+	fatLimitations:            "Известные ограничения: вывод на световое кольцо и захват микрофона не поддерживаются; соответствия LED, mute и кнопок не проверены.",
 
 	firmwareHeading:    "Какая прошивка сейчас на вашем устройстве?",
 	firmwareStock:      "Взломанная стоковая (capsula-jb)",
@@ -618,10 +648,22 @@ var ruCatalog = catalog{
 	wifiSSIDPlaceholder:  "имя сети Wi-Fi",
 	wifiPassPlaceholder:  "пароль Wi-Fi (скрыт)",
 	tokenPlaceholder:     "токен доступа VK (скрыт, необязательно)",
-	addressStockNote:     "ADB подключается к <адрес>:5555.",
+	addressStockNote:     "Сетевой ADB подключается к <адрес>:5555.",
 	addressAlpineNote:    "Нужен пароль или закрытый ключ. Ключ узла закрепляется при первом подключении.",
 	statusAddressEmpty:   "Сначала введите адрес устройства.",
 	statusAlpineCreds:    "Для Alpine нужен пароль SSH или закрытый ключ.",
+	adbTransportLabel:    "Транспорт ADB",
+	transportNetwork:     "Сеть (TCP/IP)",
+	transportUSB:         "USB-кабель",
+	usbPrerequisite:      "Подключите устройство кабелем с передачей данных и включите отладку по USB. Подтвердите доверие этому компьютеру на устройстве.",
+	usbHeading:           "Выберите USB-устройство",
+	usbEmpty:             "USB-устройства ADB не найдены. Проверьте кабель, отладку по USB и запрос авторизации, затем вернитесь и повторите поиск.",
+	usbSelectHint:        "Выберите серийный номер явно. Для unauthorized ожидается подтверждение на устройстве; offline сначала нужно восстановить.",
+	usbAuthorized:        "авторизовано",
+	usbUnauthorized:      "не авторизовано",
+	usbOffline:           "не в сети",
+	usbNoWebAddress:      "Нет доступного сетевого URL, соответствующего сертификату. Временный USB-туннель закрыт; подключите Wi-Fi и проверьте имена в сертификате.",
+	usbCertAccessNote:    "Имя в сертификате должно разрешаться в адрес устройства. IP Wi-Fi может не совпадать с сертификатом. Для IP вручную выполните `capsulad-cli cert renew -hostname <имя> -ip <ip>` на устройстве, перезапустите capsulad и заново импортируйте сертификат.",
 
 	optionsHeading:         "Параметры установки",
 	passwordHeading:        "Пароль администратора",
@@ -660,8 +702,10 @@ var ruCatalog = catalog{
 	installAction:         "Установить capsulad",
 	installActionHint:     "нажмите enter",
 	deployDetachedNote:    "Развёртывание выполняется отдельно: ADB/SSH отключится, пока демон перезапускается, затем подключение восстановится.",
+	usbClockNote:          "При подключении по USB часы устройства с отклонением более 60 секунд будут установлены по часам компьютера. Недействительный сертификат не заменяется автоматически: следуйте инструкции восстановления и импортируйте новый сертификат.",
 
 	opPrepare:        "Подключение к устройству и подготовка установки",
+	opDiscoverUSB:     "Поиск USB-устройств ADB",
 	opDeploy:         "Развёртывание capsulad (отдельно; соединение может прерваться)",
 	opWiFiStatus:     "Чтение состояния Wi-Fi",
 	opWiFiConnect:    "Подключение к сети Wi-Fi",
@@ -806,6 +850,7 @@ var ruCatalog = catalog{
 
 	platformLabels: map[device.Platform]string{
 		device.PlatformRockchipStock: "Взломанная заводская (Rockchip RK3308)",
+		device.PlatformFatCapsulaStock: "Взломанная заводская (Fat Capsula RK3308)",
 		device.PlatformAmlogicStock:  "Взломанная заводская (Amlogic A113X)",
 		device.PlatformAmlogicAlpine: "Alpine Linux (Amlogic A113X)",
 	},

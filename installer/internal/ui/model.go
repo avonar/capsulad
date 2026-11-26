@@ -47,6 +47,7 @@ const (
 	screenDevice screen = iota
 	screenFirmware
 	screenAddress
+	screenUSB
 	screenConfirm
 	screenReview
 	screenWorking
@@ -71,6 +72,7 @@ const (
 	opDeploy
 	opWiFiStatus
 	opWiFiConnect
+	opDiscoverUSB
 	opApps
 	opMarusiaProbe
 	opMarusiaToken
@@ -129,6 +131,7 @@ type opDoneMsg struct {
 	networks    []install.Network
 	results     []install.AppResult
 	marusia     install.MarusiaResult
+	usbDevices []device.ADBDevice
 	err         error
 }
 
@@ -159,6 +162,11 @@ type model struct {
 	status   string
 
 	addrInput     textinput.Model
+	usbTransport bool
+	usbDevices   []device.ADBDevice
+	usbIx        int
+	usbSerial    string
+	usbTransportID string
 	sshUserInput  textinput.Model
 	sshPassInput  textinput.Model
 	sshKeyInput   textinput.Model
@@ -166,9 +174,9 @@ type model struct {
 	wifiSSIDInput textinput.Model
 	wifiPassInput textinput.Model
 	marusiaToken  textinput.Model
-
-	firmware   device.Firmware
-	firmwareIx int
+	firmware       device.Firmware
+	firmwareIx     int
+	fatCapsula      bool
 
 	inst             *install.Installer
 	det              device.Detection
@@ -460,6 +468,9 @@ func (m *model) appendLog(line string) {
 func (m *model) focusedInput() *textinput.Model {
 	switch m.screen {
 	case screenAddress:
+		if m.firmware == device.FirmwareStock && m.usbTransport {
+			return nil
+		}
 		switch m.fieldIx {
 		case 0:
 			return &m.addrInput

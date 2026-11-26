@@ -1,11 +1,11 @@
 # capsulad-installer
 
 `capsulad-installer` is the cross-platform (macOS, Linux, Windows) terminal
-installer for a Capsula Mini. It talks to the device over ADB on the jailbroken
-stock images and over SSH on Alpine Linux, discovers the firmware rather than
-trusting a menu choice, backs up the vendor userspace before changing anything,
-deploys the release bundle detached, configures Wi-Fi and the administrator
-password, and installs the first-party apps you select.
+installer for a Capsula Mini or the original Fat Capsula. It talks to the device
+over ADB on jailbroken stock images and over SSH on Alpine Linux, discovers
+firmware rather than trusting a menu choice, backs up the vendor userspace
+before changing anything, deploys the release bundle detached, configures Wi-Fi
+and the administrator password, and installs the first-party apps you select.
 
 The installer is its own Go module (`capsulad/installer`, Go 1.22). It never
 changes the device-side build outputs in the root module.
@@ -14,16 +14,21 @@ changes the device-side build outputs in the root module.
 
 | Need | When |
 |---|---|
-| Go 1.22 or newer | building the installer |
 | `adb` (Android platform-tools) | jailbroken stock images (Rockchip RK3308 or Amlogic A113X) |
+| Data-capable USB cable and USB debugging enabled | jailbroken stock over USB |
 | SSH reachability, root password or private key | Alpine Linux (Amlogic A113X) |
 | Network access to GitHub Releases, or an offline release tree | obtaining artifacts |
 | The deployer's 8 MiB data-partition reserve plus any daemon growth | the deployment; the installer reports the exact floor before starting |
 
-The Capsula Mini must be reachable on the same network as the computer running
-the installer. On stock, the device asks you to allow USB/network debugging; the
-installer waits for that prompt. On Alpine, the first SSH connection shows a
-SHA-256 host-key fingerprint and asks you to trust it.
+Stock ADB can use either the device's network address or a direct USB cable.
+USB discovery reads `adb devices -l`, shows USB transports by serial and state,
+auto-selects only when exactly one USB device is present and authorized, and
+asks you to choose whenever several are present, including offline or
+unauthorized devices. On first use, unlock the speaker and accept the USB debugging
+prompt for this computer. The installer never runs `adb connect` for USB.
+Network ADB and Alpine SSH still require the computer and device to be
+reachable on the same network.
+For Alpine, the first SSH connection shows a SHA-256 host-key fingerprint and asks you to trust it.
 
 ## Build and run
 
@@ -69,13 +74,24 @@ core `release.json` for compatibility with older combined releases.
 ## What the interface does
 
 1. **Language and device** — the first screen selects English (UK) or Russian
-   and switches the whole interface immediately. Capsula Mini is offered; the
-   original Capsula is disabled with the reason that no maintained firmware
-   image exists.
-2. **Firmware** — *Jailbroken stock (capsula-jb)* over ADB, or *Alpine Linux*
-   over SSH. The board (Rockchip or Amlogic) is discovered, not chosen.
-3. **Address** — ADB connects to `<address>:5555`; SSH defaults to `root` and
-   accepts a hidden password, a private key, or both.
+   and switches the whole interface immediately. It offers Capsula Mini and the
+   original Fat Capsula. Fat Capsula is supported only on jailbroken stock
+   firmware. The latest published core release has no Fat Capsula bundle, so a
+   matching bundle must currently be supplied in an offline release tree; the
+   installer does not invent or substitute firmware packages.
+2. **Firmware** — Capsula Mini can use *Jailbroken stock (capsula-jb)* over ADB,
+   or *Alpine Linux* over SSH. Fat Capsula offers stock over ADB only. The
+   board is discovered, not chosen, and is checked against the selected product
+   before identity reads or any backup/deployment operation. The device operator
+   tested the installer on a real Capsule-14 over both USB ADB and network ADB
+   on jailbroken stock firmware. See the [verification record](../docs/VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+3. **Address and transport** — stock ADB offers Network (`<address>:5555`) or
+   USB. USB scans `adb devices -l`, auto-selects only one present and authorized
+   USB transport, and presents a serial chooser whenever several are present. It
+   filters by USB transport metadata rather than device marketing/model text;
+   USB selection is pinned to that serial and never calls `adb connect`. SSH
+   defaults to `root` and accepts a hidden password, a private key, or both.
+   Network ADB and SSH remain unchanged.
 4. **Identity** — the installer reads `/proc/device-tree/serial-number`, then
    `getprop ro.serialno`, then `devinfo`, plus the hostname, and shows the result
    on the installation summary. After the deployment's reconnect it reads the
@@ -85,8 +101,10 @@ core `release.json` for compatibility with older combined releases.
    and press Enter or Space); ADB itself cannot authenticate the peer.
 5. **Discovery and backup** — after connecting, the installer reads
    `/etc/os-release`, `/proc/device-tree/compatible` and `uname -m`, maps them to
-   `rockchip-stock`, `amlogic-stock` or `amlogic-alpine`, and refuses a
-   contradiction with the firmware you chose.
+   `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`, and refuses a
+   contradiction with the selected firmware or product before backup. Fat Capsula requires
+   the exact compatible `rockchip,rk3308-evb-dmic-pdm-v13` before the generic
+   `rockchip,rk3308`; it is jailbroken stock firmware only (no Alpine path).
    * Stock: the vendor userspace is streamed to the host as tar before any
      change and gzipped on the host, so the stored backup is `.tar.gz`. The
      archive holds `/data` (excluding `/data/lost+found`, `/data/capsdemo`, and
@@ -109,9 +127,10 @@ core `release.json` for compatibility with older combined releases.
    existing one when `auth status` says it is set), the one-time jingle (default
    **off**), and the acknowledgements. Up/Down moves, Enter or Space changes the
    selected row; there are no letter shortcuts.
-7. **Installation summary** — the detected platform, identity, backup path and
-   free-space check, with the **Install capsulad** action. Nothing is deployed
-   before this screen.
+7. **Installation summary** (step 5 in the interface) — the detected platform,
+   identity, backup path and free-space check, with the **Install capsulad**
+   action. Esc returns to the options; Enter starts deployment, including when
+   keeping an existing password. Nothing is deployed before confirmation.
 8. **Deployment** — the bundle and the device CLI are pushed to
    `/tmp/capsulad-installer/`. The bundle must carry `capsulad-cli`; a
    `BUNDLE_CLI=0` bundle is refused before the device is touched. The
@@ -123,10 +142,14 @@ core `release.json` for compatibility with older combined releases.
    `capsulad-cli -data-dir <dir> deploy <bundle> -platform <platform> -staging /run -timeout 180s`
    through `start-stop-daemon -S -b -x` (falling back to `setsid`) because the
    stock daemon owns Wi-Fi, and writes `exit=N` to `deploy.log`. The installer
-   reconnects with bounded retries and reads that line. Before deploying it
-   writes `<data-dir>/startup-sound.played` when the jingle is off (creating the
-   data directory first), or removes the marker when the jingle is on; the
-   daemon's one-shot cue follows that choice on its first boot.
+   reconnects to the original network address or selected USB serial with
+   bounded retries and reads that line. For USB health it creates a temporary
+   port forward only for that serial, verifies HTTPS against the pinned device
+   certificate and its hostname SAN, then removes the forward on success,
+   failure or cancellation. A USB serial is never treated as a LAN IP. The
+   installer writes `<data-dir>/startup-sound.played` when the jingle is off
+   (creating the data directory first), or removes the marker when the jingle is
+   on; the daemon's one-shot cue follows that choice on its first boot.
 9. **Administrator password** — shown after deployment, with OSC 52 copy, a
    "change now" key that runs `auth set-password` through stdin, and a required
    "stored" confirmation. Copy it before continuing. Recovery is
@@ -149,10 +172,78 @@ core `release.json` for compatibility with older combined releases.
     `session` and `secret` is migrated into app settings; the vendor file is
     left in place. Otherwise (and on all Alpine installs) a hidden, optional VK
     access token is stored through stdin.
-13. **Summary** — Web UI URL, certificate SHA-256 fingerprint, certificate
-    downloads (`/api/cert.pem`, `/api/ca.pem`) and verification
-    (`capsulad-cli cert status`), installed apps and failures, Wi-Fi state, backup
-    path and the exact rollback command. It states that nothing was deleted.
+13. **Summary** — network installs show the entered network address. After a
+    USB install with Wi-Fi, the URL uses a non-loopback SAN from the pinned
+    certificate verified by the health check; a DNS name must resolve to the
+    speaker on the local network. The Wi-Fi IP may not appear in the certificate and must not be
+    assumed to work in a browser, even after importing the CA. To include an IP,
+    explicitly run `capsulad-cli cert renew -hostname <name> -ip <ip>` in the
+    device shell, restart capsulad and re-import the new certificate. This
+    rotates the certificate and is never performed automatically. Without Wi-Fi
+    or a usable certificate name the installer explains the limitation; the
+    temporary USB tunnel is already closed. The summary also includes the
+    fingerprint, Wi-Fi state, app results, backup and rollback command.
+
+### Recovering a USB install with an epoch-dated certificate
+
+After the device and identity are checked and you confirm Install, the stock
+USB installer compares the device's UTC clock with the host. If the difference
+exceeds 60 seconds it sets the device clock from the host and reads it back;
+failure stops the install before credentials or the daemon are changed. Ensure
+the host clock is correct. Network ADB and SSH clocks are not changed. This
+sets the running clock, not the timezone or persistent time service; an offline
+device without a working RTC can need correction again after a reboot.
+The installer binds the selected `adb devices -l` transport ID before reading
+the board or identity or making the backup, and keeps that binding through the
+review and pre-launch writes. If the transport disappears, rediscover the
+device and prepare a new review; a replacement with the same serial is not
+used for the previous review. If adb cannot report a transport ID, install
+current Android platform-tools and rediscover. After detached launch the
+installer uses the serial again for the existing reconnect and identity checks.
+
+An earlier failed attempt can already have deployed and started the daemon
+with a certificate generated in 1970. `auth init` keeps an existing certificate,
+so retrying health or reinstalling alone cannot repair it. The installer refuses
+an existing expired or not-yet-valid USB certificate without replacing it or
+changing the password. Certificate renewal changes its fingerprint: previously
+trusted browsers and clients must remove the old trust and import the new
+certificate. Review the existing certificate names and supply any additional
+network IP SANs required by your clients; renewal does not preserve custom SANs
+unless supplied again.
+
+For a Rockchip/Fat Capsula already deployed through USB, connect the same
+device, confirm its serial and board, and run the following **on the host**
+after checking the host's UTC date. Replace `<serial>` and `<hostname>` with
+the selected device's values. Do not run the renewal for a valid certificate
+whose existing trust you want to retain:
+
+```sh
+adb devices -l
+date -u
+adb -s <serial> shell date -u
+adb -s <serial> shell date -u -s @"$(date -u +%s)"
+adb -s <serial> shell date -u
+adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert status
+adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert renew -hostname <hostname>
+adb -s <serial> shell /etc/init.d/S99btctl.sh restart
+```
+
+For Amlogic stock use `/data/local/capsulad/capsulad-cli -data-dir
+/data/local/capsulad` in both certificate commands instead, and restart with
+`adb -s <serial> shell /etc/init.d/S99sysmon.sh restart`. Confirm the detected
+platform before choosing a path; these commands are not for Alpine.
+
+If the installed CLI is absent but the failed install's staging directory still
+exists, use `/tmp/capsulad-installer/capsulad-cli` with the same `-data-dir`
+instead. If neither exists, extract the root `capsulad-cli` from the matching
+device's release bundle on the host, push it to a temporary device path with
+`adb -s <serial> push`, and make it executable with `chmod 755`; use that path
+for `cert status` and `cert renew`. Do not execute the device binary on the host.
+The renewal changes only the certificate/key, not the admin password; the
+service restart is required to load the new certificate. Check the printed
+fingerprint and reimport the new certificate before reconnecting. For an
+installation not yet deployed, renew using the staged CLI and then retry the
+installer; there is no installed service to restart yet.
 
 Every step keeps a running log, and back/retry is available where returning is
 safe. The interface is bilingual: English (UK) and Russian are chosen on the
@@ -247,8 +338,8 @@ musl__org.capsulad.simon-1.1.0.tar.gz
 ```
 
 Every `path` is relative to its channel root, uses forward slashes and may not
-escape it. `firmwares` may carry any subset of the three platform keys. Both
-manifests reject an unknown schema, an empty version, duplicate app IDs,
+escape it. `firmwares` may carry any subset of the four known platform keys.
+Both manifests reject an unknown schema, an empty version, duplicate app IDs,
 malformed hashes and unsafe paths before fetching anything. The app archive is
 downloaded only after the core bundle; a missing app channel falls back to the
 core manifest's app list for compatibility.
@@ -362,6 +453,11 @@ On stock, `disable` stops the daemon, restores the vendor init scripts, starts
 the vendor assistant chain and moves the hook aside. The pre-change backup is a
 host-side copy for inspection; rollback does not need it and nothing on the
 device is deleted by the installer.
+
+For USB rollback, reconnect the same cable and use the exact serial chosen by
+the installer, for example `adb -s <serial> shell /etc/init.d/S99btctl.sh disable`
+(or the Amlogic stock command above). Do not use an unqualified `adb shell`
+when multiple devices are attached.
 
 ## Known limits
 

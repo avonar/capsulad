@@ -73,8 +73,8 @@ func (d *Daemon) playVolumeCue() { d.playUISound(sounds.Volume()) }
 
 // audibleMicIndication is the audible half of the live-microphone indication
 // for supervised application captures. It returns an error instead of letting
-// a capture proceed silently: no output device, an explicit zero volume or
-// mute, a cue the mixer cannot open, or a cue that never drains all deny the
+// a capture proceed silently: no output device, zero applied gain or mute, a
+// cue the mixer cannot open, or a cue that never drains all deny the
 // capture. The mixer makes this playback the exclusive source while it runs,
 // and the caller waits for the stream to drain to the output sink rather than
 // accepting queue admission as proof.
@@ -82,8 +82,8 @@ func (d *Daemon) audibleMicIndication(appID string) error {
 	if d.dev == nil || d.dev.Audio() == nil {
 		return fmt.Errorf("no audio output for the microphone indication")
 	}
-	if d.audio == nil || d.audio.MasterVolume() <= 0 {
-		return fmt.Errorf("master volume is zero; raise it to enable microphone capture")
+	if d.audio == nil || d.audio.MasterGain() <= 0 {
+		return fmt.Errorf("master gain is zero; raise volume to enable microphone capture")
 	}
 	if d.audio.Muted() {
 		return fmt.Errorf("microphone is globally muted")
@@ -138,14 +138,17 @@ func (d *Daemon) playMicCue() error {
 		case <-deadline.C:
 			return fmt.Errorf("the microphone cue was not consumed by the mixer")
 		case <-health.C:
-			if d.audio.MasterVolume() <= 0 {
-				return fmt.Errorf("master volume dropped to zero during the microphone cue")
+			if d.audio.MasterGain() <= 0 {
+				return fmt.Errorf("master gain dropped to zero during the microphone cue")
 			}
 			if d.audio.Muted() {
 				return fmt.Errorf("the microphone was muted during the cue")
 			}
 		case ev, ok := <-p.Events():
 			if !ok {
+				if d.audio.MasterGain() <= 0 || !p.AudibleWrite() {
+					return fmt.Errorf("the microphone cue produced no audible output")
+				}
 				return nil
 			}
 			if ev.Notice != nil && ev.Notice.Code != "STREAM_CLOSED" {
@@ -483,36 +486,72 @@ func volumeCells(pct int) []uint16 {
 // after the last volume step.
 const volumeOSDTimeout = 900 * time.Millisecond
 
-// showVolumeOSD overlays the new percentage on the segment display for a
-// moment. It is a system capture like the muted-microphone indication, so the
-// clock resumes on release.
+// showVolumeOSD presents a transient ring progress and, where available, the
+// segment percentage. Both use normal system captures and expire together.
 func (d *Daemon) showVolumeOSD(pct int) {
-	resourceID := ""
-	for _, info := range d.resources {
-		if info.Kind == frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY {
-			resourceID = info.ResourceId
-			break
-		}
-	}
-	if resourceID == "" {
+	if d.stockVolume != nil {
+		d.showStockVolumeOSD(pct)
 		return
+	}
+	segmentID, ringID := "", ""
+	for _, info := range d.resources {
+		switch info.Kind {
+		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
+			segmentID = info.ResourceId
+		case frameworkv1.ResourceKind_RESOURCE_LED_RING:
+			ringID = info.ResourceId
+		}
 	}
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()
-	if d.osdPres == nil {
-		pres, err := d.openAppPresentation(routing.SystemAppID, "", resourceID)
-		if err != nil {
-			return
+	// An active microphone may use a baseline rather than a ring capture.
+	// Avoid covering that baseline while input is open. Captured indications
+	// have priority over this overlay through the router.
+	ringBusy := d.osdMicAdmissions > 0
+	if d.audio != nil {
+		for _, stream := range d.audio.ActiveStreams() {
+			if stream.Input {
+				ringBusy = true
+				break
+			}
 		}
-		d.osdPres = pres
 	}
-	if err := d.updateAppPresentation(routing.SystemAppID, "", d.osdPres, presentations.SegmentFrame(volumeCells(pct), false)); err != nil {
+	if ringBusy {
+		d.closeVolumeRingOSD()
+	}
+	if !ringBusy && ringID != "" && d.dev != nil && d.dev.Platform() != backend.PlatformFatCapsulaStock && d.dev.Ring() != nil {
+		count := d.dev.Ring().Caps().PixelCount
+		if count > 0 {
+			if d.osdRingPres == nil {
+				d.osdRingPres, _ = d.openAppPresentation(routing.SystemAppID, "", ringID)
+			}
+			if d.osdRingPres != nil {
+				pixels := make([]backend.RGB, count)
+				level := max(0, min(100, pct)) * count
+				for i := range pixels {
+					amount := max(0, min(100, level-i*100))
+					pixels[i] = backend.RGB{G: uint8(255 * amount / 100)}
+				}
+				if d.updateAppPresentation(routing.SystemAppID, "", d.osdRingPres, presentations.RingFrame(pixels)) == nil && d.osdRingCapture == "" {
+					if cap, err := d.router.AcquireBackgroundRing(ringID, d.osdRingPres.ID); err == nil {
+						d.osdRingCapture = cap.ID
+					}
+				}
+			}
+		}
+	}
+	if segmentID != "" {
+		if d.osdPres == nil {
+			d.osdPres, _ = d.openAppPresentation(routing.SystemAppID, "", segmentID)
+		}
+		if d.osdPres != nil && d.updateAppPresentation(routing.SystemAppID, "", d.osdPres, presentations.SegmentFrame(volumeCells(pct), false)) == nil && d.osdCapture == "" {
+			if cap, err := d.acquireAppCapture(routing.SystemAppID, "", segmentID, d.osdPres.ID, routing.TouchNone); err == nil {
+				d.osdCapture = cap.ID
+			}
+		}
+	}
+	if d.osdPres == nil && d.osdRingPres == nil {
 		return
-	}
-	if d.osdCapture == "" {
-		if cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, d.osdPres.ID, routing.TouchNone); err == nil {
-			d.osdCapture = cap.ID
-		}
 	}
 	if d.osdTimer != nil {
 		d.osdTimer.Stop()
@@ -533,10 +572,12 @@ func (d *Daemon) hideVolumeOSD() {
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()
 	d.osdGen++
+	d.stockVolumeState = stockVolumeState{}
 	if d.osdTimer != nil {
 		d.osdTimer.Stop()
 		d.osdTimer = nil
 	}
+	d.closeVolumeRingOSD()
 	if d.osdCapture != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.osdCapture)
 		d.osdCapture = ""
@@ -558,6 +599,7 @@ func (d *Daemon) expireVolumeOSD(gen uint64) {
 		return
 	}
 	d.osdTimer = nil
+	d.closeVolumeRingOSD()
 	if d.osdCapture != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.osdCapture)
 		d.osdCapture = ""
@@ -567,4 +609,32 @@ func (d *Daemon) expireVolumeOSD(gen uint64) {
 		d.closeAppPresentation(routing.SystemAppID, "", d.osdPres)
 		d.osdPres = nil
 	}
+}
+
+// closeVolumeRingOSD releases the Mini ring overlay; osdMu is held.
+func (d *Daemon) closeVolumeRingOSD() {
+	if d.osdRingCapture != "" {
+		d.releaseAppCapture(routing.SystemAppID, "", d.osdRingCapture)
+		d.osdRingCapture = ""
+	}
+	if d.osdRingPres != nil {
+		d.closeAppPresentation(routing.SystemAppID, "", d.osdRingPres)
+		d.osdRingPres = nil
+	}
+}
+
+// beginVolumeMicAdmission yields Mini's ring before microphone indication is
+// checked and prevents a volume step from covering a baseline during admission.
+// The lock is not held across the audible cue or stream setup.
+func (d *Daemon) beginVolumeMicAdmission() {
+	d.osdMu.Lock()
+	d.osdMicAdmissions++
+	d.closeVolumeRingOSD()
+	d.osdMu.Unlock()
+}
+
+func (d *Daemon) endVolumeMicAdmission() {
+	d.osdMu.Lock()
+	d.osdMicAdmissions--
+	d.osdMu.Unlock()
 }

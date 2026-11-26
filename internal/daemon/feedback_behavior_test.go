@@ -7,6 +7,7 @@ import (
 	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
+	"capsulad/internal/audio"
 	"capsulad/internal/backend"
 	"capsulad/internal/ids"
 	"capsulad/internal/logbus"
@@ -42,6 +43,128 @@ func feedbackTestDaemon(t *testing.T, infos ...*frameworkv1.ResourceInfo) *Daemo
 		}
 	}
 	return d
+}
+
+// The segment and ring use independent captures but share a generation: a
+// repeated step extends both, zero remains a real digit with an empty ring,
+// and cancellation restores both selected baselines.
+func TestMiniVolumeRingAndSegmentLifecycle(t *testing.T) {
+	const ringID, segmentID = "light.ring.main", "display.segment.front"
+	d := feedbackTestDaemon(t,
+		&frameworkv1.ResourceInfo{ResourceId: ringID, Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING},
+		&frameworkv1.ResourceInfo{ResourceId: segmentID, Kind: frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY})
+	d.dev = backend.NewSimulator(backend.SimulatorOptions{})
+	d.showVolumeOSD(50)
+	d.osdMu.Lock()
+	first, ringPres, segmentPres := d.osdGen, d.osdRingPres, d.osdPres
+	ringCapture, segmentCapture := d.osdRingCapture, d.osdCapture
+	if d.osdTimer != nil { d.osdTimer.Stop() }
+	d.osdMu.Unlock()
+	if ringPres == nil || ringCapture == "" || segmentPres == nil || segmentCapture == "" {
+		t.Fatal("missing volume captures")
+	}
+	pixels, ok := ringPres.RenderRing(d.dev.Ring().Caps(), d.clock.NowNS())
+	if !ok || len(pixels) != 12 {
+		t.Fatalf("ring frame = %v", pixels)
+	}
+	for i, pixel := range pixels {
+		want := backend.RGB{}
+		if i < 6 { want.G = 255 }
+		if pixel != want { t.Fatalf("pixel %d = %v, want %v", i, pixel, want) }
+	}
+	d.showVolumeOSD(0)
+	d.osdMu.Lock()
+	ringPres, segmentPres = d.osdRingPres, d.osdPres
+	if d.osdTimer != nil { d.osdTimer.Stop() }
+	d.osdMu.Unlock()
+	d.expireVolumeOSD(first)
+	d.osdMu.Lock()
+	liveRing, liveSegment := d.osdRingPres, d.osdPres
+	d.osdMu.Unlock()
+	if liveRing != ringPres || liveSegment != segmentPres || liveRing == nil || liveSegment == nil {
+		t.Fatal("stale expiry removed new captures")
+	}
+	pixels, ok = ringPres.RenderRing(d.dev.Ring().Caps(), d.clock.NowNS())
+	if !ok { t.Fatal("zero ring not rendered") }
+	for _, p := range pixels { if p != (backend.RGB{}) { t.Fatalf("zero ring = %v", pixels) } }
+	cells, _, _, ok := segmentPres.RenderSegment(d.dev.Segment().Caps())
+	if !ok || !slices.Equal(cells, volumeCells(0)) { t.Fatalf("zero segment = %v", cells) }
+	d.hideVolumeOSD()
+	d.osdMu.Lock()
+	released := d.osdRingPres == nil && d.osdRingCapture == "" && d.osdPres == nil && d.osdCapture == ""
+	d.osdMu.Unlock()
+	if !released { t.Fatal("volume captures survived cancellation") }
+	if d.router.Current(ringID).SelectedCaptureID != "" || d.router.Current(segmentID).SelectedCaptureID != "" {
+		t.Fatal("volume capture remains selected")
+	}
+}
+
+func TestMiniVolumePreservesMicrophoneRingCapture(t *testing.T) {
+	const ringID, segmentID = "light.ring.main", "display.segment.front"
+	d := feedbackTestDaemon(t,
+		&frameworkv1.ResourceInfo{ResourceId: ringID, Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING},
+		&frameworkv1.ResourceInfo{ResourceId: segmentID, Kind: frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY})
+	d.dev = backend.NewSimulator(backend.SimulatorOptions{})
+	d.user = mustUserStore(t, d.logs)
+	indicator := d.pres.Open(ringID, "listening.app", "run", presentations.Ring)
+	if err := d.pres.Update(indicator, presentations.RingFrame([]backend.RGB{{R: 255}})); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := d.router.Acquire(ringID, indicator.AppID, indicator.RunID, indicator.ID, routing.TouchNone)
+	if err != nil { t.Fatal(err) }
+	if !d.indicationActive(indicator.AppID) { t.Fatal("listening indication not visible") }
+	d.showVolumeOSD(45)
+	d.osdMu.Lock()
+	ringPres, segmentPres := d.osdRingPres, d.osdPres
+	if d.osdTimer != nil { d.osdTimer.Stop() }
+	d.osdMu.Unlock()
+	if ringPres == nil || segmentPres == nil { t.Fatal("missing volume presentations") }
+	if d.router.Current(ringID).SelectedCaptureID != capture.ID || !d.indicationActive(indicator.AppID) {
+		t.Fatal("volume displaced microphone indication")
+	}
+	cells, _, _, ok := segmentPres.RenderSegment(d.dev.Segment().Caps())
+	if !ok || !slices.Equal(cells, volumeCells(45)) { t.Fatalf("volume segment = %v", cells) }
+	d.hideVolumeOSD()
+	d.router.Release(capture.ID, indicator.AppID, indicator.RunID)
+}
+
+func TestMiniVolumeYieldsDuringBaselineMicrophoneAdmission(t *testing.T) {
+	const ringID, segmentID = "light.ring.main", "display.segment.front"
+	d := feedbackTestDaemon(t,
+		&frameworkv1.ResourceInfo{ResourceId: ringID, Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING},
+		&frameworkv1.ResourceInfo{ResourceId: segmentID, Kind: frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY})
+	d.dev = backend.NewSimulator(backend.SimulatorOptions{})
+	d.user = mustUserStore(t, d.logs)
+	indicator := d.pres.Open(ringID, "listening.app", "run", presentations.Ring)
+	if err := d.pres.Update(indicator, presentations.RingFrame([]backend.RGB{{R: 255}})); err != nil { t.Fatal(err) }
+	d.router.SetDefault(ringID, indicator.AppID)
+	d.audio = audio.NewManager(d.ctx, d.clock, d.logs, d.dev.Audio(), audio.Options{
+		IndicationActive: d.indicationActive,
+		IndicationCue: func(string) error {
+			d.showVolumeOSD(65)
+			if !d.indicationActive(indicator.AppID) { t.Error("volume interrupted admission cue") }
+			return nil
+		},
+	})
+	defer d.audio.Close()
+	d.showVolumeOSD(45)
+	if d.indicationActive(indicator.AppID) { t.Fatal("volume did not cover baseline before admission") }
+	d.beginVolumeMicAdmission()
+	if !d.indicationActive(indicator.AppID) { t.Fatal("admission did not restore baseline") }
+	capture, err := d.audio.StartCapture(indicator.AppID, indicator.RunID, audio.CaptureEndpoint, backend.AudioFormat{}, 0, "", "")
+	d.endVolumeMicAdmission()
+	if err != nil { t.Fatalf("baseline microphone capture denied: %v", err) }
+	defer d.audio.StopCapture(capture.ID())
+	d.showVolumeOSD(70)
+	if !d.indicationActive(indicator.AppID) { t.Fatal("volume interrupted active capture") }
+	d.osdMu.Lock()
+	segment := d.osdPres
+	if d.osdTimer != nil { d.osdTimer.Stop() }
+	d.osdMu.Unlock()
+	if segment == nil { t.Fatal("missing segment feedback during capture") }
+	cells, _, _, ok := segment.RenderSegment(d.dev.Segment().Caps())
+	if !ok || !slices.Equal(cells, volumeCells(70)) { t.Fatalf("segment = %v", cells) }
+	d.hideVolumeOSD()
 }
 
 // TestVolumeOSDSupersededTimerKeepsOverlay covers a volume step that lands

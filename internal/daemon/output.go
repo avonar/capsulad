@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"slices"
+	"sync/atomic"
 	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
@@ -45,20 +46,87 @@ type lastWrite struct {
 	pixels       []backend.RGB
 	blankCells   []uint16
 	blankPixels  []backend.RGB
+	stockPixels  [12]backend.RGB
+	stockLast    [12]backend.RGB
 	colonTop     bool
 	colonBottom  bool
 	brightness   float64
 	presentation string
+	updateNS     uint64
 	capture      string
 	valid        bool
 	errAt        time.Time
 	traceAt      time.Time
 }
 
+// ringSubmission identifies exactly the routed content and brightness that
+// the Fat ring driver accepted with at least one nonzero hardware channel.
+type ringSubmission struct {
+	resource, presentation, capture string
+	updateNS                       uint64
+	brightness                     float64
+	pending                        bool
+}
+
+type ringSubmissionState struct {
+	current atomic.Pointer[ringSubmission]
+}
+
+// writeFatRing invalidates the previous proof before starting hardware I/O.
+// Readers never wait for a slow or stuck driver.
+func (s *ringSubmissionState) writeFatRing(ring backend.RingDevice, frame backend.RingFrame, submission ringSubmission) error {
+	pending := submission
+	pending.pending = true
+	s.current.Store(&pending)
+	writer, ok := ring.(interface {
+		WriteRingVisible(backend.RingFrame) (bool, error)
+	})
+	if !ok {
+		s.current.Store(nil)
+		return backend.ErrUnavailable
+	}
+	visible, err := writer.WriteRingVisible(frame)
+	if err == nil && visible {
+		s.current.Store(&submission)
+	} else {
+		s.current.Store(nil)
+	}
+	return err
+}
+
+type indicationStatus uint8
+
+const (
+	indicationLost indicationStatus = iota
+	indicationPending
+	indicationReady
+)
+
+func (s *ringSubmissionState) status(expected ringSubmission) indicationStatus {
+	current := s.current.Load()
+	if current == nil {
+		return indicationLost
+	}
+	submission := *current
+	pending := submission.pending
+	submission.pending = false
+	if submission != expected {
+		return indicationLost
+	}
+	if pending {
+		return indicationPending
+	}
+	return indicationReady
+}
+
 // outputLoop renders the selected presentation into the physical backend.
 // Effects are executed here so apps do not need to stream animation frames.
 func (d *Daemon) outputLoop() {
-	ticker := time.NewTicker(33 * time.Millisecond)
+	interval := 33 * time.Millisecond
+	if d.stockVolume != nil {
+		interval = 16600 * time.Microsecond
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	// Seed the gauge with the loop's own start so a slow daemon bootstrap does
 	// not read as a hung runtime before the first tick.
@@ -74,6 +142,9 @@ func (d *Daemon) outputLoop() {
 		// loop is the physical writer, so a step that stops completing is
 		// exactly the failure the timer exists to end.
 		d.live.beat()
+		if d.stockVolume != nil {
+			d.advanceStockVolume(time.Now())
+		}
 		d.updateSystemRing()
 		for _, info := range d.resources {
 			var (
@@ -100,6 +171,10 @@ func (d *Daemon) outputLoop() {
 			}
 			sel := d.router.Current(info.ResourceId)
 			p, _ := d.pres.Get(sel.SelectedPresentation)
+			var updateNS uint64
+			if p != nil {
+				updateNS = p.LastUpdateNS()
+			}
 			lw := last[key]
 			if lw == nil {
 				lw = &lastWrite{}
@@ -136,7 +211,10 @@ func (d *Daemon) outputLoop() {
 			if ring != nil {
 				var pixels []backend.RGB
 				var rendered bool
-				if p != nil {
+				stock := d.stockVolume != nil && d.stockVolumePixels(sel.SelectedPresentation, &lw.stockPixels)
+				if stock {
+					pixels, rendered = lw.stockPixels[:], true
+				} else if p != nil {
 					pixels, rendered = p.RenderRing(ring.Caps(), d.clock.NowNS())
 				}
 				if !rendered {
@@ -145,17 +223,36 @@ func (d *Daemon) outputLoop() {
 					}
 					pixels = lw.blankPixels
 				}
-				if !ownershipChanged && !brightnessChanged && slices.Equal(pixels, lw.pixels) {
+				fat := d.dev.Platform() == backend.PlatformFatCapsulaStock
+				if !ownershipChanged && !brightnessChanged && slices.Equal(pixels, lw.pixels) &&
+					(!fat || lw.updateNS == updateNS) {
 					continue
 				}
-				if err := ring.WriteRing(backend.RingFrame{Pixels: pixels, Brightness: b}); err != nil {
+				frame := backend.RingFrame{Pixels: pixels, Brightness: b}
+				var err error
+				if fat {
+					err = d.ringSubmission.writeFatRing(ring, frame, ringSubmission{
+						resource: key, presentation: sel.SelectedPresentation,
+						capture: sel.SelectedCaptureID, updateNS: updateNS, brightness: b,
+					})
+				} else {
+					err = ring.WriteRing(frame)
+				}
+				if err != nil {
+					lw.valid = false
 					d.logWriteError(lw, info.ResourceId, err)
 					continue
 				}
-				lw.pixels = pixels
+				if stock {
+					lw.stockLast = lw.stockPixels
+					lw.pixels = lw.stockLast[:]
+				} else {
+					lw.pixels = pixels
+				}
 			}
 			lw.valid = true
 			lw.brightness = b
+			lw.updateNS = updateNS
 			lw.presentation, lw.capture = sel.SelectedPresentation, sel.SelectedCaptureID
 			// Ownership and brightness transitions are always recorded. Opt-in
 			// animation samples are bounded to four records/second/resource;
@@ -212,6 +309,22 @@ func (d *Daemon) indicationActive(appID string) bool {
 		}
 		now := d.clock.NowNS()
 		if kind != presentations.ContentRingEffect && now-p.LastUpdateNS() >= uint64(2*time.Second) {
+			continue
+		}
+		if d.dev.Platform() == backend.PlatformFatCapsulaStock {
+			if info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+				continue
+			}
+			b, present := d.effectiveBrightness(info.ResourceId)
+			if !present {
+				b = 1
+			}
+			if d.ringSubmission.status(ringSubmission{
+				resource: info.ResourceId, presentation: sel.SelectedPresentation,
+				capture: sel.SelectedCaptureID, updateNS: p.LastUpdateNS(), brightness: b,
+			}) == indicationReady {
+				return true
+			}
 			continue
 		}
 		if info.Kind == frameworkv1.ResourceKind_RESOURCE_LED_RING && d.dev.Ring() != nil {

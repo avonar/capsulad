@@ -101,6 +101,11 @@ This reverses the ring order and swaps R and G within each pixel, matching WS281
 The backend applies it to `RingFrame` pixels. The encoder applies a 2.2 gamma curve; the stock
 frames are binary 0/255, so there is no vendor curve to match.
 
+Operator-reported physical alignment on both Mini and Fat places pixel 0 at 12:30, exactly
+15° clockwise from 12:00; pixel indices increase clockwise. On these 12-pixel rings, 12:00
+lies between pixels 11 and 0. A logical animation reference at the top is not the physical
+center of pixel 0. This position report is not a new electrical or optical test.
+
 **Segment map.** Lighting all 30 channels produces "88:88" — four seven-segment digits plus two
 colon dots — driven entirely through `LEDS_MULTI_CTRL_IOCTL_MULTI_SET`. The driver record order is
 neither digit-major nor segment-major; the measured digit/segment → channel table
@@ -167,8 +172,8 @@ mixer. Proof level: electrical gate state plus digital capture.
 
 ## Touch and keys
 
-Input is standard evdev under `/dev/input`. No vendor input protocol is needed: the backend reads
-`struct input_event` and maps keys using the live `gpio-keys` node. Five keys are declared:
+On the Mini, input is standard evdev under `/dev/input`. No vendor input protocol is needed: the
+backend reads `struct input_event` and maps keys using the live `gpio-keys` node. Five keys are declared:
 
 | Device-tree node | `linux,code` | Framework key |
 |---|---|---|
@@ -186,12 +191,12 @@ microphone mute (north), volume up (east), circle/play-pause talk key (south), v
 neutral centre. The centre dismisses alerts and assistant turns and drives stopwatch gestures but
 never summons the assistant; the talk key is `play_pause`.
 
-There is no coordinate panel. `touch.panel.main` advertises `coordinates_available=false` and
-`full_raw_available=false`, while the backend advertises `full_panel_available=true`: all five keys
-and gestures inferred from ordered presses are deliverable. Partial capture receives
-`play_pause`/`center` keys and swipes; full capture additionally recognizes circles while
-forwarding every key, with all system effects suppressed. The user's map is authoritative — east
-is volume up, west is volume down — and direction is not inverted from a single passive trace.
+The Mini has no coordinate panel. `touch.panel.main` advertises `coordinates_available=false` and
+`full_raw_available=false`, while `full_panel_available=true` permits delivery of all five keys.
+In partial capture the app-owned centre/play-pause edges are buffered while a swipe is resolved;
+full capture forwards cardinal/centre keys immediately and suppresses system panel effects.
+The user's map is authoritative — east is volume up, west is volume down — and direction is not
+inverted from a single passive trace.
 
 Raw `/dev/input/event0` captures show the node is `gpio-keys` only, advertising `EV_SYN|EV_KEY`
 (`EV=3`), and that a swipe over the whole panel emits exactly one press + SYN + release + SYN.
@@ -199,10 +204,27 @@ Full-panel up reports `0x72` (`volume_down`), right `0xf8` (`mic_toggle`), down 
 `0x73` (`volume_up`); a swipe anchored at the physical centre can report `0x2c0`
 (`BTN_TRIGGER_HAPPY1`) or `0x246` (`KEY_VOICECOMMAND`) instead. The pad reports one key at a time,
 so a bare volume edge is indistinguishable from a volume tap and the centre key is the only extra
-gesture evidence a single contact adds. The gesture contract therefore treats a centre tap followed
-by a volume edge as the usable centre form, and two opposite volume edges with no centre between
-them inside 400 ms as the full-panel crossing; a lone end-stop key stays a tap. These captures
-prove the event shape, not the deployed resolver's recognition. The full gesture and precedence
+gesture evidence a single contact adds. On the **uncaptured** baseline (no touch capture), every key
+acts on its own edge with no delay. The gesture contract treats the pad as an inferred-key panel: on
+a Mini without coordinates, a crossing that reports only two opposite volume edges is ambiguous (a
+single step or a whole-pad swipe). The framework recognizes a two-contact swipe only with
+distinguishable evidence: a `center` contact released and followed by the opposite-direction edge
+inside the centre gate window (the usable one-key-at-a-time form); the documented
+`opposite -> center -> direction` chain; or a full-panel `volume_down` then `volume_up` close in time
+(or reverse) with no `center` between them. A bare volume edge with no qualifying second contact is
+a volume action; a leading volume edge that later resolves as a full-panel crossing is reverted to
+its pre-step level. This is a **software recognition gap, not a firmware defect to paper over with
+heuristics**. No hardware-claim is made here beyond the observed/reporting contract: device
+confirmation is still required for physical feel and on-device recognition behavior.
+
+Touch capture modes are explicit. Mini **partial gestures** (`TOUCH_PARTIAL_GESTURES`) retains
+framework volume and microphone handling; a winning swipe suppresses buffered app-owned
+constituent edges, otherwise those edges are delivered in order. **Full raw** (`TOUCH_FULL_RAW`)
+suppresses system panel effects and delivers keys and inferred gestures, but does not invent
+coordinates. Fat uses a coordinate panel and has different capture semantics; see
+[Fat input evidence](hardware/fat-capsula-input.md).
+
+The full gesture and precedence
 contract is in [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract); the device proof
 status is in [VERIFICATION.md](VERIFICATION.md#open-gates).
 
@@ -488,7 +510,7 @@ Kernel 4.4.167 on a Capsula Mini rev 4, probed over `adb`.
 | `/proc/bus/input/devices` | one node, `gpio-keys` (event0); no touch panel | probe |
 | `pactl list short sinks/sources` | `alsa_playback` + `alarm`/`ring`/`call`/`purr`/`master`/`snapcast`; `speex` + `call_src`/`mics`/`mics_loopback`/`loopback` at 16 kHz mono | probe |
 | all 30 display channels lit | "88:88" — 4 digits + 2 colon dots | optical |
-| ring pixel 0 | top of the ring; indices 0→11 travel smoothly clockwise; `R,G,B=(255,0,0)` renders red | optical |
+| ring pixel 0 | near the top of the ring; indices 0→11 travel smoothly clockwise; `R,G,B=(255,0,0)` renders red. The exact 12:30 center (15° clockwise from 12:00) is a separate operator position report, not a new optical test | optical |
 | `/sys/class/gpio` | `gpio21` exported at boot by `S50mic-enable` | probe |
 | `WDIOC_GETTIMEOUT` on `/dev/watchdog` | 21 s | probe |
 | `WDIOC_SETOPTIONS(WDIOS_DISABLECARD)` | `ENOTTY` — unsupported | probe |
@@ -781,13 +803,20 @@ A113X unit has been probed. Those subsystems report `PARTIAL`/`UNVERIFIED` rathe
 result. The current gate list, with the evidence needed to close each one, is in
 [VERIFICATION.md](VERIFICATION.md#open-gates).
 
-## Fat Capsula (read-only stock probe, unsupported)
+## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 
-A separate stock RK3308 `evb-dmic-pdm-v13` unit was probed read-only for future
-support. It is **not** a supported target and does not change the Mini capability
-matrix or behavior claims. Evidence and open gates:
+A separate stock RK3308 `evb-dmic-pdm-v13` unit is being brought up as a
+supported target on jailbroken stock firmware only. It does not change the Mini
+capability matrix or behavior claims. Detection must match the exact compatible
+`rockchip,rk3308-evb-dmic-pdm-v13` before the generic `rockchip,rk3308`.
+Capsule-14 is the observed revision (`devinfo` `PLATFORM=Capsule-14`); the same
+operator-calibrated switch, LED and touch mapping is assumed for a hardware-matched
+Capsule-15 but has not been device-verified there. The device operator tested touch,
+lighting, audio and both stock ADB installer transports on Capsule-14. Stock `speex`
+capture mute was verified; an electrical cutoff remains unverified. No Alpine path
+or published release is claimed. Evidence and open gates:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)
 - Input evidence: [fat-capsula-input.md](hardware/fat-capsula-input.md)
 - LED/display evidence: [fat-capsula-lights.md](hardware/fat-capsula-lights.md)
-- Verification status: [VERIFICATION.md](VERIFICATION.md#fat-capsula-read-only-stock-probe-unsupported)
+- Verification status: [VERIFICATION.md](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open)

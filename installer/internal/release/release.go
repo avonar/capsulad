@@ -1,6 +1,6 @@
-// Package release describes, discovers, downloads and stages Capsula Mini
-// release artifacts: one deployment bundle and a set of app archives per
-// firmware platform.
+// Package release describes, discovers, downloads and stages Capsula release
+// artifacts: one deployment bundle and a set of app archives per firmware
+// platform.
 //
 // A release is a JSON manifest plus files addressed relative to it. The same
 // manifest shape is produced by cmd/stage-release, served by GitHub Releases
@@ -28,11 +28,12 @@ const ManifestFile = "release.json"
 
 // Platforms lists every firmware platform a release may carry, in the order
 // the installer presents them.
-var Platforms = []string{"rockchip-stock", "amlogic-stock", "amlogic-alpine"}
+var Platforms = []string{"rockchip-stock", "fat-capsula-stock", "amlogic-stock", "amlogic-alpine"}
 
 // Labels are the human names used when a manifest does not carry one.
 var Labels = map[string]string{
-	"rockchip-stock": "Jailbroken stock (Rockchip RK3308)",
+	"rockchip-stock":     "Jailbroken stock (Rockchip RK3308)",
+	"fat-capsula-stock":  "Jailbroken stock (Fat Capsula RK3308)",
 	"amlogic-stock":  "Jailbroken stock (Amlogic A113X)",
 	"amlogic-alpine": "Alpine Linux (Amlogic A113X)",
 }

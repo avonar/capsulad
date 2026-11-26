@@ -629,7 +629,7 @@ test("manifest is a classic QuickJS script describing the colour game", () => {
 });
 
 test("startup owns ring, score, panel and speaker through documented streams", () => {
-  const h = runApp({ scenario: [pressKeys(["mic_toggle"], atRound(1))] });
+  const h = runApp({ scenario: [pressKeys(["up"], atRound(1))] });
   const services = h.opened.map((record) => record.service + "/" + record.method);
   assert.deepEqual(services, [
     PRESENTATION_SERVICE + "/Open",
@@ -696,7 +696,7 @@ test("startup owns ring, score, panel and speaker through documented streams", (
 test("a 12-pixel ring centres north red on pixel 0 with clockwise neighbours", () => {
   const h = runApp({
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   const frame = firstColoredFrame(h);
   assert.equal(frame.pixels.length, 12);
@@ -707,7 +707,7 @@ test("a 16-pixel ring still centres each side on its cardinal direction", () => 
   const h = runApp({
     random: () => 0.26, // east / yellow
     resources: defaultResources({ ring: { ring: { pixelCount: 16, supportsRgb: true } } }),
-    scenario: [pressKeys(["volume_up"], atRound(1))],
+    scenario: [pressKeys(["right"], atRound(1))],
   });
   const frame = firstColoredFrame(h);
   assert.equal(frame.pixels.length, 16);
@@ -718,7 +718,7 @@ test("a 10-pixel ring keeps every side non-empty and angularly centred", () => {
   const h = runApp({
     random: () => 0.01, // north / red
     resources: defaultResources({ ring: { ring: { pixelCount: 10, supportsRgb: true } } }),
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   const frame = firstColoredFrame(h);
   assert.equal(frame.pixels.length, 10);
@@ -728,10 +728,10 @@ test("a 10-pixel ring keeps every side non-empty and angularly centred", () => {
 // --- colour and tone pairing ----------------------------------------------
 
 const PAIRS = [
-  [0.01, "mic_toggle", "red", RED, [0, 1, 11], FREQUENCIES[0]],
-  [0.26, "volume_up", "yellow", YELLOW, [2, 3, 4], FREQUENCIES[1]],
-  [0.51, "play_pause", "green", GREEN, [5, 6, 7], FREQUENCIES[2]],
-  [0.76, "volume_down", "blue", BLUE, [8, 9, 10], FREQUENCIES[3]],
+  [0.01, "up", "red", RED, [0, 1, 11], FREQUENCIES[0]],
+  [0.26, "right", "yellow", YELLOW, [2, 3, 4], FREQUENCIES[1]],
+  [0.51, "down", "green", GREEN, [5, 6, 7], FREQUENCIES[2]],
+  [0.76, "left", "blue", BLUE, [8, 9, 10], FREQUENCIES[3]],
 ];
 
 for (const [randomValue, key, colorName, color, pixels, frequency] of PAIRS) {
@@ -774,7 +774,7 @@ test("the four colour tones and the error tone are distinct", () => {
   const h = runApp({
     random: () => 0.01,
     scenario: [
-      pressKeys(["volume_down"], atRound(1)), // wrong: error cue
+      pressKeys(["left"], atRound(1)), // wrong: error cue
     ],
   });
   assert.ok(h.audio.chunks.length >= 2, "expected a colour tone and an error tone");
@@ -793,7 +793,7 @@ test("the four colour tones and the error tone are distinct", () => {
 test("the app loads every packaged WAV and sends its PCM verbatim", () => {
   const h = runApp({
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   assert.deepEqual(
     h.packageReads,
@@ -873,7 +873,7 @@ test("the parser requires padding for an odd final chunk", () => {
   const source = new Uint8Array(readFileSync(join(appDir, "audio", "red-long.wav")));
   const valid = appendOddChunk(source, true);
   const good = runApp({
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
     readPackageFile(path) {
       if (path === "audio/red-long.wav") return valid;
       return new Uint8Array(readFileSync(join(appDir, path)));
@@ -939,8 +939,8 @@ test("a correct repeat grows the sequence and the score", () => {
   const h = runApp({
     random: () => values[Math.min(index++, values.length - 1)],
     scenario: [
-      pressKeys(["mic_toggle"], atRound(1)),
-      pressKeys(["mic_toggle", "volume_up"], atRound(2)),
+      pressKeys(["up"], atRound(1)),
+      pressKeys(["up", "right"], atRound(2)),
     ],
   });
   assert.ok(h.logs.some((line) => line.includes("round=2 sequence=12 score=1")));
@@ -974,11 +974,11 @@ test("a side key pressed during playback is ignored", () => {
   let injected = false;
   const h = runApp({
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
     onRingFrame: (pixels, ctl) => {
       if (injected || !isColored(pixels)) return;
       injected = true;
-      ctl.queueInput([press("volume_down", ctl.nowNs()), release("volume_down", ctl.nowNs())]);
+      ctl.queueInput([press("left", ctl.nowNs()), release("left", ctl.nowNs())]);
     },
   });
   assert.ok(!h.logs.some((line) => line.includes("game over")));
@@ -992,8 +992,8 @@ test("a wrong side key shows error feedback, the final score and retries", () =>
   const h = runApp({
     random: () => 0.01,
     scenario: [
-      pressKeys(["volume_down"], atRound(1)), // symbol 4, expected 1
-      pressKeys(["mic_toggle"], atFinalScore),
+      pressKeys(["left"], atRound(1)), // symbol 4, expected 1
+      pressKeys(["up"], atFinalScore),
     ],
     onRingFrame: (pixels, ctl) => {
       const white = pixels.every(
@@ -1002,7 +1002,7 @@ test("a wrong side key shows error feedback, the final score and retries", () =>
       if (injected || !white) return;
       injected = true;
       // A press during the error display must not start a nested game.
-      ctl.queueInput([press("mic_toggle", ctl.nowNs()), release("mic_toggle", ctl.nowNs())]);
+      ctl.queueInput([press("up", ctl.nowNs()), release("up", ctl.nowNs())]);
     },
   });
 
@@ -1050,11 +1050,36 @@ test("holding the centre exits and releases tone, input, captures and output", (
   );
 });
 
+test("a cancelled centre hold does not exit on its synthetic release", () => {
+  const h = runApp({
+    scenario: [
+      {
+        when: atRound(1),
+        events: (ctl) => {
+          const down = ctl.nowNs();
+          return [
+            press("center", down),
+            {
+              resourceId: PANEL_RESOURCE,
+              monotonicTimeNs: String(down + 900000000),
+              gesture: { id: "cancelled", phase: "cancelled" },
+            },
+            release("center", down + 900000000),
+            press("up", down + 900000001),
+          ];
+        },
+      },
+    ],
+  });
+  assert.ok(!h.logs.some((line) => line.includes("centre held")));
+  assert.ok(h.logs.some((line) => line.includes("round complete score=1")));
+});
+
 test("a centre tap during playback pauses the replay and resumes it", () => {
   let injected = false;
   const h = runApp({
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
     onRingFrame: (pixels, ctl) => {
       if (injected || !isColored(pixels)) return;
       injected = true;
@@ -1129,7 +1154,7 @@ test("without a four-digit display the ring and tones remain a playable game", (
   const h = runApp({
     resources: defaultResources().filter((r) => r.resourceId !== SEGMENT_RESOURCE),
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   assert.ok(h.logs.some((line) => line.includes("no score display")));
   assert.equal(
@@ -1147,7 +1172,7 @@ test("a refused score capture degrades to the no-display game", () => {
   const h = runApp({
     refusedCaptures: [SEGMENT_RESOURCE],
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   assert.ok(
     h.logs.some((line) => line.includes("score display capture refused; continuing without it")),
@@ -1163,7 +1188,7 @@ test("a display with fewer than four digits is not used", () => {
       segment: { segment: { digitCount: 2, supportsColon: true, supportsDecimalPoints: true } },
     }),
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   assert.ok(
     h.logs.some((line) => line.includes("score display has 2 digits; running without a score display")),
@@ -1185,7 +1210,7 @@ test("omits colon and decimal points when the display lacks them", () => {
       },
     }),
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1))],
+    scenario: [pressKeys(["up"], atRound(1))],
   });
   assert.ok(h.segmentFrames.length > 0);
   assert.ok(h.segmentFrames.every((frame) => frame.colon === false), "no colon");

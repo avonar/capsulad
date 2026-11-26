@@ -17,10 +17,12 @@ import (
 
 	clockv1 "capsulad/gen/go/capsulad/contracts/clock/v1"
 	ringv1 "capsulad/gen/go/capsulad/contracts/ring/v1"
+	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/backend"
 	"capsulad/internal/dcron"
 	"capsulad/internal/presentations"
 	"capsulad/internal/presets"
+	"capsulad/internal/registry"
 	"capsulad/internal/ringpalette"
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
@@ -144,6 +146,28 @@ func TestBuiltinSystemAppsWithoutInstalledPackages(t *testing.T) {
 	}
 	if kind := ring.ContentKind(); kind != presentations.ContentRingEffect {
 		t.Fatalf("ring baseline content = %v", kind)
+	}
+}
+
+// A Fat install exposes Ring but no Clock settings, timers, or alert owner.
+func TestFatCapsulaRegistersRingWithoutClock(t *testing.T) {
+	d := feedbackTestDaemon(t, &frameworkv1.ResourceInfo{
+		ResourceId: "light.ring.main", Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING,
+	})
+	defer d.logs.Close()
+	d.dev = fatIndicationBackend{}
+	reg, err := registry.Open(t.TempDir(), d.logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.reg = reg
+	newBuiltins(d)
+
+	if _, ok := d.reg.Get(clockAppID); ok {
+		t.Fatal("Clock is advertised on Fat Capsula")
+	}
+	if app, ok := d.reg.Get(ringAppID); !ok || !hasProvide(app.Manifest.Provides, "led_ring_controller") {
+		t.Fatal("Fat Capsula lost its Ring provider")
 	}
 }
 

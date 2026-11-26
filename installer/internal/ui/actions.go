@@ -91,10 +91,11 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 				m.setLanguage(langEN)
 			case 1:
 				m.setLanguage(langRU)
-			case 2:
-				m.status = m.cat.statusCapsulaUnsupported
-			case 3:
+			case 2, 3:
+				m.fatCapsula = m.firstIx == 2
+				m.firmwareIx = 0
 				m.screen = screenFirmware
+				m.status = ""
 			}
 		case "esc", "q":
 			return true, tea.Quit
@@ -106,10 +107,12 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		case "up", "k":
 			m.firmwareIx = 0
 		case "down", "j":
-			m.firmwareIx = 1
+			if !m.fatCapsula {
+				m.firmwareIx = 1
+			}
 		case "enter":
 			m.firmware = device.FirmwareStock
-			if m.firmwareIx == 1 {
+			if !m.fatCapsula && m.firmwareIx == 1 {
 				m.firmware = device.FirmwareAlpine
 			}
 			m.screen = screenAddress
@@ -121,12 +124,44 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		return true, nil
 
 	case screenAddress:
+		if m.firmware == device.FirmwareStock {
+			switch s {
+			case "tab":
+				if m.usbTransport {
+					if m.addrInput.Value() == m.usbSerial {
+						m.addrInput.SetValue("")
+					}
+					m.usbSerial = ""
+					m.usbTransportID = ""
+					m.usbTransport = false
+				} else {
+					m.usbTransport = true
+				}
+				m.status = ""
+				return true, nil
+			case "enter":
+				m.status = ""
+				if m.usbTransport {
+					m.usbDevices = nil
+					return true, m.startOp(opDiscoverUSB)
+				}
+				if strings.TrimSpace(m.addrInput.Value()) == "" {
+					m.status = m.cat.statusAddressEmpty
+					return true, nil
+				}
+				return true, m.startOp(opPrepare)
+			case "esc":
+				m.screen = screenFirmware
+				return true, nil
+			}
+			return false, nil
+		}
 		if s == "enter" {
 			if strings.TrimSpace(m.addrInput.Value()) == "" {
 				m.status = m.cat.statusAddressEmpty
 				return true, nil
 			}
-			if m.firmware == device.FirmwareAlpine && m.sshPassInput.Value() == "" && strings.TrimSpace(m.sshKeyInput.Value()) == "" {
+			if m.sshPassInput.Value() == "" && strings.TrimSpace(m.sshKeyInput.Value()) == "" {
 				m.status = m.cat.statusAlpineCreds
 				return true, nil
 			}
@@ -134,12 +169,10 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			return true, m.startOp(opPrepare)
 		}
 		if s == "tab" || s == "shift+tab" {
-			if m.firmware == device.FirmwareAlpine {
-				if s == "tab" {
-					m.fieldIx = (m.fieldIx + 1) % 4
-				} else {
-					m.fieldIx = (m.fieldIx + 3) % 4
-				}
+			if s == "tab" {
+				m.fieldIx = (m.fieldIx + 1) % 4
+			} else {
+				m.fieldIx = (m.fieldIx + 3) % 4
 			}
 			return true, nil
 		}
@@ -148,6 +181,27 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			return true, nil
 		}
 		return false, nil
+
+	case screenUSB:
+		switch s {
+		case "up", "k":
+			if m.usbIx > 0 {
+				m.usbIx--
+			}
+		case "down", "j":
+			if m.usbIx < len(m.usbDevices)-1 {
+				m.usbIx++
+			}
+		case "enter":
+			if m.usbIx >= 0 && m.usbIx < len(m.usbDevices) {
+				m.usbSerial = m.usbDevices[m.usbIx].Serial
+				m.usbTransportID = m.usbDevices[m.usbIx].TransportID
+				return true, m.startOp(opPrepare)
+			}
+		case "esc":
+			m.screen = screenAddress
+		}
+		return true, nil
 
 	case screenConfirm:
 		if m.passEditing {
@@ -667,6 +721,8 @@ func (m *model) startOp(kind opKind) tea.Cmd {
 	switch kind {
 	case opPrepare:
 		return m.prepareCmd()
+	case opDiscoverUSB:
+		return m.discoverUSBCmd()
 	case opDeploy:
 		return m.deployCmd()
 	case opWiFiStatus:
@@ -698,6 +754,8 @@ func (m *model) opLabel(kind opKind) string {
 	switch kind {
 	case opPrepare:
 		return m.cat.opPrepare
+	case opDiscoverUSB:
+		return m.cat.opDiscoverUSB
 	case opDeploy:
 		return m.cat.opDeploy
 	case opWiFiStatus:
@@ -714,13 +772,51 @@ func (m *model) opLabel(kind opKind) string {
 	return m.cat.opWorking
 }
 
+func selectAppProvider(core release.Provider, apps release.AppsProvider, appsErr error, explicit bool) (release.Provider, error) {
+	if appsErr != nil {
+		if explicit {
+			return nil, appsErr
+		}
+		return core, nil
+	}
+	return release.NewCombinedProvider(core, apps), nil
+}
+
+func requireFatCapsulaBundle(selected bool, manifest *release.Manifest) error {
+	if !selected {
+		return nil
+	}
+	if manifest == nil {
+		return errors.New("Fat Capsula requires a release manifest with a fat-capsula-stock bundle")
+	}
+	if _, ok := manifest.Firmwares[string(device.PlatformFatCapsulaStock)]; !ok {
+		return errors.New("the selected release has no Fat Capsula bundle; use an offline release tree that includes fat-capsula-stock")
+	}
+	return nil
+}
+
+func (m *model) discoverUSBCmd() tea.Cmd {
+	ctx := m.ctx
+	path := m.opts.ADBPath
+	return func() tea.Msg {
+		devices, err := device.ListADBDevices(ctx, path)
+		return opDoneMsg{kind: opDiscoverUSB, usbDevices: devices, err: err}
+	}
+}
+
 func (m *model) prepareCmd() tea.Cmd {
 	opts := m.opts
 	firmware := m.firmware
+	usbTransport := m.usbTransport && m.firmware == device.FirmwareStock
+	usbTransportID := m.usbTransportID
 	addr := strings.TrimSpace(m.addrInput.Value())
+	if usbTransport {
+		addr = m.usbSerial
+	}
 	user := m.sshUserInput.Value()
 	pass := m.sshPassInput.Value()
 	key := strings.TrimSpace(m.sshKeyInput.Value())
+	fatCapsula := m.fatCapsula
 	ctx := m.ctx
 	logf := m.logFunc()
 	progress := m.progressFunc()
@@ -736,6 +832,10 @@ func (m *model) prepareCmd() tea.Cmd {
 		if opts.ArtifactsDir != "" {
 			coreProvider, manifest, err := release.OfflineProvider(opts.ArtifactsDir)
 			if err != nil {
+				res.err = err
+				return res
+			}
+			if err := requireFatCapsulaBundle(fatCapsula, manifest); err != nil {
 				res.err = err
 				return res
 			}
@@ -759,24 +859,30 @@ func (m *model) prepareCmd() tea.Cmd {
 				res.err = err
 				return res
 			}
+			if err := requireFatCapsulaBundle(fatCapsula, manifest); err != nil {
+				res.err = err
+				return res
+			}
 			logf("release %s", manifest.Version)
 			coreProvider := release.NewRemoteProvider(f, manifest)
-			provider = coreProvider
 
 			appFetcher := release.NewFetcher(appsBase(opts), opts.CacheDir)
 			appFetcher.Log = logf
 			appFetcher.Progress = func(label string, done, total int64) { progress(label, done, total) }
 			logf("fetching the app channel from %s", appFetcher.AppsURL())
 			appManifest, appErr := appFetcher.FetchAppsManifest(ctx)
-			if appErr != nil {
-				if opts.AppsURL != "" || opts.AppsTag != "" {
-					res.err = appErr
-					return res
-				}
-				logf("app channel unavailable (%v); using apps embedded in the core release", appErr)
-			} else {
+			var appProvider release.AppsProvider
+			if appErr == nil {
 				logf("app channel %s", appManifest.Version)
-				provider = release.NewCombinedProvider(coreProvider, release.NewRemoteAppsProvider(appFetcher, appManifest))
+				appProvider = release.NewRemoteAppsProvider(appFetcher, appManifest)
+			}
+			provider, err = selectAppProvider(coreProvider, appProvider, appErr, opts.AppsURL != "" || opts.AppsTag != "")
+			if err != nil {
+				res.err = err
+				return res
+			}
+			if appErr != nil {
+				logf("app channel unavailable (%v); using apps embedded in the core release", appErr)
 			}
 		}
 
@@ -797,10 +903,21 @@ func (m *model) prepareCmd() tea.Cmd {
 			dev = sshDev
 			logf("SSH to %s as %s (host key pinned on first use)", addr, user)
 		default:
-			adb := device.NewADB(opts.ADBPath, addr)
+			var adb *device.ADB
+			if usbTransport {
+				bound, err := device.NewUSBADB(opts.ADBPath, addr).BindUSBTransport(usbTransportID)
+				if err != nil {
+					res.err = err
+					return res
+				}
+				adb = bound
+				logf("ADB USB transport %s (transport ID %s)", addr, usbTransportID)
+			} else {
+				adb = device.NewADB(opts.ADBPath, addr)
+				logf("ADB network transport to %s", adb.Addr())
+			}
 			adb.Log = logf
 			dev = adb
-			logf("ADB to %s", adb.Addr())
 		}
 
 		err := dev.Connect(ctx)
@@ -825,6 +942,14 @@ func (m *model) prepareCmd() tea.Cmd {
 		}
 		logf("detected %s (%s, %s)", det.Platform.Label(), det.Platform, det.Arch)
 		if err := device.CheckFirmware(firmware, det.Platform); err != nil {
+			res.err = err
+			return res
+		}
+		product := device.ProductMini
+		if fatCapsula {
+			product = device.ProductFatCapsula
+		}
+		if err := device.CheckProduct(product, det.Platform); err != nil {
 			res.err = err
 			return res
 		}
@@ -898,25 +1023,53 @@ func (m *model) deployCmd() tea.Cmd {
 	expectedIdentity := m.identity
 
 	var before install.BeforeLaunch
-	if configured && mode == passKeep {
-		logf(m.cat.logKeepingPassword)
-	} else {
+	if !(configured && mode == passKeep) {
 		before = func(ctx context.Context) error { return inst.ApplyPassword(ctx, password, hostname, addr) }
+	}
+	if configured {
+		inst.TLSName = ""
+	} else {
+		inst.TLSName = hostname
 	}
 
 	return func() tea.Msg {
 		res := opDoneMsg{kind: opDeploy}
 		if configured && mode == passKeep {
+			logf(m.cat.logKeepingPassword)
+		}
+		if adb, ok := inst.Dev.(*device.ADB); ok && adb.USB {
+			if !adb.USBTransportBound() {
+				res.err = errors.New("USB session is no longer bound to the reviewed device; go back, rediscover it and prepare a new installation review")
+				return res
+			}
+			if err := adb.Connect(ctx); err != nil {
+				res.err = fmt.Errorf("reviewed USB transport is no longer available; go back, rediscover it and prepare a new installation review: %w", err)
+				return res
+			}
+			detected, err := device.Detect(ctx, adb)
+			if err != nil {
+				res.err = fmt.Errorf("recheck USB board before installation; if disconnected, rediscover the device and prepare a new review: %w", err)
+				return res
+			}
+			if detected.Platform != inst.Platform {
+				res.err = fmt.Errorf("USB board changed before installation: expected %s, got %s", inst.Platform, detected.Platform)
+				return res
+			}
+		}
+		// ADB has no cryptographic transport identity; check before writes.
+		if err := inst.VerifyIdentity(ctx, expectedIdentity); err != nil {
+			res.err = err
+			return res
+		}
+		if err := inst.PrepareUSBInstall(ctx); err != nil {
+			res.err = err
+			return res
+		}
+		if configured && mode == passKeep {
 			if err := inst.VerifyKeptCredentials(ctx); err != nil {
 				res.err = err
 				return res
 			}
-		}
-		// Confirm the peer before sending the admin password; ADB has no
-		// cryptographic transport identity.
-		if err := inst.VerifyIdentity(ctx, expectedIdentity); err != nil {
-			res.err = err
-			return res
 		}
 		// Credentials are created before the detached launch: a fresh daemon
 		// only opens its HTTPS listener when they exist at startup.
@@ -1089,6 +1242,21 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.kind {
+	case opDiscoverUSB:
+		m.usbDevices = msg.usbDevices
+		m.usbIx = 0
+		if len(msg.usbDevices) == 1 && msg.usbDevices[0].State == device.ADBConnected {
+			m.usbSerial = msg.usbDevices[0].Serial
+			m.usbTransportID = msg.usbDevices[0].TransportID
+			return m, m.startOp(opPrepare)
+		}
+		for i, d := range m.usbDevices {
+			if d.State == device.ADBConnected {
+				m.usbIx = i
+				break
+			}
+		}
+		m.screen = screenUSB
 	case opPrepare:
 		m.det = msg.det
 		m.authState = msg.auth
@@ -1184,7 +1352,7 @@ func (m *model) showError(msg opDoneMsg) {
 	m.errCanSkip = false
 	m.errCanAddr = false
 	switch msg.kind {
-	case opPrepare:
+	case opPrepare, opDiscoverUSB:
 		m.backScreen = screenAddress
 		m.errCanBack = true
 	case opDeploy:

@@ -26,8 +26,8 @@ func TestDigitGlyphs(t *testing.T) {
 
 func TestKeyDigit(t *testing.T) {
 	want := map[string]int{
-		"mic_toggle": 1, "volume_up": 2, "play_pause": 3,
-		"volume_down": 4, "center": 5,
+		"up": 1, "right": 2, "down": 3,
+		"left": 4, "center": 5,
 	}
 	for key, digit := range want {
 		if got := KeyDigit(key); got != digit {
@@ -112,6 +112,93 @@ func filled(n int, px capsulad.RGB) []capsulad.RGB {
 		out[i] = px
 	}
 	return out
+}
+
+func TestPixelCheckSequenceAndBounds(t *testing.T) {
+	for step := range 6 {
+		frame, got, active := PixelCheck(2, uint64(step)*300_000_000)
+		if !active || got != step {
+			t.Fatalf("step %d: got %d active=%v", step, got, active)
+		}
+		want := make([]capsulad.RGB, 2)
+		switch step % 3 {
+		case 0:
+			want[step/3].R = 255
+		case 1:
+			want[step/3].G = 255
+		case 2:
+			want[step/3].B = 255
+		}
+		if !slices.Equal(frame, want) {
+			t.Fatalf("step %d: got %v want %v", step, frame, want)
+		}
+	}
+	if _, _, active := PixelCheck(2, 1_800_000_000); active {
+		t.Fatal("sequence did not end")
+	}
+	if _, _, active := PixelCheck(65, 0); active {
+		t.Fatal("unbounded ring sequence")
+	}
+}
+
+func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
+	point := func(radius, degrees float64) (float64, float64) {
+		angle := degrees * math.Pi / 180
+		return 0.5 + radius*0.5*math.Sin(angle), 0.5 - radius*0.5*math.Cos(angle)
+	}
+	white := func(level uint8) capsulad.RGB {
+		return capsulad.RGB{R: level, G: level, B: level}
+	}
+	for _, tc := range []struct {
+		name          string
+		radius, angle float64
+		base          uint8
+		highlight     map[int]uint8
+	}{
+		{"centre", 0, 15, 255, nil},
+		{"inside at pixel zero", 0.4, 15, 153, map[int]uint8{0: 255}},
+		{"inside between pixels", 0.4, 30, 153, map[int]uint8{0: 255, 1: 255}},
+		{"inside quarter between pixels", 0.4, 22.5, 153, map[int]uint8{0: 255, 1: 187}},
+		{"edge at pixel zero", 1, 15, 0, map[int]uint8{0: 255}},
+		{"edge at next pixel", 1, 45, 0, map[int]uint8{1: 255}},
+		{"edge quarter between pixels", 1, 22.5, 0, map[int]uint8{0: 255, 1: 85}},
+		{"edge between pixels", 1, 30, 0, map[int]uint8{0: 255, 1: 255}},
+		{"north wraps around", 1, 0, 0, map[int]uint8{11: 255, 0: 255}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y := point(tc.radius, tc.angle)
+			frame := TouchRing(12, x, y)
+			want := filled(12, white(tc.base))
+			for i, level := range tc.highlight {
+				want[i] = white(level)
+			}
+			if !slices.Equal(frame, want) {
+				t.Fatalf("touch %v,%v: got %v, want %v", x, y, frame, want)
+			}
+		})
+	}
+	// Corners lie outside the inscribed touch circle and stay at edge brightness.
+	corner := TouchRing(12, 1, 0)
+	if corner[1] != white(255) {
+		t.Fatalf("corner should be edge-localized: %v", corner)
+	}
+	if got := TouchRing(1, 0.5, 0); !slices.Equal(got, filled(1, white(255))) {
+		t.Fatalf("single-pixel ring: %v", got)
+	}
+	north := TouchRing(24, 0.5, 0)
+	wantNorth := filled(24, white(0))
+	wantNorth[23] = white(255)
+	if !slices.Equal(north, wantNorth) {
+		t.Fatalf("24-pixel north: %v", north)
+	}
+	for _, tc := range []struct {
+		pixels int
+		x, y   float64
+	}{{0, 0.5, 0.5}, {-1, 0.5, 0.5}, {12, math.NaN(), 0}, {12, 0, math.NaN()}, {12, 1.1, 0}, {12, 0, -0.1}, {12, math.Inf(1), 0}} {
+		if TouchRing(tc.pixels, tc.x, tc.y) != nil {
+			t.Fatalf("invalid touch accepted: %+v", tc)
+		}
+	}
 }
 
 func TestToneDetector(t *testing.T) {

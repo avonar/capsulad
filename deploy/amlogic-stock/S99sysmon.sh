@@ -164,7 +164,7 @@ EOF
 }
 
 vendor_start() {
-    start-stop-daemon -S -x sysmon -b -- -logtosyslog 2>/dev/null && \
+    start-stop-daemon -S -x sysmon -b -- -logtosyslog >>"$BOOTLOG" 2>&1 && \
         log "started the vendor sysmon supervisor"
 }
 

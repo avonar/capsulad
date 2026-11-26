@@ -50,6 +50,7 @@ default_version() {
 platform_libc() {
     case "$1" in
     rockchip-stock) echo gnu ;;
+    fat-capsula-stock) echo gnu ;;
     amlogic-stock) echo gnu ;;
     amlogic-alpine) echo musl ;;
     *) return 1 ;;
@@ -59,6 +60,7 @@ platform_libc() {
 boot_hook() {
     case "$1" in
     rockchip-stock) echo deploy/rockchip-stock/S99btctl.sh ;;
+    fat-capsula-stock) echo deploy/fat-capsula-stock/S99btctl.sh ;;
     amlogic-alpine) echo deploy/amlogic-alpine/capsulad ;;
     *) echo deploy/amlogic-stock/S99sysmon.sh ;;
     esac

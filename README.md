@@ -25,7 +25,10 @@ Can't program? It's ok, everyone is vibecoding these days. The `capsulad` projec
 # Installation
 
 >[!IMPORTANT]
->Currently only Rockchip and Amlogic Capsula Minis are supported. Fat Capsula support is coming very soon. Like, I hope that it's here less than a week after initial release.
+>Rockchip and Amlogic Capsula Minis are supported. Fat Capsula requires jailbroken stock
+>firmware and a matching offline installer bundle; it has no built-in Clock. See the
+>[Capsule-14 operator test record](docs/VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
+>Capsule-15 is not device-verified.
 
 You need:
 1. VK Capsula Mini with either jailbroken stock software or Alpine Linux (Amlogic only)

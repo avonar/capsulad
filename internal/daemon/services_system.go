@@ -119,12 +119,26 @@ func (s *settingsService) UpdateSettings(ctx context.Context, req *frameworkv1.U
 		// explicit state is built here rather than lost at the wire.
 		patch.Wakewords = []settings.WakewordBinding{}
 	}
+	micChange := ownsUpdateField(req.UpdateFields, "microphone_muted")
+	if micChange {
+		s.d.physicalMicMu.Lock()
+	}
 	snap, err := s.d.user.Update(req.ExpectedRevision, patch, req.UpdateFields)
+	if micChange {
+		if err == nil && snap.Values.MicrophoneMuted {
+			s.d.wake.SetMuted(true)
+			s.d.audio.BlockCapture()
+		}
+		s.d.physicalMicMu.Unlock()
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "stale") {
 			return nil, status.Error(codes.Aborted, err.Error())
 		}
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if micChange {
+		s.d.applyEffectiveMicMute()
 	}
 	return s.d.settingsSnapshot(snap), nil
 }

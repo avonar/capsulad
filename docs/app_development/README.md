@@ -39,9 +39,14 @@ when told. The platform handles installation, sandboxing, identity, routing and 
 | Target | Platform value | Notes |
 |---|---|---|
 | Capsula Mini, Rockchip stock firmware | `rockchip-stock` | RK3308. aarch64, glibc 2.33. Kernel supports mount-namespace sandboxing only. |
+| Fat Capsula, jailbroken stock firmware (Capsule-14 operator-tested; Capsule-15 hardware-match gated, not verified) | `fat-capsula-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, aarch64, glibc 2.33. No Alpine path, segment display or built-in Clock. No known software-controlled microphone GPIO gate. Query resources rather than assuming availability. |
 | Capsula Mini, Amlogic A113X stock firmware | `amlogic-stock` | aarch64, **glibc 2.28**. Same framework contract; the clock panel's vendor ABI is unrecovered, so it reports `UNVERIFIED`. |
 | Capsula Mini, Amlogic A113X on Alpine Linux | `amlogic-alpine` | aarch64, musl. Package ABIs must contain `musl`; a glibc-linked native package is rejected at install/launch. |
 | Host simulator | `simulator` | Full virtual segment display, LED ring, five-key panel, microphone and speaker. Runs on a development host, accepts every package a device accepts. |
+
+On Fat Capsula, the ring resource uses only channels 1–36; the separate indicator has no
+runtime/app output contract. Microphone capture follows the normal policy requiring the
+visible routed ring and audible cue. These contracts do not establish end-to-end device output.
 
 An Amlogic app sees the same framework contract as on the Rockchip unit; only the advertised
 subsystem backends and their status details differ. Do not assume a resource exists because the

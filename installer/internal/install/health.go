@@ -21,11 +21,6 @@ const HealthPath = "/healthz"
 
 // PinnedTLSConfig trusts exactly the device's server certificate. There is no
 // insecure mode: a wrong or mismatched certificate fails the handshake.
-//
-// The certificate is self-signed by `auth init` and may carry the device
-// hostname and its LAN IP. When the address the user typed is not in the SANs
-// but the certificate names a hostname, that name is verified instead: chain
-// and name are both still checked against the pinned leaf.
 func PinnedTLSConfig(certPEM []byte, address string) (*tls.Config, error) {
 	certs, name, err := pinnedPool(certPEM, address)
 	if err != nil {
@@ -38,7 +33,20 @@ func PinnedTLSConfig(certPEM []byte, address string) (*tls.Config, error) {
 	}, nil
 }
 
-func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) {
+// PinnedTLSConfigForName verifies a forwarded connection against an explicit
+// certificate identity, never the local forwarding address or USB serial.
+func PinnedTLSConfigForName(certPEM []byte, serverName string) (*tls.Config, error) {
+	if strings.TrimSpace(serverName) == "" {
+		return nil, fmt.Errorf("device certificate hostname is required for USB health checks")
+	}
+	certs, _, err := pinnedPool(certPEM, serverName)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: certs, ServerName: serverName}, nil
+}
+
+func certificatePool(certPEM []byte) (*x509.CertPool, *x509.Certificate, error) {
 	pool := x509.NewCertPool()
 	var leaf *x509.Certificate
 	rest := certPEM
@@ -53,7 +61,7 @@ func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) 
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, "", fmt.Errorf("parse server certificate: %w", err)
+			return nil, nil, fmt.Errorf("parse server certificate: %w", err)
 		}
 		pool.AddCert(cert)
 		if leaf == nil {
@@ -61,7 +69,15 @@ func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) 
 		}
 	}
 	if leaf == nil {
-		return nil, "", fmt.Errorf("no PEM certificate in the device's server.crt")
+		return nil, nil, fmt.Errorf("no PEM certificate in the device's server.crt")
+	}
+	return pool, leaf, nil
+}
+
+func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) {
+	pool, leaf, err := certificatePool(certPEM)
+	if err != nil {
+		return nil, "", err
 	}
 	host := hostOnly(address)
 	if err := leaf.VerifyHostname(host); err == nil {
@@ -74,6 +90,42 @@ func pinnedPool(certPEM []byte, address string) (*x509.CertPool, string, error) 
 		return pool, leaf.IPAddresses[0].String(), nil
 	}
 	return nil, "", fmt.Errorf("device certificate has no name matching %s", host)
+}
+
+// browserCertificateNames lists non-loopback SANs on the pinned leaf. The
+// chosen health-check name can be localhost, but its temporary forward is gone
+// by the time the summary is shown.
+func browserCertificateNames(certPEM []byte) []string {
+	for len(certPEM) > 0 {
+		block, rest := pem.Decode(certPEM)
+		if block == nil {
+			return nil
+		}
+		certPEM = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil
+		}
+		var names []string
+		for _, name := range cert.DNSNames {
+			lower := strings.ToLower(strings.TrimSuffix(name, "."))
+			if lower == "" || lower == "localhost" || strings.HasSuffix(lower, ".localhost") ||
+				strings.Contains(name, "*") || net.ParseIP(name) != nil || cert.VerifyHostname(name) != nil {
+				continue
+			}
+			names = append(names, name)
+		}
+		for _, ip := range cert.IPAddresses {
+			if !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast() {
+				names = append(names, ip.String())
+			}
+		}
+		return names
+	}
+	return nil
 }
 
 // hostOnly strips an ADB or SSH port from the user-entered address.
@@ -97,6 +149,12 @@ func HTTPSBase(addr string, port int) string {
 // base URL is normally https://<device>:8443; tests point it at an in-process
 // TLS server.
 func WaitHealth(ctx context.Context, certPEM []byte, base string, interval time.Duration, log func(string, ...any)) error {
+	return WaitHealthWithName(ctx, certPEM, base, "", interval, log)
+}
+
+// WaitHealthWithName checks a forwarded endpoint while verifying the TLS peer
+// against its device certificate DNS identity.
+func WaitHealthWithName(ctx context.Context, certPEM []byte, base, serverName string, interval time.Duration, log func(string, ...any)) error {
 	if interval <= 0 {
 		interval = time.Second
 	}
@@ -104,7 +162,12 @@ func WaitHealth(ctx context.Context, certPEM []byte, base string, interval time.
 	if err != nil {
 		return err
 	}
-	tlsCfg, err := PinnedTLSConfig(certPEM, u.Host)
+	var tlsCfg *tls.Config
+	if serverName != "" {
+		tlsCfg, err = PinnedTLSConfigForName(certPEM, serverName)
+	} else {
+		tlsCfg, err = PinnedTLSConfig(certPEM, u.Host)
+	}
 	if err != nil {
 		return err
 	}

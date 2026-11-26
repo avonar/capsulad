@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"capsulad/internal/backend/profile"
 )
 
 func TestProbeMicEnableGPIO(t *testing.T) {
@@ -33,6 +35,21 @@ func TestProbeMicEnableGPIOExplicitConfigWins(t *testing.T) {
 	}
 	if b.cfg.MicEnableGPIO != 7 {
 		t.Fatalf("backend GPIO = %d, want explicit 7", b.cfg.MicEnableGPIO)
+	}
+}
+
+func TestFatIgnoresLegacyMicEnableScript(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/init.d/S50mic-enable"), "MIC_EN_GPIO=42\n")
+	cfg := ConfigFor(profile.RK3308FatStock)
+	cfg.RootPrefix = root
+	b, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if b.cfg.MicEnableGPIO != 0 {
+		t.Fatalf("Fat backend GPIO = %d, want no GPIO gate", b.cfg.MicEnableGPIO)
 	}
 }
 

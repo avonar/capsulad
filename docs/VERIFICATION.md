@@ -29,7 +29,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
-| Panel input and gestures | Device: evdev shape and centre→edge delivery | Full-capture circles, hold summon and full-panel crossing unconfirmed with the deployed resolver | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
+| Panel input and gestures | Device: evdev key shape and edge-ordered delivery; simulator/unit: gesture-recognition contract | Physical gesture feel, cross-device consistency, wakeword-device handoff; Mini single-edge physical swipe is indistinguishable from a lone key edge and must not be claimed as multi-contact recognition; full-capture circles/hold/sweep remain device confirmation gates | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
 | Microphone gate and mute | Device: electrical GPIO state plus digital capture | Acoustic isolation beyond the measured loop unmeasured | [HARDWARE.md](HARDWARE.md#microphone-gate-and-mute) |
 | Audio routing and mixer | Device: digital output (`master.monitor`) | Acoustic level, the 60 dB taper and room response unmeasured | [HARDWARE.md](HARDWARE.md#audio), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
 | Bluetooth, A2DP and AVRCP | Device: D-Bus state and one real source | Conformant SBC SEP acceptance, sustained listening, pre-daemon incoming connection, real AVRCP PDUs | [HARDWARE.md](HARDWARE.md#bluetooth) |
@@ -69,8 +69,11 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 ### Display, ring and brightness
 
 - Channel counts and both channel maps match the device tree and render correctly on hardware: the
-  clock face is correct, ring pixel 0 is at the top, travel is clockwise, and RGB order is correct.
-  All 30 segment channels lit produce "88:88" (optical). The maps are in
+  clock face is correct, ring travel is clockwise, and RGB order is correct. The operator reports
+  that physical pixel 0 on both Mini and Fat is centered at 12:30, exactly 15° clockwise from
+  12:00, which lies between pixels 11 and 0. This position report is not a new electrical or
+  optical test; a logical top reference is distinct from the LED center. All 30 segment channels
+  lit produce "88:88" (optical). The maps are in
   [HARDWARE.md](HARDWARE.md#displays-and-led-ring).
 - The clock wrote a real segment frame; the ring's active window outside the current local time
   produced its explicit all-zero baseline frame, and a bounded window opened and closed the
@@ -89,8 +92,9 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   Both volume releases were consumed by the gestures. Plain volume taps resolved as `tier=keys`
   on the press edge with no deferral, and opposite volume edges 1.5–3.3 s apart stayed steps.
 - The pad reports one key at a time, so a centre and an edge never overlap; the released-centre
-  window is the usable form. Recognition of a full-panel crossing, full-capture circles and the
-  700 ms hold summon remains open; see [Open gates](#open-gates).
+  window is the usable form. A physical swipe reported as a single key pair is indistinguishable
+  from a tap. Recognition of a full-panel crossing, full-capture circles and the 700 ms hold
+  summon remains open; these earlier uncaptured observations do not verify partial-capture buffering.
 
 ### Microphone gate and privacy indication
 
@@ -107,10 +111,11 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 
 - A 1 kHz tone from an app reached `master.monitor`; a conversation ducked it to 0.25× with about a
   150 ms fade (digital output).
-- The canonical master taper is host-pinned: exact silence at 0 and unity at 1, 5 % → −57 dB,
+- The non-Fat master taper is host-pinned: exact silence at 0 and unity at 1, 5 % → −57 dB,
   50 % → −30 dB, equal dB steps per position step; full-scale S16 and hot F32 through the real mix
-  loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. These are
-  digital-output measurements; perceived loudness is unmeasured.
+  loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. Fat uses
+  the separately recovered stock PulseAudio curve; the above taper values do not apply there.
+  These are digital-output measurements; perceived loudness is unmeasured.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
@@ -289,8 +294,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 
 - **Namespaces and seccomp.** The stock kernel offers mount namespaces only. Sandboxing is a
   read-only mount namespace plus a distinct UID; native apps are trusted code.
-- **Raw touch coordinates.** There is no coordinate panel: `coordinates_available=false` and
-  `full_raw_available=false`. Full-panel delivery remains available.
+- **Mini raw touch coordinates.** The Mini has no coordinate panel: `coordinates_available=false`
+  and `full_raw_available=false`. Full-panel key delivery remains available. Fat has a coordinate
+  panel; see the Fat Capsula operator testing below.
 - **Amlogic bring-up.** Both Amlogic A113X platforms are implemented, but nothing on that board was
   probed. The stock clock panel's vendor ABI is unrecovered, so it is reported `UNVERIFIED`; no
   parity with the RK3308 is claimed.
@@ -406,13 +412,103 @@ device, acoustic or optical gate.
     migration/token, jingle choice) and the ADB identity-mismatch abort path. The host suites and a
     read-only detect/backup run pass; no full install through the TUI is recorded.
 
-## Fat Capsula (read-only stock probe, unsupported)
+## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 
-A separate RK3308 `evb-dmic-pdm-v13` unit was probed read-only for future support.
-It is not a supported target and does not change the Mini capability matrix or
-behavior/certification claims. Evidence:
+A separate RK3308 `evb-dmic-pdm-v13` target runs on jailbroken stock firmware only.
+All Fat Capsula hardware testing recorded here was performed by the device operator
+on a real Capsule-14 running jailbroken stock firmware. Host tests and firmware analysis
+are separate evidence. The operator reports testing the touch panel, gestures and centre
+radius; LED ring channels and physical layout; the physical microphone mute switch,
+microphone input and speaker output; and the installer over both USB ADB and network ADB.
+This does not certify other revisions or cover every gesture, audio route, installer
+recovery path, or subsequent build.
+
+Operator observations establish EV_SW bit 4 = 0 muted and 1 unmuted; a clockwise
+twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a separate G/R/B
+indicator (`led37`–`led39`); and normalized touch `x = rawY`, `y = 1 - rawX`.
+The mappings are assumed for hardware-matched Capsule-15, not device-verified there.
+The framework fails closed on unknown switch state and keeps software mute independent.
+There is no built-in Clock on Fat and no known software-controlled microphone GPIO gate.
+No published release is claimed.
+
+**Stock microphone mute (Capsule-14, digital capture).** The operator streamed mono S16LE
+at 16 kHz from the stock PulseAudio `speex` source with `parec` and measured sample peaks.
+The source delivered nonzero samples with the switch unmuted and all-zero samples with
+the switch muted. `pactl` reported `Mute: no` → `Mute: yes` at unchanged 100% volume.
+The six-channel `mics` source stayed unmuted at 100% but delivered zeros in both positions,
+so it cannot establish whether the switch also cuts the microphones electrically. This
+verifies mute on the normal stock capture path, not an electrical cutoff or capsulad capture.
+
+The Fat mute contract specifies steady red logical pixels 4–7, immediate
+transitions, and distinct framework playback cues on effective mute edges.
+Host regression coverage exercises submitted simulator ring frames and switch
+state reconciliation; it is not optical or acoustic evidence. On an authorized
+device, check all four positions and both sounds while toggling the physical
+switch and software preference, including overlapping mutes, startup and
+restoration of the selected ring baseline.
+
+Hardware Test's Fat partial-mode press feedback tracks held physical contacts
+using opt-in `WatchInput.observe_contacts` ID-only snapshots; default input
+subscribers are unchanged. A stationary two-finger raw chord switches to
+partial gesture logging after both lifts, restart restores raw mode, and press
+feedback releases to black. Partial circles remain framework volume controls.
+Host checks do not establish physical touch behavior or emitted light.
+
+**Stock volume ring host evidence.** The public Capsule-14 44.90 OTA and extracted
+`voice-agent` binary are identified by hashes in
+[fat-capsula-lights.md](hardware/fat-capsula-lights.md#volume-animation-recovered-from-public-stock-firmware-static-analysis).
+On macOS, the following focused race-enabled command uses the extracted stock
+`volume.json` and `volume_mute.json` supplied locally (they are not bundled):
+
+```sh
+CAPSULAD_STOCK_LED_DIR=/tmp/capsula14-stock CGO_ENABLED=1 \
+  go test -race -ldflags='-linkmode=external' ./internal/daemon \
+  -run 'TestStockVolume|TestVolumeOSDSupersededTimerKeepsOverlay|TestStartup' -count=1
+```
+
+The real-asset test checks that 1% selects day frame 3, placing leading
+entry 0 at logical pixel 0 (`00/46/3c`) and leaving pixel 9 dark. It samples
+the advancing fill across the ring, checks 50% frame 179 at pixel 0
+(`57/cb/00`), and checks the mute frame at 415 ms at pixel 0 (`00/54/48`).
+Synthetic tests identify every asset entry and destination, including the
+omitted wrap companion, and cover frame lifetime, repeated-step continuity and deadline extension, capture
+expiry and cleanup. An operator reported the previous mapping lit channels 1–3
+at low volume instead of the 12:30 pixel; the corrected mapping has not been
+checked optically. These checks exercise the host renderer and routing, not an
+optical output measurement. Asset availability, the 16.6 ms output cadence
+under device load, output brightness, physical direction, interaction with
+other captures, day/night selection and continuous
+adjustment parity still need device verification. The framework's retargeting
+and fade are approximations, not proven copies of stock timing.
+
+Mini volume progress is framework-generated rather than decoded from Fat's
+13-color-entry assets; Mini stock ring assets use 12 colors per frame. The
+focused race-enabled host regressions `TestMiniVolumeRingAndSegmentLifecycle`,
+`TestMiniVolumePreservesMicrophoneRingCapture`,
+`TestMiniVolumeYieldsDuringBaselineMicrophoneAdmission`, and
+`TestMiniVolumeBackendFrames` cover capture generations, captured and baseline
+listening indications, admission, segment feedback, zero, cancellation, ring
+backend frames and release. Router priority tests
+cover foreground and background acquisition in both orders and restoration.
+On macOS, `CGO_ENABLED=1 go test -race -ldflags='-linkmode=external' ./internal/routing ./internal/daemon -run 'TestBackgroundRing|TestMiniVolume|TestStockVolume|TestVolumeOSD' -count=1`
+passed. These are host checks, not evidence of physical brightness, orientation
+or timing on Rockchip or Amlogic Mini. No device access was performed.
+
+On a deployed Fat unit, use Hardware Test to observe each logical ring pixel
+in red, green and blue, then check the white touch-direction markers and
+all-white centre response. The visual run also performs an audio check; it
+requires an unmuted public state and terminates if mute or an unavailable state
+is detected. Stop that run, set `capsulad-cli settings app
+org.capsulad.hardwaretest mute_observe=true`, then start the app to observe switch
+state logs and the normal indicator without ring, touch or audio captures. Stop
+it and set `mute_observe=false` before restarting the visual test; the setting is
+read once at startup. Polling is not atomic.
+These use normal app and daemon interfaces, not raw channel or switch probing.
+The visual and mute checks require an operator; host tests are not a substitute.
+
+Detailed evidence and remaining limits:
 
 - Platform evidence: [fat-capsula-platform.md](hardware/fat-capsula-platform.md)
 - Input evidence: [fat-capsula-input.md](hardware/fat-capsula-input.md)
 - LED/display evidence: [fat-capsula-lights.md](hardware/fat-capsula-lights.md)
-- Hardware index: [HARDWARE.md](HARDWARE.md#fat-capsula-read-only-stock-probe-unsupported)
+- Hardware index: [HARDWARE.md](HARDWARE.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open)

@@ -51,6 +51,8 @@ type Audio struct {
 	PlaybackFormat   string
 	PlaybackRateHz   int
 	PlaybackChannels int
+	// StockVolumeCurve selects the Fat firmware's PulseAudio master taper.
+	StockVolumeCurve bool
 	CaptureFormat    string
 	CaptureRateHz    int
 	CaptureChannels  int
@@ -76,6 +78,13 @@ type LED struct {
 	SysfsClassDir string
 	// DefaultPath is the device a bring-up tool drives without -ring.
 	DefaultPath string
+	// RingChannelPrefix names the 1-based monochrome LED class channels of a
+	// calibrated RGB ring. Empty means this profile has no such ring.
+	RingChannelPrefix string
+	// StockVolumeAnimation is the vendor-provided volume frame table, when
+	// present on the stock image. It is not distributed with capsulad.
+	StockVolumeAnimation string
+	StockVolumeMuteAnimation string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -130,6 +139,13 @@ type Input struct {
 	// (KEY_VOICECOMMAND is the neutral centre on the RK3308 panel and the
 	// assistant key on the Amlogic panel) is decided here, not in code.
 	KeyOverrides map[int]string
+	// RotateTouch maps normalized evdev coordinates to the physical panel:
+	// x = raw y, y = 1 - raw x. The zero value preserves the evdev axes.
+	RotateTouch bool
+	// PhysicalMicSwitch reports a hardware microphone mute switch.
+	PhysicalMicSwitch bool
+	// CoordinateCenterRadius is the provisional normalized Fat panel center radius.
+	CoordinateCenterRadius float32
 }
 
 // Watchdog describes the hardware liveness timer.
@@ -216,6 +232,13 @@ type Brightness struct {
 	AnimationStep float64
 }
 
+// MuteIndicator selects the contiguous logical pixels and transition timing.
+type MuteIndicator struct {
+	Start  int64
+	Count  int64
+	NoFade bool
+}
+
 // Profile is one device configuration. It is inert data.
 type Profile struct {
 	ID       string
@@ -232,6 +255,8 @@ type Profile struct {
 	Architecture Architecture
 	Memory       Memory
 	Brightness   Brightness
+	// MuteIndicator describes the framework's muted microphone ring capture.
+	MuteIndicator MuteIndicator
 
 	// VendorProcesses is the stock assistant chain replaced by -supersede auto.
 	VendorProcesses []string
@@ -341,6 +366,103 @@ var RK3308Rev4Stock = Profile{
 		Tick:          100 * time.Millisecond,
 		AnimationStep: 0.06,
 	},
+	VendorProcesses: []string{"sysmon", "voice-agent"},
+}
+
+// RK3308FatStock is the Fat VK Capsula (RK3308 evb-dmic-pdm-v13) on the
+// jailbroken stock Buildroot image. It has no microphone gate GPIO, segment
+// display or Mini ring path. Its LED-class ring uses a separate channel map.
+var RK3308FatStock = Profile{
+	ID:       "rk3308-fat-capsula-stock",
+	Platform: "fat-capsula-stock",
+
+	Model: Model{
+		BoardRevision:      "Capsule-14",
+		ModelFallback:      "Fat Capsula (RK3308, from stock image metadata)",
+		SoC:                "Rockchip RK3308",
+		SoCMatch:           "rk3308",
+		KernelFallback:     "unknown",
+		ImageModelFallback: "Fat Capsula (RK3308, from stock image metadata)",
+	},
+	Serial: Serial{
+		Path:   "/proc/cpuinfo",
+		Fields: []string{"Serial", "Serial Number"},
+	},
+	Audio: Audio{
+		Sink:             "master",
+		Source:           "speex",
+		MicEnableGPIO:    0,
+		PlaybackFormat:   s16le,
+		PlaybackRateHz:   48000,
+		PlaybackChannels: 2,
+		StockVolumeCurve: true,
+		CaptureFormat:    s16le,
+		CaptureRateHz:    16000,
+		CaptureChannels:  1,
+	},
+	LED: LED{
+		TopLEDsPath:       "",
+		MultiCtrlPath:     "",
+		SysfsClassDir:     "/sys/class/leds",
+		DefaultPath:       "",
+		RingChannelPrefix: "led",
+		StockVolumeAnimation: "/usr/share/voice-agent/led/volume.json",
+		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
+		WS2812Channels:    36,
+		WS2812Pixels:      12,
+		MultiCtrlChannels: 0,
+		SegmentDigits:     0,
+		SegmentsPerDigit:  0,
+		Gamma:             2.2,
+	},
+	Input: Input{
+		EventDir:          "/dev/input",
+		EventPrefix:       "event",
+		KeymapCompatible:  "gpio-keys",
+		RotateTouch:       true,
+		PhysicalMicSwitch: true,
+		CoordinateCenterRadius: 0.22,
+	},
+	Watchdog: Watchdog{
+		Path:           "/dev/watchdog",
+		DefaultTimeout: 30 * time.Second,
+		StatusID:       "rockchip.syswatchdog",
+		Nowayout:       false,
+	},
+	Wifi: Wifi{
+		StockConfigPaths: []string{
+			"/etc/wpa_supplicant.conf",
+			"/etc/wpa_supplicant/wpa_supplicant.conf",
+		},
+		StockCtrlDirs:     []string{"/var/run/wpa_supplicant", "/run/wpa_supplicant"},
+		RestoreConfigPath: "/etc/wpa_supplicant.conf",
+		AdoptStock:        true,
+	},
+	Deploy: Deploy{
+		InitScript:          "/etc/init.d/S99btctl.sh",
+		BootHookName:        "S99btctl.sh",
+		StagingReserveBytes: 26 << 20,
+		DataReserveBytes:    8 << 20,
+		ExtractionRatio:     2,
+		BundleMaxFileBytes:  64 << 20,
+		BundleMaxTotalBytes: 128 << 20,
+		BundleMaxEntries:    8192,
+		DataPartitionMiB:    78.5,
+		DaemonBinaryMiB:     40,
+	},
+	Architecture: Architecture{
+		Target:      "aarch64",
+		Accepted:    []string{"aarch64", "arm64"},
+		ABIContains: "linux",
+		MaxGLIBC:    "2.33",
+	},
+	Memory: Memory{
+		PhysicalMiB: 240,
+		HeapLimitMB: 80,
+		GCPercent:   50,
+	},
+	Brightness: RK3308Rev4Stock.Brightness,
+	MuteIndicator: MuteIndicator{Start: 4, Count: 4, NoFade: true},
 	VendorProcesses: []string{"sysmon", "voice-agent"},
 }
 

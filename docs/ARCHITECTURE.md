@@ -73,22 +73,24 @@ registered name.
 
 ## Board profiles and backends
 
-Three hardware configurations are supported. The Capsula Mini rev 4 runs the stock Rockchip
+Four hardware configurations are supported. The Capsula Mini rev 4 runs the stock Rockchip
 firmware (RK3308, aarch64 glibc 2.33); the Capsula Mini on Amlogic A113X runs either its
-jailbroken stock Buildroot image (aarch64 glibc 2.28) or Alpine Linux (aarch64 musl). Board
-specifics are inert data in `internal/backend/profile`; the backends and deployment layers
-(`internal/backend/rockchip`, `internal/backend/amlogic`, `deploy/rockchip-stock`,
-`deploy/amlogic-stock`, `deploy/amlogic-alpine`) apply them, and hardware-agnostic packages take
-the values they need from the composition root. Device knowledge that is not a knob is shared by
-both boards through `internal/backend/linuxdev` and `internal/backend/syswatchdog`. A complete
-virtual backend (`-platform simulator`, neutral profile) implements the same contracts for
-development and tests.
+jailbroken stock Buildroot image (aarch64 glibc 2.28) or Alpine Linux (aarch64 musl). The Fat
+Capsula (RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`) runs jailbroken stock firmware only
+(aarch64 glibc 2.33); Capsule-14 is observed and Capsule-15 is hardware-match gated. Board
+specifics are inert data in `internal/backend/profile`; the backends and deployment layers apply
+them, and hardware-agnostic packages take the values they need from the composition root. Device
+knowledge that is not a knob is shared through `internal/backend/linuxdev` and
+`internal/backend/syswatchdog`. A complete virtual backend (`-platform simulator`, neutral
+profile) implements the same contracts for development and tests.
 
-Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine`
+Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine|fat-capsula-stock`
 (`rockchip` is an alias for `rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
-unrecovered and is reported `UNVERIFIED` rather than guessed. See [HARDWARE.md](HARDWARE.md) for
-the measured hardware facts and [DEVELOPMENT.md](DEVELOPMENT.md#amlogic-a113x-targets) for the
-Amlogic build recipes.
+unrecovered and is reported `UNVERIFIED` rather than guessed. Fat Capsula has no Alpine path,
+segment display or known software-controlled microphone GPIO gate. Its mappings follow
+Capsule-14 operator observations and are assumed but unverified on hardware-matched Capsule-15.
+See [VERIFICATION.md](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open)
+for the scope and limits of the operator's hardware checks.
 
 ## Output, input and audio
 
@@ -97,11 +99,14 @@ presentation eligible; the latest eligible capture wins; release, crash and app 
 the selected default baseline. No selected presentation means an explicit blank hardware frame,
 not "skip writing".
 
-Five discrete panel keys support partial and full capture modes, with centre-gated swipe gestures,
-a step-then-cancel full-panel crossing of two opposite volume edges (a bare single volume edge is
-a volume step), and full-capture circle detection. No contact is ever deferred, so every key acts
-on its own edge; a full-panel crossing reverts its already-applied leading step instead of
-delaying it. A recognized swipe reaches current media through the standard media contract over
+Mini's five discrete panel keys support partial and full capture modes and inferred swipes.
+Uncaptured keys act on their own edges; a full-panel crossing of opposite volume edges reverts
+its already-applied leading step. Mini partial capture instead buffers app-owned centre and
+play-pause edges for exclusive swipe resolution, while full capture forwards keys immediately.
+A physical swipe reported as one key pair cannot be distinguished from a tap. Fat uses a
+coordinate panel with touchdown classification; the Capsule-14 operator tested its centre
+radius. See [touch modes](app_development/output-input.md#touch-capture-modes).
+A recognized uncaptured swipe reaches current media through the standard media contract over
 the app bus — routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app provider, otherwise
 `BluetoothMediaService.Command` — never through a private daemon→hardware path.
 
@@ -126,8 +131,8 @@ with run lifecycle, settings, routing ownership and app-bus endpoints. Their fun
 published as the public contracts `capsulad.contracts.clock.v1.ClockService` and
 `capsulad.contracts.ring.v1.RingService`.
 
-The clock starts at every normal boot when the segment display capability exists, because it owns
-the timers, alarms and stopwatch; the ring runs only while it is the selected ring/display
+The Clock is registered and starts at normal boot when the segment display capability exists;
+Fat Capsula has no built-in Clock. The Ring runs only while it is the selected ring/display
 provider, and neither manifest boot flag nor a restart overrides that rule. `-single-app` is the
 one mode that starts neither unless it names it. See
 [app_development/standard-contracts.md](app_development/standard-contracts.md) and

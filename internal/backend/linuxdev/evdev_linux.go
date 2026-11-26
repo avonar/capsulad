@@ -22,19 +22,23 @@ const (
 	evSyn = 0
 	evKey = 1
 	evAbs = 3
+	evSw  = 5
 
-	synReport = 0
+	synReport   = 0
+	synDropped  = 3
 
 	absX          = 0x00
 	absY          = 0x01
 	absPressure   = 0x18
 	absMTSlot     = 0x2f
+	absMTTouchMajor = 0x30
 	absMTPosX     = 0x35
 	absMTPosY     = 0x36
 	absMTTracking = 0x39
 	absMTPressure = 0x3a
 
-	btnTouch = 0x14a
+	btnTouch     = 0x14a
+	swMicInsert  = 0x0004
 
 	// eviocsetClockID is EVIOCSCLOCKID: _IOW('E', 0xa0, int). It selects the
 	// clock an evdev device stamps its events with.
@@ -53,6 +57,15 @@ type evdevTouch struct {
 	fds     []int
 }
 
+type mtSlotState struct {
+	tracking int
+	x, y     float32
+	pressure float32
+	hasPres  bool
+	touching bool
+	release  bool
+}
+
 type evdevDevice struct {
 	path        string
 	fd          int
@@ -60,8 +73,21 @@ type evdevDevice struct {
 	x, y        axis
 	hasAbs      bool
 	hasPressure bool
+	rotateTouch bool
+	singleX     float32
+	singleY     float32
+	hasSwitch   bool
 	touching    bool
 	pressure    float32
+	slot        int
+	dropped     bool
+	hasMT       bool
+	maxSlots    int
+	slots       []mtSlotState
+	switchState int
+	switchKnown bool
+	// switchReader overrides the ioctl in tests.
+	switchReader func(int, int) (int, bool)
 	// monotonic is true when the device accepted EVIOCSCLOCKID(CLOCK_MONOTONIC)
 	// and therefore stamps kernel events on the monotonic clock. Otherwise the
 	// default CLOCK_REALTIME timestamps are used.
@@ -116,6 +142,12 @@ func (t *evdevTouch) Caps() backend.TouchCaps {
 // eventPrefix and returns the combined panel, or nil when there is none.
 // rootPrefix roots the paths against an extracted firmware tree.
 func ProbeEvdev(rootPrefix, eventDir, eventPrefix string, keys KeyMap) backend.TouchDevice {
+	return ProbeEvdevWithRotation(rootPrefix, eventDir, eventPrefix, keys, false)
+}
+
+// ProbeEvdevWithRotation optionally maps normalized coordinates to the panel's
+// physical orientation (x = raw y, y = 1 - raw x).
+func ProbeEvdevWithRotation(rootPrefix, eventDir, eventPrefix string, keys KeyMap, rotateTouch bool) backend.TouchDevice {
 	dir := filepath.Join(rootPrefix, eventDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -134,6 +166,7 @@ func ProbeEvdev(rootPrefix, eventDir, eventPrefix string, keys KeyMap) backend.T
 		if err != nil {
 			continue
 		}
+		dev.rotateTouch = rotateTouch
 		t.devices = append(t.devices, dev)
 	}
 	if len(t.devices) == 0 {
@@ -142,12 +175,58 @@ func ProbeEvdev(rootPrefix, eventDir, eventPrefix string, keys KeyMap) backend.T
 	return t
 }
 
+
+func readSwitchState(fd, code int) (int, bool) {
+	buf := make([]byte, 8)
+	req := eviocgsw(len(buf))
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), req, uintptr(unsafe.Pointer(&buf[0])))
+	if errno != 0 {
+		return 0, false
+	}
+	idx := code / 64
+	if idx >= len(buf)/8 {
+		return 0, false
+	}
+	word := binary.LittleEndian.Uint64(buf)
+	if code >= 64 {
+		// only first word supported for this switch
+	}
+	if word&(1<<uint(code%64)) != 0 {
+		return 1, true
+	}
+	return 0, true
+}
+
+func eviocgsw(size int) uintptr {
+	const iocRead = 2
+	return uintptr(iocRead<<30 | size<<16 | int('E')<<8 | 0x1b)
+}
+
+// emitSwitchState samples the kernel's current latched state rather than a
+// queued edge: an old unmute event must not override a newer physical mute.
+// A failed read is explicitly unknown, which keeps microphone admission closed.
+func (d *evdevDevice) emitSwitchState(emit func(backend.InputEvent)) {
+	reader := d.switchReader
+	if reader == nil {
+		reader = readSwitchState
+	}
+	v, ok := reader(d.fd, swMicInsert)
+	d.switchState, d.switchKnown = v, ok
+	if !ok {
+		v = -1
+	}
+	emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: v}})
+}
+
 func openEvdev(path string, keys KeyMap) (*evdevDevice, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	dev := &evdevDevice{path: path, fd: fd, keys: keys, monotonic: setEventClock(fd)}
+	if bitSet(fd, evSw, swMicInsert) {
+		dev.hasSwitch = true
+	}
 	if bitSet(fd, evAbs, absX) || bitSet(fd, evAbs, absMTPosX) {
 		dev.hasAbs = true
 		dev.x = absAxis(fd, absMTPosX)
@@ -155,6 +234,21 @@ func openEvdev(path string, keys KeyMap) (*evdevDevice, error) {
 		if dev.x.max == 0 {
 			dev.x = absAxis(fd, absX)
 			dev.y = absAxis(fd, absY)
+		}
+	}
+	if bitSet(fd, evAbs, absMTSlot) {
+		info := absAxis(fd, absMTSlot)
+		dev.hasMT = true
+		dev.maxSlots = int(info.max) + 1
+		if dev.maxSlots < 1 {
+			dev.maxSlots = 1
+		}
+		if dev.maxSlots > 16 {
+			dev.maxSlots = 16
+		}
+		dev.slots = make([]mtSlotState, dev.maxSlots)
+		for i := range dev.slots {
+			dev.slots[i].tracking = -1
 		}
 	}
 	dev.hasPressure = bitSet(fd, evAbs, absPressure) || bitSet(fd, evAbs, absMTPressure)
@@ -226,6 +320,14 @@ func (t *evdevTouch) Close() error {
 		return nil
 	}
 	t.closed = true
+	for _, d := range t.devices {
+		d.dropped = false
+		if d.hasMT {
+			for i := range d.slots {
+				d.slots[i] = mtSlotState{tracking: -1}
+			}
+		}
+	}
 	fds := t.fds
 	t.fds = nil
 	t.mu.Unlock()
@@ -299,7 +401,11 @@ func (t *evdevTouch) readLoop(ctx context.Context, d *evdevDevice, emit func(bac
 		size = 16
 	}
 	buf := make([]byte, size)
-	x, y := float32(0), float32(0)
+	// Re-read at startup; the state captured when the fd was opened can be
+	// obsolete by the time the input loop starts.
+	if d.hasSwitch {
+		d.emitSwitchState(emit)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -307,57 +413,202 @@ func (t *evdevTouch) readLoop(ctx context.Context, d *evdevDevice, emit func(bac
 		default:
 		}
 		n, err := unix.Read(d.fd, buf)
-		if err != nil {
-			if err == unix.EINTR || err == unix.EAGAIN {
-				continue
-			}
-			return
+	if err != nil {
+		if err == unix.EINTR || err == unix.EAGAIN {
+			continue
 		}
+		if d.hasSwitch {
+			d.switchKnown = false
+			emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: -1}})
+		}
+		return
+	}
 		if n < size {
 			continue
 		}
 		frame := d.decode(buf, size)
-		switch frame.typ {
-		case evKey:
-			if int(frame.code) == btnTouch {
-				d.touching = frame.value != 0
-				continue
+		d.handleFrame(frame, emit)
+	}
+}
+
+// orientContacts transforms only emitted samples, leaving retained evdev state
+// in raw axes so later releases and cancellations are transformed exactly once.
+func (d *evdevDevice) orientContacts(contacts []backend.Contact) {
+	if d.rotateTouch {
+		for i := range contacts {
+			contacts[i].X, contacts[i].Y = contacts[i].Y, 1-contacts[i].X
+		}
+	}
+}
+
+func (d *evdevDevice) handleFrame(frame evdevFrame, emit func(backend.InputEvent)) {
+	if d.dropped && !(frame.typ == evSyn && frame.code == synReport) {
+		return
+	}
+	switch frame.typ {
+	case evKey:
+		if int(frame.code) == btnTouch {
+			d.touching = frame.value != 0
+			return
+		}
+		if name, ok := d.keys[int(frame.code)]; ok {
+			emit(backend.InputEvent{
+				EventAgeNS: frame.ageNS,
+				Key:        &backend.KeyEvent{Key: name, Pressed: frame.value != 0},
+			})
+		}
+	case evSw:
+		if int(frame.code) == swMicInsert {
+			d.emitSwitchState(emit)
+		}
+	case evAbs:
+		switch int(frame.code) {
+		case absMTSlot:
+			d.slot = int(frame.value)
+			if d.slot < 0 || d.slot >= d.maxSlots {
+				d.slot = 0
 			}
-			if name, ok := d.keys[int(frame.code)]; ok {
-				emit(backend.InputEvent{
-					EventAgeNS: frame.ageNS,
-					Key:        &backend.KeyEvent{Key: name, Pressed: frame.value != 0},
-				})
+		case absX, absMTPosX:
+			if d.hasAbs {
+				v := d.x.norm(frame.value)
+				if d.hasMT && d.slot >= 0 && d.slot < d.maxSlots {
+					d.slots[d.slot].x = v
+				} else if !d.hasMT {
+					d.singleX = v
+				}
 			}
-		case evAbs:
-			switch int(frame.code) {
-			case absX, absMTPosX:
-				x = d.x.norm(frame.value)
-			case absY, absMTPosY:
-				y = d.y.norm(frame.value)
-			case absPressure, absMTPressure:
-				p := float32(frame.value)
-				d.pressure = p
-			case absMTTracking:
-				d.touching = frame.value >= 0
+		case absY, absMTPosY:
+			if d.hasAbs {
+				v := d.y.norm(frame.value)
+				if d.hasMT && d.slot >= 0 && d.slot < d.maxSlots {
+					d.slots[d.slot].y = v
+				} else if !d.hasMT {
+					d.singleY = v
+				}
 			}
-		case evSyn:
-			if frame.code != synReport || !d.hasAbs {
-				continue
+		case absPressure, absMTPressure:
+			p := float32(frame.value)
+			d.pressure = p
+			if d.hasMT && d.slot >= 0 && d.slot < d.maxSlots {
+				d.slots[d.slot].pressure = p
+				d.slots[d.slot].hasPres = true
 			}
+		case absMTTracking:
+			if !d.hasMT || d.slot < 0 || d.slot >= d.maxSlots {
+				break
+			}
+			if frame.value >= 0 {
+				d.slots[d.slot] = mtSlotState{tracking: int(frame.value), touching: true, x: d.slots[d.slot].x, y: d.slots[d.slot].y, pressure: d.slots[d.slot].pressure, hasPres: d.slots[d.slot].hasPres}
+			} else {
+				st := d.slots[d.slot]
+				st.tracking = -1
+				st.release = true
+				st.touching = false
+				d.slots[d.slot] = st
+			}
+		}
+	case evSyn:
+		if frame.code == synDropped {
+			// Emit explicit contact ends before dropping to avoid orphan presses.
+			if d.hasAbs {
+				var contacts []backend.Contact
+				if d.hasMT {
+					for slot := range d.slots {
+						st := d.slots[slot]
+						if st.tracking < 0 && !st.release && !st.touching {
+							continue
+						}
+						if !st.touching && !st.release && st.tracking < 0 {
+							continue
+						}
+						c := backend.Contact{ID: uint32(slot), X: st.x, Y: st.y, Touching: false}
+						if st.hasPres {
+							p := st.pressure
+							c.Pressure = &p
+						}
+						contacts = append(contacts, c)
+					}
+				} else if d.touching {
+					var pressure *float32
+					if d.hasPressure {
+						p := d.pressure
+						pressure = &p
+					}
+					contacts = []backend.Contact{{ID: 0, X: d.singleX, Y: d.singleY, Pressure: pressure, Touching: false}}
+				}
+				if len(contacts) > 0 {
+					d.orientContacts(contacts)
+					emit(backend.InputEvent{EventAgeNS: frame.ageNS, Report: &backend.RawReport{Contacts: contacts, CoordinatesValid: true, SampleFormat: "evdev.contact.v1"}, ContactsCancelled: true})
+				} else {
+					emit(backend.InputEvent{EventAgeNS: frame.ageNS, ContactsCancelled: true})
+				}
+			}
+			d.dropped = true
+			d.slot = 0
+			if d.hasMT {
+				for i := range d.slots {
+					d.slots[i].tracking = -1
+					d.slots[i].release = false
+					d.slots[i].touching = false
+				}
+			} else {
+				d.touching = false
+			}
+			if d.hasSwitch {
+				d.switchKnown = false
+				emit(backend.InputEvent{Switch: &backend.SwitchEvent{Code: swMicInsert, Value: -1}})
+			}
+			return
+		}
+		if d.dropped {
+			if frame.code != synReport {
+				return
+			}
+			if d.hasSwitch {
+				d.emitSwitchState(emit)
+			}
+			d.dropped = false
+			return
+		}
+		if frame.code != synReport || !d.hasAbs {
+			return
+		}
+		// non-MT uses retained coordinates
+		var contacts []backend.Contact
+		if d.hasMT {
+			for slot := range d.slots {
+				st := d.slots[slot]
+				if st.tracking < 0 && !st.release {
+					continue
+				}
+				touching := st.touching
+				if st.release {
+					touching = false
+				}
+				c := backend.Contact{ID: uint32(slot), X: st.x, Y: st.y, Touching: touching}
+				if st.hasPres {
+					p := st.pressure
+					c.Pressure = &p
+				}
+				contacts = append(contacts, c)
+				if st.release {
+					d.slots[slot] = mtSlotState{tracking: -1}
+				}
+			}
+			if len(contacts) == 0 {
+				return
+			}
+		} else {
 			var pressure *float32
 			if d.hasPressure {
 				p := d.pressure
 				pressure = &p
 			}
-			report := &backend.RawReport{
-				Contacts: []backend.Contact{{
-					ID: 0, X: x, Y: y, Pressure: pressure, Touching: d.touching,
-				}},
-				CoordinatesValid: true,
-				SampleFormat:     "evdev.contact.v1",
-			}
-			emit(backend.InputEvent{EventAgeNS: frame.ageNS, Report: report})
+			contacts = []backend.Contact{{ID: 0, X: d.singleX, Y: d.singleY, Pressure: pressure, Touching: d.touching}}
 		}
-	}
+		d.orientContacts(contacts)
+		report := &backend.RawReport{Contacts: contacts, CoordinatesValid: true, SampleFormat: "evdev.contact.v1"}
+		emit(backend.InputEvent{EventAgeNS: frame.ageNS, Report: report})
+		return
+}
 }

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"runtime"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -25,6 +26,7 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/backend/profile"
+	"capsulad/internal/backend/rockchip"
 	"capsulad/internal/ids"
 	"capsulad/internal/logbus"
 	"capsulad/internal/registry"
@@ -87,8 +89,9 @@ var bundleLimits = artifact.Limits{
 // bundle format is identical on every target; only the boot service, the hook
 // name and the free-space floors differ.
 var deployProfiles = map[string]profile.Profile{
-	"rockchip-stock": profile.RK3308Rev4Stock,
-	"rockchip":       profile.RK3308Rev4Stock,
+	"rockchip-stock":    profile.RK3308Rev4Stock,
+	"rockchip":          profile.RK3308Rev4Stock,
+	"fat-capsula-stock": profile.RK3308FatStock,
 	"amlogic-stock":  profile.AmlogicA113XStock,
 	"amlogic-alpine": profile.AmlogicA113XAlpine,
 }
@@ -96,10 +99,90 @@ var deployProfiles = map[string]profile.Profile{
 // selectDeployProfile points the package-level deployment contract at one
 // target. It is called once per deployment from runDeploy, so a process that
 // deploys one bundle always works from one profile.
+// checkLiveBoard refuses a platform selection that contradicts the board the
+// CLI is running on. It only applies when the device-tree compatible file is
+// present (i.e. a live device); local/offline staging and host tests have no
+// such file and are left untouched.
+// checkLiveBoard refuses a platform selection that contradicts the board the
+// CLI is running on. It only applies when the device-tree compatible file is
+// present (i.e. a live device); local/offline staging and host tests have no
+// such file and are left untouched. An unreadable compatible file on a live
+// device fails closed.
+// liveDeployment reports whether this invocation targets a live device rather than
+// a local/offline fixture. Dry runs are never live; non-Linux hosts are never
+// live; canonical device paths or a non-"never" restart policy mark a live run.
+var runtimeGOOS = runtime.GOOS
+
+func liveDeployment(platform, initScript, dataDir, restart string, dryRun bool) bool {
+	if dryRun {
+		return false
+	}
+	if runtimeGOOS != "linux" {
+		return false
+	}
+	if isCanonicalInitScript(initScript) || isCanonicalDataDir(dataDir) {
+		return true
+	}
+	return restart != "never"
+}
+
+func isCanonicalInitScript(path string) bool {
+	switch path {
+	case "/etc/init.d/S99btctl.sh", "/etc/init.d/S99sysmon.sh", "/etc/init.d/capsulad":
+		return true
+	}
+	return false
+}
+
+func isCanonicalDataDir(path string) bool {
+	switch path {
+	case "/data/capsdemo", "/data/local/capsulad", "/var/lib/capsulad":
+		return true
+	}
+	return false
+}
+
+// guardLiveBoard validates a live deployment's board. Offline/dry-run
+// invocations are accepted unchanged.
+func guardLiveBoard(platform, initScript, dataDir, restart string, dryRun bool) error {
+	if !liveDeployment(platform, initScript, dataDir, restart, dryRun) {
+		return nil
+	}
+	data, err := os.ReadFile("/proc/device-tree/compatible")
+	if err != nil {
+		return fmt.Errorf("read device-tree compatible: %w", err)
+	}
+	compat := strings.ToLower(string(data))
+	compat = strings.ReplaceAll(compat, "\x00", " ")
+	if err := rockchip.BoardCompatible(platform, ""); err != nil {
+		return err
+	}
+	return boardFamilyMismatch(platform, compat)
+}
+
+func boardFamilyMismatch(platform, compat string) error {
+	if strings.Contains(compat, "rk3308") || strings.Contains(compat, "rockchip") {
+		if platform != "rockchip-stock" && platform != "rockchip" && platform != "fat-capsula-stock" {
+			return fmt.Errorf("-platform %s does not match this Rockchip board", platform)
+		}
+	}
+	if strings.Contains(compat, "amlogic") || strings.Contains(compat, "a113x") || strings.Contains(compat, "meson") {
+		if platform != "amlogic-stock" && platform != "amlogic-alpine" {
+			return fmt.Errorf("-platform %s does not match this Amlogic board", platform)
+		}
+	}
+	return nil
+}
+
+
+
+
+
+
 func selectDeployProfile(platform string) (profile.Profile, error) {
 	p, ok := deployProfiles[platform]
 	if !ok {
-		return profile.Profile{}, fmt.Errorf("-platform must be rockchip-stock, amlogic-stock or amlogic-alpine, got %q", platform)
+		return profile.Profile{}, fmt.Errorf("-platform must be rockchip-stock, fat-capsula-stock, amlogic-stock or amlogic-alpine, got %q", platform)
 	}
 	dep := p.Deploy
 	deployProfile = dep
@@ -145,6 +228,7 @@ type deployment struct {
 	archive    bool
 	dataDir    string
 	socket     string
+	platform   string
 	initScript string
 	restart    string
 	dryRun     bool
@@ -196,7 +280,7 @@ func runDeploy(args []string, dataDir, socket string) error {
 		if deployProfile.DataPartitionMiB > 0 {
 			dataPartition = fmt.Sprintf("the %.1f MiB data partition", deployProfile.DataPartitionMiB)
 		}
-		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform rockchip-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
+		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
 
 PATH is a bundle directory or a .tar.gz containing:
   capsulad              daemon binary (installed as <data-dir>/capsulad, 0755)
@@ -224,7 +308,7 @@ Flags:
 		return err
 	}
 	if len(positional) != 1 {
-		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
+		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
 	}
 	// The parsed value is authoritative; the pre-scan only seeded the defaults.
 	if _, err := selectDeployProfile(*platformName); err != nil {
@@ -237,11 +321,15 @@ Flags:
 	}
 
 	resolvedDataDir, err := filepath.Abs(resolveDataDir(dataDir))
+	if err := guardLiveBoard(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun); err != nil {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("resolve data directory: %w", err)
 	}
 	d := &deployment{
 		bundlePath: positional[0],
+		platform:   *platformName,
 		dataDir:    resolvedDataDir,
 		socket:     resolveSocket(resolvedDataDir, socket),
 		initScript: *initScript,
@@ -950,10 +1038,44 @@ func (d *deployment) apply() error {
 	}
 	if d.needRestart {
 		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
+			if errors.Is(err, errBootServiceTimeout) {
+				// A timed-out hook may have left children running. Restoring files
+				// underneath them would race a possible watchdog handoff.
+				d.keepStaging = true
+				return fmt.Errorf("restart after deployment: %w; state is uncertain, backups retained; inspect the device before retrying", err)
+			}
 			return fail(fmt.Errorf("restart after deployment: %w", err))
 		}
 		fmt.Printf("restarted through %s restart\n", d.initScript)
 		if err := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout); err != nil {
+			// The new daemon may still be running despite failing its health
+			// gate. Never replace its executable or hook underneath it.
+			fresh := false
+			for _, a := range activated {
+				if a.target == d.daemonPath() && !a.hadBefore {
+					fresh = true
+				}
+			}
+			_, markerErr := os.Stat(filepath.Join(d.dataDir, "boot", "disabled"))
+			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot determine vendor handback state: %v; backups retained", err, markerErr)
+			}
+			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
+				// Hand the watchdog and vendor scripts back before restoring
+				// the stock no-op hook.
+				if handbackErr := runBootService(d.initScript, "handback", d.dataDir, bootServiceTimeout); handbackErr != nil {
+					d.keepStaging = true
+					return fmt.Errorf("%w; vendor handback failed: %v; backups retained, inspect the device before retrying", err, handbackErr)
+				}
+			} else if stopErr := stopViaBootService(d.initScript, d.dataDir); stopErr != nil {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot safely roll back: stopping the new stack failed: %v; backups retained", err, stopErr)
+			}
+			if stopErr := waitDaemonStoppedFn(d.socket, filepath.Join(d.dataDir, "run", daemonPIDName), 2*time.Second); stopErr != nil {
+				d.keepStaging = true
+				return fmt.Errorf("%w; cannot safely roll back: %v; backups retained", err, stopErr)
+			}
 			return fail(err)
 		}
 		fmt.Println("daemon healthy")
@@ -1457,6 +1579,12 @@ func feederPIDLive(body string) (live, known bool) {
 // failure and, separately, any step that could not be undone.
 func (d *deployment) rollback(activated []activation, cause error) error {
 	var problems []string
+	freshDaemon := false
+	for _, a := range activated {
+		if a.target == d.daemonPath() && !a.hadBefore {
+			freshDaemon = true
+		}
+	}
 	for i := len(activated) - 1; i >= 0; i-- {
 		a := activated[i]
 		if err := a.restore(); err != nil {
@@ -1491,6 +1619,9 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 	if d.needRestart {
 		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
 			return fmt.Errorf("%w; %s but restart failed: %v", cause, state, err)
+		}
+		if freshDaemon {
+			return fmt.Errorf("deployment failed; %s; no previous daemon was installed, so vendor recovery is not health-checked: %w", state, cause)
 		}
 		if err := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout); err != nil {
 			return fmt.Errorf("%w; %s but the daemon is not healthy: %v", cause, state, err)
@@ -2117,30 +2248,60 @@ func bootServiceEnv(dataDir string) []string {
 	return append(env, "CAPSULAD_DATA_DIR="+dataDir)
 }
 
-// stopViaBootService stops the daemon through the boot hook. Stopping first
-// means packages are installed with nothing running: a selected provider app
-// is replaced without the daemon noticing, and the new binaries are never
-// mapped by the old process.
-func stopViaBootService(script, dataDir string) error {
-	cmd := exec.Command(script, "stop")
-	// Stock hooks fix their own data directory; exporting the chosen one keeps
-	// a non-stock hook usable without a second flag vocabulary.
-	cmd.Env = bootServiceEnv(dataDir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s stop: %v (%s)", script, err, strings.TrimSpace(string(out)))
+// Hooks write directly to the installer's streams. They must redirect any
+// long-lived children's output so those children neither keep the installer
+// transport open nor depend on a capture pipe owned by this process.
+const bootServiceTimeout = 90 * time.Second
+
+var errBootServiceTimeout = errors.New("boot service timed out")
+
+func runBootService(script, action, dataDir string, timeout time.Duration) error {
+	logPath := filepath.Join(dataDir, "boot.log")
+	var before int64
+	if info, err := os.Stat(logPath); err == nil {
+		before = info.Size()
 	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, script, action)
+	cmd.Env = bootServiceEnv(dataDir)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	detail := ""
+	if log, openErr := os.Open(logPath); openErr == nil {
+		defer log.Close()
+		if info, statErr := log.Stat(); statErr == nil {
+			// If the hook rotated/truncated the file, only its new contents
+			// can be relevant; otherwise exclude earlier boot records.
+			if info.Size() < before {
+				before = 0
+			}
+			if info.Size()-before > 8192 {
+				before = info.Size() - 8192
+			}
+			if _, seekErr := log.Seek(before, io.SeekStart); seekErr == nil {
+				if recent, readErr := io.ReadAll(io.LimitReader(log, 8192)); readErr == nil && len(recent) > 0 {
+					detail += "\n" + strings.TrimSpace(string(recent))
+				}
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s %s: %w after %s; hook children may still be running (%s)", script, action, errBootServiceTimeout, timeout, strings.TrimSpace(detail))
+	}
+	return fmt.Errorf("%s %s: %v (%s)", script, action, err, strings.TrimSpace(detail))
+}
+
+
+func stopViaBootService(script, dataDir string) error {
+	return runBootService(script, "stop", dataDir, bootServiceTimeout)
 }
 
 func restartViaBootService(script, dataDir string) error {
-	cmd := exec.Command(script, "restart")
-	cmd.Env = bootServiceEnv(dataDir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s restart: %v (%s)", script, err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return runBootService(script, "restart", dataDir, bootServiceTimeout)
 }
 
 // waitDaemonStoppedFn is the stop verification. It is a variable so tests can

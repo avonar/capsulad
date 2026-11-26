@@ -9,7 +9,7 @@ the behavioral contract.
 |---|---|---|---|
 | `display.segment.front` | segment display | default app plus captures | any app |
 | `light.ring.main` | LED ring | default app plus captures | any app |
-| `touch.panel.main` | five-key panel | captures only | no presentations |
+| `touch.panel.main` | `up/down/left/right/center` functional key contract | captures only | no presentations |
 | `role.voice_assistant` | assistant role | captures only | no presentations |
 
 Discover what the device actually offers with `DeviceService.ListResources`. A resource that is
@@ -43,10 +43,15 @@ replace the presentation's content in place; they do not create new resources.
 | Payload | Fields | Validation |
 |---|---|---|
 | `SegmentFrame` | `cells[{mask, decimal_point}]`, `colon`, `colon_top`, `colon_bottom` | `mask` must fit 16 bits. Each cell is one digit, left to right; bit `i` selects segment `i`, and `0x7f` lights the whole digit. `colon` lights both separator dots; `colon_top` and `colon_bottom` light one dot each, so a frame may blink the dots independently. A dot is lit when its own field or `colon` is true. The Mini has four digits and two colon dots; extra cells are ignored and missing cells are dark. |
-| `RingFrame` | `pixels[{red, green, blue}]` | Each channel is clamped to 0–255. The Mini has 12 pixels; extra pixels are dropped and missing pixels stay dark. |
+| `RingFrame` | `pixels[{red, green, blue}]` | Each channel is clamped to 0–255. Mini and Fat have 12 pixels; extra pixels are dropped and missing pixels stay dark. |
 | `RingEffect` | `effect_id`, `arguments[{name, value}]` | The ID must be a built-in ring effect returned by `ListPresets`; arguments are validated against its typed parameters. |
 | `SegmentFace` | `face_id`, `arguments` | The ID must be a built-in segment face returned by `ListPresets`. |
 | `BlankPresentation` | — | Explicit blank. It counts as valid content. |
+
+On both Mini and Fat, physical pixel 0 is centered at 12:30, exactly 15° clockwise from
+12:00, and indices increase clockwise. The 12:00 position lies between pixels 11 and 0.
+An animation's logical top reference should not be confused with the physical LED center;
+this alignment is operator-reported, not a new electrical or optical test.
 
 `PresetValue` is a oneof of `text`, `integer`, `number`, `boolean` or `color`. Unknown effects,
 faces or parameters are `INVALID_ARGUMENT` and end the stream.
@@ -142,121 +147,78 @@ Release rules:
 
 ## Touch capture modes
 
-| Mode | App receives | Framework keeps |
-|---|---|---|
-| `TOUCH_PARTIAL_GESTURES` | `play_pause` and `center` key events, completed swipes | volume up/down, microphone mute; circle inference is full-capture only |
-| `TOUCH_FULL_RAW` | every key and inferred gesture; raw reports when the backend advertises coordinates | no volume, mute, media or assistant action |
+`touch.panel.main` exposes backend- and mode-dependent functional key names. Full capture
+uses `up`, `down`, `left`, `right`, `center`; partial capture also uses `play_pause`.
+These are wire strings, not promises about physical position or glyph.
 
-The daemon refuses the mode a backend cannot serve:
+Request a capture mode explicitly. For touch, the framework rejects
+`TOUCH_CAPTURE_MODE_UNSPECIFIED`.
 
-- full capture when `full_panel_available` is false;
-- partial capture when `partial_gestures_available` is false.
+| Mode | Device | App receives while active | Framework panel handling while active |
+|---|---|---|---|
+| `TOUCH_PARTIAL_GESTURES` | Mini | Buffered `center` and `play_pause` edges, a short standalone centre tap, or an exclusive inferred directional swipe | Framework retains volume/mic handling. Buffered app-owned edges are suppressed when a swipe wins; otherwise they are delivered in order. |
+| `TOUCH_PARTIAL_GESTURES` | Fat | A delayed single tap anywhere delivers `center` press/release and a tap; a rapid double tap delivers only `play_pause` press/release. Directional swipes are exclusive gestures. | Circular volume remains framework-only. |
+| `TOUCH_FULL_RAW` | Mini | Cardinal and `center` key edges and inferred gestures. No coordinates. | All framework panel handling is suppressed for the captured panel while active. |
+| `TOUCH_FULL_RAW` | Fat | Raw normalized coordinates and cardinal or `center` key edges, classified at touchdown with a matching release. | All framework panel handling is suppressed for the captured panel while active. |
 
-The Mini panel advertises `full_panel_available=true` and
-`partial_gestures_available=true` with `coordinates_available=false`. Raw coordinates are never
-fabricated: `coordinates_available=false` with a complete key stream is the normal Mini case.
+**Uncaptured behavior is unchanged.** When no app capture is active, the framework applies
+its normal panel behavior for the device. In particular, uncaptured Mini keys act on their
+own edges; the bounded app-edge buffering above applies only to Mini partial capture.
 
-## The five panel keys
+For `touch.panel.main`, capability advertisement and delivered evidence are backend-specific.
+Mini advertises partial gestures without raw coordinates; it does not emit raw coordinate
+contacts and never invents them. Fat may advertise raw coordinates, but fixed touchdown key
+and centre-size classification remain pending calibration until measured on-device.
 
-| Key | Physical position | Framework action while it owns the key |
-|---|---|---|
-| `mic_toggle` | north | toggles microphone mute |
-| `volume_up` | east | steps volume up and ramps while held |
-| `play_pause` | south, the marked circle | talk key: tap toggles media, hold summons the assistant |
-| `volume_down` | west | steps volume down and ramps while held |
-| `center` | unmarked centre | dismisses an alert or assistant turn; drives a framework interaction such as the stopwatch |
+`InputService.WatchInput` accepts `observe_contacts=true` as an opt-in for
+coordinate-panel partial captures. In addition to the usual resolved keys and
+gestures, it emits `raw` events containing a complete snapshot of currently
+held contact IDs (`touching=true`), without coordinates or backend samples;
+an empty list means all contacts are released. An initial snapshot is sent
+when subscribing. These snapshots are observations only: framework volume and
+gesture ownership is unchanged. A slow observer is disconnected rather than
+left with stale held state. Requesting this option for a full-raw capture or
+a non-coordinate panel fails with `FAILED_PRECONDITION`; normal subscriptions
+are unchanged. The Go SDK exposes this as `WatchInputContacts`.
 
-Both capture modes receive key events as `KeyInput{key, pressed}`. Names are stable; never map
-them from a physical key code yourself.
+## Gestures
 
-### Inferred gestures
-
-The Mini has no coordinate panel. Swipes and, in full capture only, circles are recognized
-from ordered multi-key contacts and delivered as `GestureInput{gesture_id, phase}` with phase `end`:
+Gestures are semantic direction events derived from backend touch evidence. The framework
+owns backend-specific inference and normalizes the result into the same gesture contract.
 
 | Gesture | Recognition |
 |---|---|
-| `swipe_left` / `swipe_right` | Centre evidence: a `volume_up` (right) or `volume_down` (left) pressed **while the centre is still held** (no press-gap allowance, 1500 ms total budget) or within **700 ms after the centre is released**, or the opposite → centre → direction chain. Also a **full-panel crossing** with no centre between the edges: `volume_down` then `volume_up` (right) or `volume_up` then `volume_down` (left) with a press-to-press gap of at most **400 ms**. |
-| `swipe_up` / `swipe_down` | Chain only on the north–south axis: `S,C,N` up / `N,C,S` down. A centre followed by `play_pause` or `mic_toggle` alone is not a swipe. |
-| `circle_cw` / `circle_ccw` | One closed traversal of all four perimeter keys in a consistent rotational direction, each contact beginning while the previous is still down. **Full capture only.** |
-| `tap`, `double_tap`, `hold`, `primary` | Generated by the logical primary control (the simulator's `primary` key and hardware that exposes one). The Mini's marked circle is `play_pause` and its unmarked centre is `center`, which arrive as keys. |
+| `swipe_left` / `swipe_right` / `swipe_up` / `swipe_down` | Exclusive directional gestures derived from touch evidence. Mini uses distinguishable ordered key paths; a lone edge is a normal key action, not a swipe. Fat partial capture derives swipes from coordinates. |
+| `circle_cw` / `circle_ccw` | Circular semantic gestures depend on backend and mode. Fat partial capture uses circular movement for framework volume rather than delivering a circle to the app. |
 
-The panel is a `gpio-keys` node advertising only `EV_SYN|EV_KEY`, so there are no coordinates.
-Raw `/dev/input/event0` captures on the Mini show a full swipe emits exactly one press + SYN +
-release + SYN, and a swipe anchored at the physical centre can report the centre key. That centre
-key is the gesture evidence a single contact adds; a whole-panel crossing that reports only its two
-end-stop edges is recognized from their order and timing.
+**Centre radius / touchdown mapping:** the operator tested the Fat centre radius on Capsule-14.
+The exact radius and touchdown boundaries are not a stable cross-revision app contract.
 
-Nothing is deferred. Every key press and release acts on its own edge: a bare volume press steps
-immediately, a release stops the ramp as before, and the contact that completes a recognized
-gesture is the only one suppressed. A chain's leading opposite edge has therefore already produced
-its own volume step or media toggle when the direction edge resolves the gesture. The same holds
-for a full-panel crossing: its leading edge has already stepped when the second edge resolves it,
-so the framework **reverts that one step** through the canonical master-volume path while delivering
-the gesture; a slow opposite pair (> 400 ms) stays two steps and a lone tap stays one step with no
-revert. An abandoned
-sequence produces no gesture and suppresses nothing. Recognition is a bounded shadow of at most
-five contacts; a press more than 250 ms after the previous one (400 ms for the opposite volume pair of a
-full-panel crossing), or a sixth contact, abandons it and starts fresh — except an edge pressed while
-the centre is still held, which stays a candidate up to the 1500 ms total budget. The other windows
-are 1500 ms for a whole chain, 700 ms for the hold threshold and 400 ms for the full-panel crossing.
-Circles are resolved only inside a full capture, so a partial capture receives its five contacts as
-individual keys. A recognised horizontal swipe is sent to current media through the standard media
-contract over the app bus: routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app provider,
-or `BluetoothMediaService.Command` for the framework-owned Bluetooth source. There is no private
-daemon→hardware transport path.
+**Mini single-edge physical limitation:** on real Mini hardware a finger crossing the pad is
+reported as one key at a time, so a centre contact and an edge can never overlap in the same
+evdev evidence. A single edge without centre evidence is ambiguous and remains a normal key
+action; recognition must not fabricate missing overlap/coordinate evidence.
 
-Raw reports are delivered only during a full capture, and only when the backend advertises
-coordinates. `RawTouchReport` carries `contacts[{contact_id, x_normalized, y_normalized,
-pressure, touching}]`, an optional opaque `backend_sample` with `backend_sample_format`, and
-`coordinates_valid`. On the Mini no report is produced.
+## Key events and release rules
 
-## Input stream
+Both capture modes receive key events as `KeyInput{key, pressed}`. Full capture uses
+the functional wire strings `up/down/left/right/center`; partial capture also uses `play_pause`.
 
-```text
-InputService.WatchInput{resource_id:"touch.panel.main", capture_id:"cap_…"}
-```
-
-`capture_id` must be the caller's **currently selected** touch capture. A stale, foreign or
-unselected capture is `FAILED_PRECONDITION`: `capture_id must be the caller's currently selected
-touch capture`. There is no bypass subscription that exposes system volume or mute gestures.
-
-Events carry `resource_id`, `monotonic_time_ns` and exactly one of:
-
-```json
-{"resourceId":"touch.panel.main","monotonicTimeNs":"9123456789","key":{"key":"center","pressed":true}}
-{"resourceId":"touch.panel.main","monotonicTimeNs":"9125000000","gesture":{"gestureId":"swipe_left","phase":"end"}}
-{"resourceId":"touch.panel.main","monotonicTimeNs":"9126000000","raw":{"contacts":[{"contactId":0,"xNormalized":0.42,"yNormalized":0.18,"pressure":0.6,"touching":true}],"coordinatesValid":true}}
-```
-
-The subscription ends when the capture stops being selected, is released, or its run ends.
-Re-subscribe after acquiring a new capture.
-
-## Dismissal rules an app must respect
-
-While the framework owns the relevant physical control, it resolves framework state before any
-app or media action:
-
-1. A sounding framework alert (clock timer or alarm) takes the press. The alert is dismissed and
-   the press, its release, hold and repeat are consumed, so one press cannot both silence the
-   alert and summon the assistant.
-2. Otherwise, an assistant turn in progress is dismissed and the press is consumed.
-3. Otherwise, a running framework interaction (the stopwatch) owns the button and receives its
-   tap, double tap or hold.
-4. Otherwise the press becomes an assistant activation, media action or volume step.
-
-`volume_up`, `volume_down` and `mic_toggle` never dismiss an alert; they keep their safety
-behavior.
-
-Consequences for an app holding a capture:
-
-- Once your capture is selected, the framework stops acting on the controls your mode covers.
-  With a partial capture, `play_pause` and `center` belong to you, so the framework can no longer
-  dismiss its own alert or assistant turn with them. With a full capture, no system action runs
-  at all.
-- A gesture suppresses only the contact that completes it. Because nothing is deferred, the
-  leading edge of an opposite → centre → direction chain has already fired its own key action
-  before you receive the gesture event; do not expect a gesture to retract a key you already got.
+- Delivered keys depend on device and capture mode. Mini partial capture buffers app-owned
+  `center` and `play_pause` edges while resolving gestures; a winning swipe suppresses its
+  buffered constituent edges, otherwise they are replayed in order. A short standalone centre
+  also emits a tap. Framework volume/mic handling is retained. In Fat
+  partial capture, a delayed single tap anywhere delivers `center` and a tap; a rapid double tap
+  delivers only `play_pause` edges. The framework retains circular volume.
+- In full capture, both Mini and Fat deliver cardinal and `center` key names. Mini infers
+  swipes without coordinates. Fat delivers raw normalized coordinates; fixed touchdown key and
+  centre size are pending calibration.
+- On Fat full capture, backend contact loss emits a `cancelled` gesture first, followed by
+  available raw ends and matching key releases. Clear held state on `cancelled` without
+  completing release-driven actions. This is a software contract, not a device verification.
+- A circle gesture is made of ordinary key edges. When a backend resolves a circle after those
+  edges were delivered, do not expect the gesture to retract a key you already got unless the
+  contract explicitly states a revert for that backend/mode.
 - A press the framework consumed before your capture is selected never reaches you, and its
   release is swallowed; do not wait for a matching pair.
 - If your UI changes what the panel means, provide an explicit way to dismiss or exit, and
@@ -272,8 +234,9 @@ Consequences for an app holding a capture:
 | Unready capture | Acquired, listed with `ready=false`, never selected until content arrives. |
 | Capture of a foreign presentation | `INVALID_ARGUMENT`; presentations and captures are run-scoped. |
 | Touch capture without a mode | `INVALID_ARGUMENT`. |
-| Full capture on a key-only backend | Supported (every key and inferred gesture); raw reports are absent. |
+| Full capture on a key-only backend | Supported for delivered keys and inferred gestures; raw coordinates are absent and never invented. |
 | Raw coordinates on the Mini | Not available and never invented. |
+| Mini single-edge physical swipe | A physical swipe over the full panel may be reported as a single indistinguishable key edge pair. The framework does not claim multi-contact swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe. Otherwise the event remains its normal key action. |
 | Input bypass | Not available; `WatchInput` requires the selected capture. |
 | Force release | Administrator only. |
-| Retroactive gesture | A capture that becomes selected mid-sequence cancels the pending sequence; no gesture is delivered for it, and keys already resolved on their own edges stay resolved (nothing was deferred). |
+| Retroactive gesture | A capture that becomes selected mid-sequence cancels the pending sequence; no retroactive gesture is delivered for it. Keys/edges already resolved or consumed under the previously active contract remain governed by that contract. |

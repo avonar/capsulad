@@ -5,11 +5,13 @@
 // neutral centre. The play/pause circle is the talk key. There are no raw
 // coordinates and the measured hardware emits exactly one key per swipe, so
 // gestures are inferred only from ordered press sequences, never from invented
-// positions. The centre key is the usual evidence; a bare crossing of the whole
-// panel is inferred from two opposite volume edges pressed close together.
-// Every key acts on its own edge: no contact is ever deferred. A full-panel
-// crossing is recognized only after both edges have acted, so its leading step
-// is reverted instead of prevented.
+// positions. A physical swipe that the hardware reports as one indistinguishable
+// key edge pair is not recognizable as a swipe; only distinguishable ordered key
+// paths produce gestures. The centre key is the usual evidence; a bare crossing
+// of the whole panel is inferred from two opposite volume edges pressed close
+// together. On the uncaptured discrete-key path every key acts on its own edge:
+// no contact is deferred. A full-panel crossing is recognized only after both
+// edges have acted, so its leading step is reverted instead of prevented.
 //
 // The framework owns gesture interpretation. Partial capture forwards the
 // circle/play-pause and centre keys plus semantic gestures to the capturing
@@ -69,6 +71,7 @@ type Handlers struct {
 	VolumeLevel   func() float64
 	VolumeRestore func(level float64)
 	MicToggle     func()
+	MicSwitch     func(state int)
 	Activation    func(origin string)
 	Release       func()
 	HoldToTalk    func() bool
@@ -100,6 +103,15 @@ type Handlers struct {
 	MediaVoice    func()
 	MediaPrevious func()
 	MediaNext     func()
+	// CoordinatePanel opts into the Fat coordinate-panel recognizer. When false,
+	// coordinate reports are ignored outside full capture so the legacy/Mini
+	// path (or no recognition) applies. Daemon wiring sets this for Fat.
+	CoordinatePanel bool
+	// CoordinateCenterRadius is the profile-owned provisional radius, in
+	// normalized panel units, inside which a Fat touchdown is the centre key
+	// rather than a cardinal one. It is pending human calibration on-device.
+	// Zero selects the built-in default.
+	CoordinateCenterRadius float32
 }
 
 // State reports the currently effective touch capture.
@@ -116,6 +128,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	subs    map[string]map[int]chan backend.InputEvent
+	contactSubs map[int]bool
 	nextSub int
 	seq     *sequence
 	lastTap uint64
@@ -164,6 +177,15 @@ type Manager struct {
 	// forwards every key, so it only adds gesture events.
 	fullSeq  panelSequence
 	fullDown map[string]bool
+
+	// Fat coordinate-panel tracking (only when caps.Coordinates). fatOwner is
+	// the capture that owns the contacts in fatDown, or "" for the framework.
+	// fatTap is the tap that may still become the first half of a double tap.
+	fatDown  map[uint32]fatContact
+	fatOwner string
+	fatTap   fatTapState
+	fatMode routing.TouchMode
+	fatSwallow map[uint32]bool
 }
 
 type sequence struct {
@@ -190,11 +212,15 @@ func NewManager(parent context.Context, clock *ids.Clock, logs *logbus.Bus, caps
 	return &Manager{
 		ctx: ctx, cancel: cancel, clock: clock, logs: logs, caps: caps, state: state, h: h,
 		subs:         map[string]map[int]chan backend.InputEvent{},
+		contactSubs: map[int]bool{},
 		panelDown:    map[string]bool{},
 		panelSwallow: map[string]bool{},
 		panelForward: map[string]string{},
 		panelHandled: map[string]bool{},
 		fullDown:     map[string]bool{},
+		fatDown:      map[uint32]fatContact{},
+		fatSwallow:   map[uint32]bool{},
+		fatOwner:     "",
 	}
 }
 
@@ -213,22 +239,34 @@ func (m *Manager) Handle(e backend.InputEvent) {
 		}
 	}
 	switch {
+	case e.ContactsCancelled && m.caps.Coordinates && m.h.CoordinatePanel:
+		m.handleFatReport(e)
 	case e.Report != nil:
 		m.handleReport(e)
 	case e.Gesture != nil:
 		m.handleGesture(e)
 	case e.Key != nil:
 		m.handleKey(e)
+	case e.Switch != nil:
+		if m.h.MicSwitch != nil {
+			m.h.MicSwitch(e.Switch.Value)
+		}
 	}
 }
 
 func (m *Manager) handleReport(e backend.InputEvent) {
 	captureID, _, mode := m.state()
-	if mode != routing.TouchFull {
-		// Raw samples are only delivered during full capture.
+	// A raw report always reaches a full capture. Without a coordinate panel
+	// there is nothing else to derive from it; with one, the same report also
+	// produces the key edges the full capture receives.
+	if mode == routing.TouchFull && (!m.caps.Coordinates || !m.h.CoordinatePanel) {
+		m.deliver(captureID, backend.InputEvent{MonotonicNS: e.MonotonicNS, Report: e.Report})
 		return
 	}
-	m.deliver(captureID, backend.InputEvent{MonotonicNS: e.MonotonicNS, Report: e.Report})
+	if !m.caps.Coordinates || !m.h.CoordinatePanel {
+		return
+	}
+	m.handleFatReport(e)
 }
 
 func (m *Manager) handleKey(e backend.InputEvent) {
@@ -242,11 +280,18 @@ func (m *Manager) handleKey(e backend.InputEvent) {
 	key := e.Key.Key
 	pressed := e.Key.Pressed
 	if mode == routing.TouchFull {
+		deliverEvent := e
 		if isPanelKey(key) {
 			m.fullPanelKey(key, pressed, eventNS(m.clock, e.MonotonicNS), captureID)
+			mapped := spatialPanelKey(key)
+			if mapped != key {
+				copied := *e.Key
+				copied.Key = mapped
+				deliverEvent.Key = &copied
+			}
 		}
 		m.logs.Debugf("input", "", "key %s pressed=%t forwarded to capture %s (full)", key, pressed, captureID)
-		m.deliver(captureID, e)
+		m.deliver(captureID, deliverEvent)
 		return
 	}
 	switch key {
@@ -257,6 +302,21 @@ func (m *Manager) handleKey(e backend.InputEvent) {
 		// hardware that really exposes one). Capsula Mini's unmarked centre
 		// key is "center" instead: it never activates the assistant.
 		m.handlePrimary(e, captureID, appID, mode, true)
+	}
+}
+
+func spatialPanelKey(key string) string {
+	switch key {
+	case "mic_toggle":
+		return "up"
+	case "volume_up":
+		return "right"
+	case "play_pause":
+		return "down"
+	case "volume_down":
+		return "left"
+	default:
+		return key
 	}
 }
 
@@ -890,11 +950,35 @@ func (m *Manager) deliver(captureID string, e backend.InputEvent) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, ch := range m.subs[captureID] {
+	for id, ch := range m.subs[captureID] {
 		select {
 		case ch <- e:
 		default:
+			if m.contactSubs[id] {
+				close(ch)
+				delete(m.subs[captureID], id)
+				delete(m.contactSubs, id)
+			}
 			m.logs.Warnf("input", "", "input consumer for capture %s is slow; event dropped", captureID)
+		}
+	}
+}
+
+// deliverContactSnapshot sends opt-in partial observers a complete held set.
+// A slow observer is disconnected rather than left with a stale held state.
+func (m *Manager) deliverContactSnapshot(captureID string, e backend.InputEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, ch := range m.subs[captureID] {
+		if !m.contactSubs[id] {
+			continue
+		}
+		select {
+		case ch <- e:
+		default:
+			close(ch)
+			delete(m.subs[captureID], id)
+			delete(m.contactSubs, id)
 		}
 	}
 }
@@ -915,6 +999,7 @@ func (s *Subscription) Close() {
 			if ch, ok := m[s.id]; ok {
 				close(ch)
 				delete(m, s.id)
+				delete(s.mgr.contactSubs, s.id)
 			}
 		}
 		s.mgr.mu.Unlock()
@@ -923,6 +1008,17 @@ func (s *Subscription) Close() {
 
 // Subscribe validates that captureID is the currently selected touch capture.
 func (m *Manager) Subscribe(captureID string) (*Subscription, error) {
+	return m.subscribe(captureID, false)
+}
+
+// SubscribeContacts adds held-contact snapshots to a partial input subscription.
+func (m *Manager) SubscribeContacts(captureID string) (*Subscription, error) {
+	m.panelExecMu.Lock()
+	defer m.panelExecMu.Unlock()
+	return m.subscribe(captureID, true)
+}
+
+func (m *Manager) subscribe(captureID string, contacts bool) (*Subscription, error) {
 	selected, _, mode := m.state()
 	if captureID == "" || captureID != selected {
 		return nil, errNotSelected
@@ -930,19 +1026,38 @@ func (m *Manager) Subscribe(captureID string) (*Subscription, error) {
 	if mode != routing.TouchPartial && mode != routing.TouchFull {
 		return nil, errNotSelected
 	}
+	if contacts && (mode != routing.TouchPartial || !m.h.CoordinatePanel || !m.caps.Coordinates) {
+		return nil, errContactObservationUnsupported
+	}
+	var initial *backend.RawReport
+	if contacts {
+		initial = &backend.RawReport{}
+		if m.fatOwner == captureID && m.fatMode == mode {
+			for id := range m.fatDown {
+				initial.Contacts = append(initial.Contacts, backend.Contact{ID: id, Touching: true})
+			}
+		}
+	}
 	m.mu.Lock()
 	m.nextSub++
 	id := m.nextSub
 	ch := make(chan backend.InputEvent, 32)
+	if contacts {
+		ch <- backend.InputEvent{MonotonicNS: m.clock.NowNS(), Report: initial}
+	}
 	if m.subs[captureID] == nil {
 		m.subs[captureID] = map[int]chan backend.InputEvent{}
 	}
 	m.subs[captureID][id] = ch
+	if contacts {
+		m.contactSubs[id] = true
+	}
 	m.mu.Unlock()
 	return &Subscription{C: ch, id: id, capt: captureID, mgr: m}, nil
 }
 
 var errNotSelected = errString("capture_id is not the caller's currently selected touch capture")
+var errContactObservationUnsupported = errString("contact observation requires a coordinate-panel partial capture")
 
 type errString string
 
@@ -955,6 +1070,13 @@ func (e errString) Error() string { return string(e) }
 // microphone, so their ramps and the contact shadow are dropped instead of
 // firing later against the new owner.
 func (m *Manager) OnRoutingChanged() {
+	m.panelExecMu.Lock()
+	captureID0, _, mode0 := m.state()
+	if m.fatOwner != captureID0 || m.fatMode != mode0 {
+		m.resetFatContactsLocked(captureID0)
+		m.fatMode = mode0
+	}
+	m.panelExecMu.Unlock()
 	captureID, _, mode := m.state()
 	m.cancelPanelForRouting(captureID, mode)
 	m.mu.Lock()
@@ -1004,6 +1126,7 @@ func (m *Manager) OnRoutingChanged() {
 			for id, ch := range subs {
 				close(ch)
 				delete(subs, id)
+				delete(m.contactSubs, id)
 			}
 			delete(m.subs, capID)
 		}
@@ -1040,6 +1163,9 @@ func (m *Manager) OnRoutingChanged() {
 func (m *Manager) Close() {
 	m.cancel()
 	m.cancelPanelSequence("manager closed")
+	m.panelExecMu.Lock()
+	m.resetFatContactsLocked("")
+	m.panelExecMu.Unlock()
 	m.mu.Lock()
 	actTimer := m.actTimer
 	m.actTimer = nil
@@ -1055,6 +1181,7 @@ func (m *Manager) Close() {
 		for id, ch := range subs {
 			close(ch)
 			delete(subs, id)
+			delete(m.contactSubs, id)
 		}
 	}
 	m.mu.Unlock()
@@ -1068,3 +1195,4 @@ func (m *Manager) Close() {
 		close(volStop)
 	}
 }
+

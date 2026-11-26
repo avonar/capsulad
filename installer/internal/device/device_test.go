@@ -214,6 +214,30 @@ func TestFirmwareMismatch(t *testing.T) {
 	}
 }
 
+func TestCheckProduct(t *testing.T) {
+	tests := []struct {
+		product Product
+		platform Platform
+		wantErr bool
+	}{
+		{ProductMini, PlatformRockchipStock, false},
+		{ProductMini, PlatformAmlogicStock, false},
+		{ProductMini, PlatformAmlogicAlpine, false},
+		{ProductMini, PlatformFatCapsulaStock, true},
+		{ProductFatCapsula, PlatformFatCapsulaStock, false},
+		{ProductFatCapsula, PlatformRockchipStock, true},
+		{ProductFatCapsula, PlatformAmlogicStock, true},
+		{ProductFatCapsula, PlatformAmlogicAlpine, true},
+		{ProductFatCapsula, Platform("unknown"), true},
+		{Product("unknown"), PlatformRockchipStock, true},
+	}
+	for _, tc := range tests {
+		err := CheckProduct(tc.product, tc.platform)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("CheckProduct(%q, %q) error = %v, wantErr %v", tc.product, tc.platform, err, tc.wantErr)
+		}
+	}
+}
 func TestBackupPathAndCommand(t *testing.T) {
 	now := time.Date(2026, 11, 22, 12, 34, 56, 0, time.UTC)
 	if got := BackupFilename("192.168.1.20:5555", now); got != "192.168.1.20_5555-20261122T123456Z.tar.gz" {
@@ -549,5 +573,187 @@ func TestADBCheckedExitMarker(t *testing.T) {
 	body, code, ok = splitExitMarker(out)
 	if !ok || code != 0 || string(body) != "hello\r" {
 		t.Fatalf("crlf split = %q, %d, %v", body, code, ok)
+	}
+}
+
+
+func TestMapPlatformFatExact(t *testing.T) {
+	cases := []struct {
+		name, osr, compat string
+		want              Platform
+		fail              bool
+	}{
+		{"fat exact nul", `ID=buildroot`, "rockchip,rk3308-capsula-mini\x00rockchip,rk3308-evb-dmic-pdm-v13\x00", PlatformFatCapsulaStock, false},
+		{"fat exact first", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13\x00rockchip,rk3308-capsula-mini\x00", PlatformFatCapsulaStock, false},
+		{"fat similar rejected", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13-extra\x00", "", true},
+		{"fat alpine rejected", `ID=alpine`, "rockchip,rk3308-evb-dmic-pdm-v13\x00", "", true},
+		{"generic rk3308 stays mini", `ID=buildroot`, "rockchip,rk3308\x00", PlatformRockchipStock, false},
+	}
+	for _, c := range cases {
+		got, err := MapPlatform(c.osr, c.compat)
+		if c.fail {
+			if err == nil {
+				t.Fatalf("%s: expected an error, got %s", c.name, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got != c.want {
+			t.Fatalf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+func fakeADB(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "devices -l")
+    printf '%s\n' 'List of devices attached' 'usb-ready device product:occam model:Nexus_4 transport_id:1 usb:32-3.1' '192.168.1.50:5555 device product:occam model:Nexus_4 transport_id:2' 'usb-unauthorized unauthorized usb:32-3.2' 'usb-offline offline usb:32-3.3'
+    ;;
+  "-s usb-ready get-state") echo device ;;
+  "-s usb-unauthorized get-state") echo unauthorized; exit 1 ;;
+  "-s usb-offline get-state") echo offline; exit 1 ;;
+  "connect 192.168.1.50:5555") echo 'connected to 192.168.1.50:5555' ;;
+  "-s 192.168.1.50:5555 get-state") echo device ;;
+  "-s usb-ready forward tcp:0 tcp:8443") echo 32123 ;;
+  "-s usb-ready forward --remove tcp:32123") echo ;;
+  *) echo "unexpected fake adb args: $*" >&2; exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	return path, logPath
+}
+
+func TestUSBADBDiscoveryAndPinnedSerialTransport(t *testing.T) {
+	path, calls := fakeADB(t)
+	ctx := context.Background()
+	list, err := ListADBDevices(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].Serial != "usb-ready" || list[0].State != ADBConnected ||
+		list[1].Serial != "usb-unauthorized" || list[1].State != ADBUnauthorized ||
+		list[2].Serial != "usb-offline" || list[2].State != ADBOffline {
+		t.Fatalf("USB devices = %#v", list)
+	}
+
+	a := NewUSBADB(path, list[0].Serial)
+	if err := a.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	port, err := a.Forward(ctx, 8443)
+	if err != nil || port != 32123 {
+		t.Fatalf("forward = %d, %v", port, err)
+	}
+	if err := a.RemoveForward(ctx, port); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range list[1:] {
+		b := NewUSBADB(path, row.Serial)
+		err := b.Connect(ctx)
+		if row.State == ADBUnauthorized && !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("%s connect = %v, want unauthorized", row.Serial, err)
+		}
+		if row.State == ADBOffline && !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("%s connect = %v, want unreachable", row.Serial, err)
+		}
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for _, want := range []string{
+		"-s usb-ready get-state",
+		"-s usb-ready forward tcp:0 tcp:8443",
+		"-s usb-ready forward --remove tcp:32123",
+		"-s usb-unauthorized get-state",
+		"-s usb-offline get-state",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("adb calls missing %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "\nconnect ") || strings.Contains(log, "192.168.1.50:5555 get-state") {
+		t.Fatalf("USB operations used a network peer:\n%s", log)
+	}
+}
+
+func TestADBNetworkTransportStillConnectsExplicitAddress(t *testing.T) {
+	path, calls := fakeADB(t)
+	a := NewADB(path, "192.168.1.50")
+	if err := a.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "connect 192.168.1.50:5555") ||
+		!strings.Contains(got, "-s 192.168.1.50:5555 get-state") {
+		t.Fatalf("network adb calls = %q", got)
+	}
+}
+
+func TestUSBTransportBindingRejectsSameSerialReplacement(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "log")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
+case "$*" in
+  "devices -l") echo 'same device usb:1-1 transport_id:41' ;;
+  "-t 41 get-state") if [ -e "$ADB_REPLACED" ]; then echo 'device not found' >&2; exit 1; fi; echo device ;;
+  "-s same get-state") echo device ;;
+  "-t 41 shell "*) echo 'device not found' >&2; exit 1 ;;
+  "-s same shell "*) echo 'replacement was selected'; exit 0 ;;
+esac
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADB_LOG", logPath)
+	replaced := filepath.Join(dir, "replaced")
+	t.Setenv("ADB_REPLACED", replaced)
+	ctx := context.Background()
+	devices, err := ListADBDevices(ctx, adbPath)
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("discovery = %v, %v", devices, err)
+	}
+	bound, err := NewUSBADB(adbPath, "same").BindUSBTransport(devices[0].TransportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bound.Connect(ctx); err != nil {
+		t.Fatalf("preparation transport: %v", err)
+	}
+	if err := os.WriteFile(replaced, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bound.Connect(ctx); err == nil {
+		t.Fatal("confirmation must reject replacement with the same serial")
+	}
+	if _, err := bound.Run(ctx, Command{Args: []string{"date", "-u", "-s", "@1795564800"}}); err == nil {
+		t.Fatal("disconnected transport must fail, not select its replacement")
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "-t 41 shell ") || strings.Contains(string(log), "-s same shell ") {
+		t.Fatalf("unexpected adb calls: %s", log)
 	}
 }

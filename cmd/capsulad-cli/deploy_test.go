@@ -1168,6 +1168,99 @@ esac
 exit 0
 `
 
+func TestBootServiceDoesNotWaitForBackgroundOutput(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child-survived")
+	writeTestFile(t, dir, "hook", "#!/bin/sh\n(sleep 0.5; echo child-output || exit 1; echo survived > "+marker+") &\nexit 1\n", 0o755)
+	start := time.Now()
+	err := runBootService(filepath.Join(dir, "hook"), "restart", dir, time.Second)
+	if err == nil {
+		t.Fatalf("restart error = %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("restart waited for a background child: %v", time.Since(start))
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if b, err := os.ReadFile(marker); err == nil && string(b) == "survived\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background child did not survive writing to inherited stdout")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestBootServiceWritesDiagnosticsToInstallerStderr(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "hook", "#!/bin/sh\necho hook-failed >&2\nexit 1\n", 0o755)
+	output, err := os.CreateTemp(dir, "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	old := os.Stderr
+	os.Stderr = output
+	defer func() { os.Stderr = old }()
+	if err := runBootService(filepath.Join(dir, "hook"), "restart", dir, time.Second); err == nil {
+		t.Fatal("failed hook reported success")
+	}
+	got, err := os.ReadFile(output.Name())
+	if err != nil || !strings.Contains(string(got), "hook-failed") {
+		t.Fatalf("stderr = %q, %v", got, err)
+	}
+}
+
+func TestBootServiceTimeoutAndRecentFailureLog(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "boot.log", "stale failure\n", 0o644)
+	writeTestFile(t, dir, "hook", "#!/bin/sh\necho actual-failure >> \"$CAPSULAD_DATA_DIR/boot.log\"\nexec sleep 5\n", 0o755)
+	err := runBootService(filepath.Join(dir, "hook"), "restart", dir, 100*time.Millisecond)
+	if !errors.Is(err, errBootServiceTimeout) || !strings.Contains(err.Error(), "actual-failure") || strings.Contains(err.Error(), "stale failure") {
+		t.Fatalf("restart error = %v", err)
+	}
+}
+
+func TestDeployFreshFailureDoesNotWaitForPreviousDaemon(t *testing.T) {
+	sameFilesystemHook(t, false)
+	dataDir := t.TempDir()
+	bundle := t.TempDir()
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	initDir := t.TempDir()
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/"+bootHookName, "#!/bin/sh\n[ \"$1\" = stop ] && exit 0\necho actual-start-failure >&2\nexit 1\n", 0o755)
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript, "-timeout", "200ms"}, dataDir, "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "no previous daemon was installed") || strings.Contains(err.Error(), "daemon is not healthy") {
+		t.Fatalf("deployment error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, daemonBinaryName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("fresh daemon remains after rollback: %v", err)
+	}
+}
+
+func TestDeployStopsUnhealthyNewDaemonBeforeRollback(t *testing.T) {
+	sameFilesystemHook(t, false)
+	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, dataDir, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, "#!/bin/sh\n[ \"$1\" = -version ] && echo 'capsulad test' && exit 0\nexit 1\n", 0o755)
+	calls := filepath.Join(initDir, "calls")
+	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", filepath.Join(initDir, bootHookName), "-timeout", "100ms"}, dataDir, "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "did not become healthy") {
+		t.Fatalf("deployment error = %v", err)
+	}
+	got, readErr := os.ReadFile(calls)
+	if readErr != nil || string(got) != "stop\nrestart\nstop\nrestart\n" {
+		t.Fatalf("boot calls = %q, %v", got, readErr)
+	}
+}
+
 // A full deployment stops the daemon first, installs with nothing running and
 // restarts once. It never stages inside the data directory, and it leaves no
 // backup behind.
@@ -1882,5 +1975,48 @@ func TestWaitDaemonStoppedRequiresThePIDToBeGone(t *testing.T) {
 	}
 	if err := waitDaemonStopped(socket, pidFile, 200*time.Millisecond); err != nil {
 		t.Fatalf("stale pid: %v", err)
+	}
+}
+
+
+func TestGuardLiveBoardPolicy(t *testing.T) {
+	old := runtimeGOOS
+	runtimeGOOS = "linux"
+	defer func() { runtimeGOOS = old }()
+
+	// Live missing DT is rejected.
+	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", false); err == nil {
+		t.Fatal("live missing DT accepted")
+	}
+	// Dry-run is always safe.
+	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", true); err != nil {
+		t.Fatalf("dry-run rejected: %v", err)
+	}
+	// Explicit noncanonical offline paths with restart=never are safe.
+	if err := guardLiveBoard("rockchip-stock", "/tmp/S99btctl.sh", "/tmp/data", "never", false); err != nil {
+		t.Fatalf("offline safe rejected: %v", err)
+	}
+}
+
+
+func TestBoardFamilyMismatch(t *testing.T) {
+	cases := []struct {
+		name, platform, compat string
+		fail                  bool
+	}{
+		{"fat on amlogic", "fat-capsula-stock", "amlogic,a113x", true},
+		{"amlogic on rockchip", "amlogic-stock", "rockchip,rk3308", true},
+		{"fat on fat", "fat-capsula-stock", "rockchip,rk3308-evb-dmic-pdm-v13", false},
+		{"rockchip on rockchip", "rockchip-stock", "rockchip,rk3308", false},
+		{"amlogic on amlogic", "amlogic-stock", "amlogic,a113x", false},
+	}
+	for _, c := range cases {
+		err := boardFamilyMismatch(c.platform, c.compat)
+		if c.fail && err == nil {
+			t.Fatalf("%s: expected refusal", c.name)
+		}
+		if !c.fail && err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
 	}
 }

@@ -208,7 +208,7 @@ vendor_start() {
     release_feeder
     restore_vendor
     if [ -x "$VENDOR" ]; then
-        "$VENDOR" start
+        "$VENDOR" start >>"$BOOTLOG" 2>&1
         log "started the vendor assistant fallback"
     else
         log "vendor fallback $VENDOR is missing"

@@ -225,9 +225,8 @@ func TestCentreGateBoundary(t *testing.T) {
 	}
 }
 
-// A held centre keeps gating a volume edge beyond the released-gate press
-// window, provided the edge begins while the centre is still down and within
-// the overall gesture budget. The centre key's release remains forwarded.
+// A held centre gates delayed volume edges within the total gesture budget;
+// partial capture receives the gesture instead of the centre's key edges.
 func TestHeldCentreGatesDelayedVolumeEdges(t *testing.T) {
 	const base = uint64(1_000_000_000)
 	const ms = uint64(time.Millisecond)
@@ -278,8 +277,8 @@ func TestHeldCentreGatesDelayedVolumeEdges(t *testing.T) {
 			if gestures != 1 {
 				t.Fatalf("gesture count = %d, want exactly 1", gestures)
 			}
-			if centrePresses != 1 || centreReleases != 1 {
-				t.Fatalf("capture received centre press/release = %d/%d, want 1/1", centrePresses, centreReleases)
+			if centrePresses != 0 || centreReleases != 0 {
+				t.Fatalf("capture received centre press/release = %d/%d, want neither", centrePresses, centreReleases)
 			}
 			if c.volumes.Load() != 0 {
 				t.Fatalf("held-centre swipe leaked %d volume steps", c.volumes.Load())
@@ -516,11 +515,198 @@ func TestPartialSwipeDeliveredWithoutSystemEffects(t *testing.T) {
 	if !gesture {
 		t.Fatalf("partial capture did not receive swipe_right: %+v", evs)
 	}
-	if centreKeys != 2 {
-		t.Fatalf("partial capture received %d centre key events, want press+release", centreKeys)
+	if centreKeys != 0 {
+		t.Fatalf("partial capture received %d centre key events, want none", centreKeys)
 	}
 	if c.volumes.Load() != 0 || c.mediaNext.Load() != 0 || c.activations.Load() != 0 {
 		t.Fatalf("partial swipe leaked framework effects: %+v", c)
+	}
+}
+func TestFullCaptureMapsPanelDirections(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"mic_toggle", "up"}, {"volume_up", "right"},
+		{"play_pause", "down"}, {"volume_down", "left"}, {"center", "center"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			var mode atomic.Int32
+			mode.Store(int32(routing.TouchFull))
+			m, _ := newPanelModeManager(t, &mode, "cap-1")
+			sub, err := m.Subscribe("cap-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			panelKeyAt(m, tc.key, true, m.clock.NowNS())
+			ev := nextEvent(t, sub)
+			if ev.Key == nil || ev.Key.Key != tc.want || !ev.Key.Pressed {
+				t.Fatalf("event = %+v, want %s press", ev, tc.want)
+			}
+		})
+	}
+}
+
+
+func TestPartialStandalonePanelKeysReplay(t *testing.T) {
+	for _, key := range []string{"center", "play_pause"} {
+		t.Run(key, func(t *testing.T) {
+			var mode atomic.Int32
+			mode.Store(int32(routing.TouchPartial))
+			m, _ := newPanelModeManager(t, &mode, "cap-1")
+			sub, err := m.Subscribe("cap-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			ts := m.clock.NowNS()
+			panelKeyAt(m, key, true, ts)
+			panelKeyAt(m, key, false, ts+uint64(10*time.Millisecond))
+			want := 2
+			if key == "center" {
+				want++
+			}
+			for i := range want {
+				select {
+				case ev := <-sub.C:
+					if i < 2 {
+						if ev.Key == nil || ev.Key.Key != key || ev.Key.Pressed != (i == 0) {
+							t.Fatalf("event %d = %+v", i, ev)
+						}
+					} else if ev.Gesture == nil || ev.Gesture.ID != "tap" {
+						t.Fatalf("expected tap, got %+v", ev)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for event %d", i)
+				}
+			}
+		})
+	}
+}
+
+func TestPartialVerticalChainSuppressesAppEdges(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchPartial))
+	m, c := newPanelModeManager(t, &mode, "cap-1")
+	sub, err := m.Subscribe("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	base := m.clock.NowNS()
+	tapPanelKey(m, "play_pause", base)
+	tapPanelKey(m, "center", base+uint64(50*time.Millisecond))
+	tapPanelKey(m, "mic_toggle", base+uint64(100*time.Millisecond))
+	events := drainInput(t, sub)
+	if len(events) != 1 || events[0].Gesture == nil || events[0].Gesture.ID != "swipe_up" {
+		t.Fatalf("events = %+v, want only swipe_up", events)
+	}
+	if c.mics.Load() != 0 {
+		t.Fatal("swipe triggered microphone toggle")
+	}
+}
+
+func TestPartialChainUsesPerContactDeadlines(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchPartial))
+	m, c := newPanelModeManager(t, &mode, "cap-1")
+	sub, err := m.Subscribe("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	tapPanelKey(m, "play_pause", m.clock.NowNS())
+	time.Sleep(100 * time.Millisecond)
+	tapPanelKey(m, "center", m.clock.NowNS())
+	time.Sleep(180 * time.Millisecond)
+	tapPanelKey(m, "mic_toggle", m.clock.NowNS())
+	events := drainInput(t, sub)
+	if len(events) != 1 || events[0].Gesture == nil || events[0].Gesture.ID != "swipe_up" {
+		t.Fatalf("events = %+v, want only swipe_up", events)
+	}
+	if c.mics.Load() != 0 {
+		t.Fatal("swipe toggled microphone")
+	}
+}
+
+func TestPartialPendingEdgesAreFencedByOwner(t *testing.T) {
+	for _, action := range []string{"timer", "new owner key"} {
+		t.Run(action, func(t *testing.T) {
+			clock := ids.NewClock()
+			logs, err := logbus.New(clock, 100, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var owner atomic.Value
+			owner.Store("old")
+			var volumes atomic.Int32
+			m := NewManager(context.Background(), clock, logs,
+				backend.TouchCaps{PartialGestures: true, FullRaw: true},
+				func() (string, string, routing.TouchMode) {
+					return owner.Load().(string), "app", routing.TouchPartial
+				}, Handlers{VolumeUp: func() bool { volumes.Add(1); return true }})
+			defer m.Close()
+			oldSub, err := m.Subscribe("old")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer oldSub.Close()
+			tapPanelKey(m, "center", clock.NowNS())
+			owner.Store("new") // Router selection precedes OnRoutingChanged.
+			newSub, err := m.Subscribe("new")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer newSub.Close()
+			if action == "new owner key" {
+				tapPanelKey(m, "volume_up", clock.NowNS()+uint64(50*time.Millisecond))
+				if volumes.Load() != 1 {
+					t.Fatal("new owner's volume edge was consumed by the old candidate")
+				}
+			}
+			select {
+			case ev := <-oldSub.C:
+				t.Fatalf("stale owner received %+v", ev)
+			case ev := <-newSub.C:
+				t.Fatalf("new owner received stale gesture %+v", ev)
+			case <-time.After(panelCentreGateWindow + 150*time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestRoutingCleanupKeepsNewOwnerCandidate(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owner atomic.Value
+	owner.Store("old")
+	var volumes atomic.Int32
+	m := NewManager(context.Background(), clock, logs,
+		backend.TouchCaps{PartialGestures: true, FullRaw: true},
+		func() (string, string, routing.TouchMode) {
+			return owner.Load().(string), "app", routing.TouchPartial
+		}, Handlers{VolumeUp: func() bool { volumes.Add(1); return true }})
+	defer m.Close()
+
+	base := clock.NowNS()
+	tapPanelKey(m, "play_pause", base)
+	owner.Store("new")
+	sub, err := m.Subscribe("new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	panelKeyAt(m, "center", true, base+uint64(50*time.Millisecond))
+	m.OnRoutingChanged()
+	panelKeyAt(m, "center", false, base+uint64(90*time.Millisecond))
+	tapPanelKey(m, "volume_up", base+uint64(130*time.Millisecond))
+	events := drainInput(t, sub)
+	if len(events) != 1 || events[0].Gesture == nil || events[0].Gesture.ID != "swipe_right" {
+		t.Fatalf("events = %+v, want new owner's swipe_right", events)
+	}
+	if volumes.Load() != 0 {
+		t.Fatal("new owner's swipe stepped volume")
 	}
 }
 
@@ -578,8 +764,7 @@ func TestFullCaptureForwardsKeysAndCentreGesture(t *testing.T) {
 	}
 }
 
-// Partial capture still receives the centre keys of a centre-gated vertical
-// chain and the gesture, while the microphone edge stays framework-owned.
+// Partial capture receives only the gesture for an ordered vertical chain.
 func TestPartialChainKeepsOwnedKeys(t *testing.T) {
 	var mode atomic.Int32
 	mode.Store(int32(routing.TouchPartial))
@@ -590,8 +775,7 @@ func TestPartialChainKeepsOwnedKeys(t *testing.T) {
 	}
 	defer sub.Close()
 
-	// S, C, N is swipe_up; the circle leading edge is app-owned and already
-	// delivered, so only the mute edge is suppressed.
+	// S, C, N is swipe_up; both app-owned contacts are consumed.
 	const base = uint64(1_000_000_000)
 	const ms = uint64(time.Millisecond)
 	for i, key := range []string{"play_pause", "center", "mic_toggle"} {
@@ -606,8 +790,8 @@ func TestPartialChainKeepsOwnedKeys(t *testing.T) {
 		if ev.Gesture != nil && ev.Gesture.ID == "swipe_up" {
 			gesture = true
 		}
-		if ev.Key != nil && ev.Key.Key == "mic_toggle" {
-			t.Fatalf("chain delivered the framework-owned mute edge: %+v", ev)
+		if ev.Key != nil {
+			t.Fatalf("chain delivered a constituent key: %+v", ev)
 		}
 	}
 	if !gesture {
@@ -746,7 +930,7 @@ func TestPanelPressSampledBeforeFullCaptureIsRoutedToFullOwner(t *testing.T) {
 	m.panelExecMu.Unlock()
 
 	ev := nextEvent(t, sub)
-	if ev.Key == nil || ev.Key.Key != "mic_toggle" || !ev.Key.Pressed {
+	if ev.Key == nil || ev.Key.Key != "up" || !ev.Key.Pressed {
 		t.Fatalf("preempted press was not routed to the full owner: %+v", ev)
 	}
 	if got := c.mics.Load(); got != 0 {
@@ -778,6 +962,7 @@ func TestCentreDecisionLoggedAtInfo(t *testing.T) {
 		name   string
 		events []panelKeyEvent
 		want   []string
+		reject []string
 	}{
 		{
 			name: "centre gate accepted",
@@ -841,24 +1026,25 @@ func TestCentreDecisionLoggedAtInfo(t *testing.T) {
 			want: []string{"panel gesture rejected", "decision=keys", "tier=overlap", "reason=contact gap", "overlap"},
 		},
 		{
-			name: "full-panel crossing accepted at 380 ms",
+			name: "opposite volume edges within 400 ms form a swipe",
 			events: []panelKeyEvent{
 				{"volume_down", true, 1_000_000_000},
 				{"volume_down", false, 1_000_000_000 + 60*ms},
 				{"volume_up", true, 1_000_000_000 + 380*ms},
 				{"volume_up", false, 1_000_000_000 + 440*ms},
 			},
-			want: []string{"panel gesture swipe_right resolved", "tier=full", "press_gap=380ms", "window=400ms"},
+			want: []string{"panel gesture swipe_right resolved", "tier=full"},
 		},
 		{
-			name: "full-panel crossing rejected beyond 400 ms",
+			name: "opposite volume edges beyond 400 ms are still not a gesture",
 			events: []panelKeyEvent{
 				{"volume_down", true, 1_000_000_000},
 				{"volume_down", false, 1_000_000_000 + 60*ms},
 				{"volume_up", true, 1_000_000_000 + 500*ms},
 				{"volume_up", false, 1_000_000_000 + 560*ms},
 			},
-			want: []string{"panel full-panel crossing rejected", "decision=keys", "reason=contact gap", "press_gap=500ms", "window=400ms", "both edges stay volume steps"},
+			want: []string{},
+			reject: []string{"panel gesture swipe_right resolved", "panel gesture swipe_left resolved"},
 		},
 		{
 			name: "chain accepted",
@@ -889,6 +1075,11 @@ func TestCentreDecisionLoggedAtInfo(t *testing.T) {
 			for _, want := range tc.want {
 				if !strings.Contains(all, want) {
 					t.Fatalf("log missing %q:\n%s", want, all)
+				}
+			}
+			for _, rej := range tc.reject {
+				if strings.Contains(all, rej) {
+					t.Fatalf("log contained rejected %q:\n%s", rej, all)
 				}
 			}
 			for _, entry := range joined {
@@ -1013,14 +1204,21 @@ func TestPartialCaptureNeverInfersCircles(t *testing.T) {
 	}
 	defer sub.Close()
 
-	const base = uint64(1_000_000_000)
+	base := m.clock.NowNS()
 	const ms = uint64(time.Millisecond)
 	keys := []string{"mic_toggle", "volume_up", "play_pause", "volume_down", "mic_toggle"}
 	for i, key := range keys {
 		panelKeyAt(m, key, true, base+uint64(i)*60*ms)
 		panelKeyAt(m, key, false, base+uint64(i)*60*ms+90*ms)
 	}
-	evs := drainInput(t, sub)
+	var evs []backend.InputEvent
+	select {
+	case ev := <-sub.C:
+		evs = append(evs, ev)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for buffered circle key")
+	}
+	evs = append(evs, drainInput(t, sub)...)
 
 	var circleKeys int
 	for _, ev := range evs {

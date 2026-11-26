@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -104,7 +105,7 @@ func (m *model) stepLabel() string {
 		n, title = 1, m.cat.stepLanguageDevice
 	case screenFirmware:
 		n, title = 2, m.cat.stepFirmware
-	case screenAddress:
+	case screenAddress, screenUSB:
 		n, title = 3, m.cat.stepAddress
 	case screenConfirm:
 		n, title = 4, m.cat.stepOptions
@@ -157,6 +158,8 @@ func (m *model) bodyView(avail, width int) string {
 		return m.viewFirmware()
 	case screenAddress:
 		return m.viewAddress()
+	case screenUSB:
+		return m.viewUSB()
 	case screenConfirm:
 		return m.viewForm(width)
 	case screenReview:
@@ -247,6 +250,8 @@ func (m *model) hint(overflow bool, width int) string {
 		} else {
 			suffix = m.cat.hintAddressStock
 		}
+	case screenUSB:
+		suffix = m.cat.hintUSB
 	case screenConfirm:
 		if m.passEditing {
 			suffix = m.cat.hintFormEditing
@@ -320,9 +325,9 @@ func (m *model) viewDevice() string {
 	b.WriteString(m.firstRow(0, m.lang == langEN, m.cat.langEnglish, "") + "\n")
 	b.WriteString(m.firstRow(1, m.lang == langRU, m.cat.langRussian, "") + "\n\n")
 	b.WriteString(labelStyle.Render(m.cat.deviceLabel) + "\n")
-	b.WriteString(m.firstRow(2, false, m.cat.deviceOriginal, m.cat.notSupported) + "\n")
+	b.WriteString(m.firstRow(2, m.fatCapsula, m.cat.deviceOriginal, m.cat.supported) + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.originalNote, 4)) + "\n\n")
-	b.WriteString(m.firstRow(3, true, m.cat.deviceMini, m.cat.supported) + "\n")
+	b.WriteString(m.firstRow(3, !m.fatCapsula, m.cat.deviceMini, m.cat.supported) + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.miniNote, 4)) + "\n\n")
 	return b.String()
 }
@@ -332,27 +337,67 @@ func (m *model) viewFirmware() string {
 	b.WriteString(titleStyle.Render(m.cat.firmwareHeading) + "\n\n")
 	b.WriteString(radio(m.firmwareIx == 0, m.cat.firmwareStock, "") + "\n")
 	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareStockNote, 4)) + "\n\n")
-	b.WriteString(radio(m.firmwareIx == 1, m.cat.firmwareAlpine, "") + "\n")
-	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 4)) + "\n\n")
+	if !m.fatCapsula {
+		b.WriteString(radio(m.firmwareIx == 1, m.cat.firmwareAlpine, "") + "\n")
+		b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 4)) + "\n\n")
+	}
+	if m.fatCapsula {
+		b.WriteString(warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
+	}
 	return b.String()
 }
 
 func (m *model) viewAddress() string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.addressHeading) + "\n\n")
+	if m.firmware == device.FirmwareStock {
+		b.WriteString(labelStyle.Render(m.cat.adbTransportLabel) + "\n")
+		b.WriteString(radio(!m.usbTransport, m.cat.transportNetwork, "") + "\n")
+		b.WriteString(radio(m.usbTransport, m.cat.transportUSB, "") + "\n\n")
+		if m.usbTransport {
+			b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbPrerequisite)) + "\n")
+			return b.String()
+		}
+		b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
+		b.WriteString(m.field(0, &m.addrInput) + "\n\n")
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
+		return b.String()
+	}
 	b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
 	b.WriteString(m.field(0, &m.addrInput) + "\n\n")
-	if m.firmware == device.FirmwareStock {
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
-	} else {
-		b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
-		b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
-		b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
-		b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
-		b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
-		b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
+	b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
+	b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
+	b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
+	b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
+	b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
+	b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
+	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
+	return b.String()
+}
+
+func (m *model) viewUSB() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(m.cat.usbHeading) + "\n\n")
+	if len(m.usbDevices) == 0 {
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbEmpty)) + "\n")
+		return b.String()
 	}
+	for i, d := range m.usbDevices {
+		state := m.cat.usbOffline
+		switch d.State {
+		case device.ADBConnected:
+			state = m.cat.usbAuthorized
+		case device.ADBUnauthorized:
+			state = m.cat.usbUnauthorized
+		}
+		line := fmt.Sprintf("%s  [%s]", cleanLine(d.Serial), state)
+		if i == m.usbIx {
+			b.WriteString(selectedStyle.Render("▸ "+line) + "\n")
+		} else {
+			b.WriteString("  " + itemStyle.Render(line) + "\n")
+		}
+	}
+	b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.usbSelectHint)))
 	return b.String()
 }
 
@@ -451,6 +496,12 @@ func (m *model) viewReview(width int) string {
 	b.WriteString("\n")
 	b.WriteString(selectedStyle.Render("▸ "+m.cat.installAction) + subtitleStyle.Render("   "+m.cat.installActionHint) + "\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)))
+	if m.usbTransport && m.firmware == device.FirmwareStock {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.usbClockNote)) + "\n")
+	}
+	if det.Platform == device.PlatformFatCapsulaStock {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
+	}
 	return b.String()
 }
 
@@ -654,12 +705,32 @@ func (m *model) viewSummary(width int) string {
 		b.WriteString(okStyle.Render(m.cat.completeHeading) + "\n\n")
 	}
 	if m.inst != nil {
-		base := cleanLine(install.HTTPSBase(m.addrInput.Value(), 8443))
-		b.WriteString(m.row(m.cat.labelWebUI, valueStyle.Render(base)) + "\n")
+		base := ""
+		if m.usbTransport {
+			if m.wifi.Connected() {
+				for _, name := range m.inst.CertificateNames {
+					ip := net.ParseIP(name)
+					if ip == nil || ip.Equal(net.ParseIP(m.wifi.IPAddress)) {
+						base = install.HTTPSBase(name, 8443)
+						break
+					}
+				}
+			}
+		} else {
+			base = install.HTTPSBase(m.addrInput.Value(), 8443)
+		}
+		if base == "" {
+			b.WriteString(m.row(m.cat.labelWebUI, warnStyle.Render(m.cat.usbNoWebAddress)) + "\n")
+		} else {
+			b.WriteString(m.row(m.cat.labelWebUI, valueStyle.Render(cleanLine(base))) + "\n")
+			b.WriteString(m.row(m.cat.labelDownload, valueStyle.Render(cleanLine(base+"/api/cert.pem"))) + "\n")
+		}
+		if m.usbTransport {
+			b.WriteString(m.indent() + subtitleStyle.Render(m.wrapIndented(m.cat.usbCertAccessNote, m.cat.rowLabelWidth)) + "\n")
+		}
 		if m.fingerprint != "" {
 			b.WriteString(m.row(m.cat.labelCertFingerprint, valueStyle.Render(m.fingerprint)) + "\n")
 		}
-		b.WriteString(m.row(m.cat.labelDownload, valueStyle.Render(base+"/api/cert.pem")) + "\n")
 		b.WriteString(m.row(m.cat.labelVerify, valueStyle.Render("capsulad-cli cert status")) + "\n")
 		b.WriteString(m.indent() + subtitleStyle.Render(m.wrapIndented(m.cat.trustCertNote, m.cat.rowLabelWidth)) + "\n")
 	}

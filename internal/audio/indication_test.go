@@ -75,6 +75,134 @@ func (e cueError) Error() string { return string(e) }
 
 const errCueUnavailable = cueError("no cue")
 
+type blockingMuteDevice struct {
+	fakeDevice
+	entered chan bool
+	release chan struct{}
+}
+
+func (d *blockingMuteDevice) SetHardwareMute(muted bool) (bool, error) {
+	d.entered <- muted
+	<-d.release
+	return false, nil
+}
+
+func TestMuteClosesAdmissionBeforeHardwareCompletes(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	dev := &blockingMuteDevice{entered: make(chan bool, 2), release: make(chan struct{}, 2)}
+	m := NewManager(context.Background(), clock, logs, dev, Options{
+		IndicationActive: func(string) bool { return true },
+		IndicationCue:    func(string) error { return nil },
+	})
+	defer m.Close()
+	capture, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-capture.Events() // Started
+	done := make(chan struct{})
+	go func() { m.SetMuted(true); close(done) }()
+	if muted := <-dev.entered; !muted {
+		t.Fatal("expected hardware mute")
+	}
+	if !m.Muted() {
+		t.Fatal("admission remains open during hardware mute")
+	}
+	select {
+	case ev := <-capture.Events():
+		if ev.Notice == nil || ev.Notice.Code != "MICROPHONE_MUTED" {
+			t.Fatalf("capture termination = %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capture not terminated before hardware mute")
+	}
+	if _, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", ""); err == nil {
+		t.Fatal("capture admitted during hardware mute")
+	}
+	dev.release <- struct{}{}
+	<-done
+
+	done = make(chan struct{})
+	go func() { m.SetMuted(false); close(done) }()
+	if muted := <-dev.entered; muted {
+		t.Fatal("expected hardware unmute")
+	}
+	if !m.Muted() {
+		t.Fatal("admission reopened before hardware unmute completed")
+	}
+	dev.release <- struct{}{}
+	<-done
+	if m.Muted() {
+		t.Fatal("admission did not reopen after hardware unmute")
+	}
+}
+
+func TestCaptureAdmissionRejectsMuteCycleDuringCue(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	m := NewManager(context.Background(), clock, logs, &fakeDevice{}, Options{
+		IndicationActive: func(string) bool { return true },
+		IndicationCue: func(string) error {
+			close(entered)
+			<-release
+			return nil
+		},
+	})
+	defer m.Close()
+	result := make(chan error, 1)
+	go func() {
+		_, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "activation", "")
+		result <- err
+	}()
+	<-entered
+	m.SetMuted(true)
+	m.SetMuted(false)
+	close(release)
+	if err := <-result; err == nil {
+		t.Fatal("capture was admitted after a mute cycle during its cue")
+	}
+}
+
+func TestBlockedUnmuteCannotOverrideNewMute(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	dev := &blockingMuteDevice{entered: make(chan bool, 1), release: make(chan struct{}, 1)}
+	m := NewManager(context.Background(), clock, logs, dev, Options{})
+	defer m.Close()
+	m.BlockCapture()
+	done := make(chan struct{})
+	go func() { m.SetMuted(false); close(done) }()
+	if muted := <-dev.entered; muted {
+		t.Fatal("expected hardware unmute")
+	}
+	m.BlockCapture()
+	dev.release <- struct{}{}
+	<-done
+	if !m.Muted() {
+		t.Fatal("superseded hardware unmute reopened admission")
+	}
+	stale := m.MuteGeneration()
+	m.BlockCapture()
+	m.UnmuteAtGeneration(stale)
+	if !m.Muted() {
+		t.Fatal("stale unmute reopened admission")
+	}
+}
+
 // A started capture stops delivering as soon as the visible indication or the
 // master volume is lost, not only when the termination watchdog later fires.
 func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
@@ -88,6 +216,7 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 	var visible atomic.Bool
 	visible.Store(true)
 	m := NewManager(context.Background(), clock, logs, &gatedDevice{source: source}, Options{
+		StockVolumeCurve: true,
 		IndicationActive: func(string) bool { return visible.Load() },
 		IndicationCue:    func(string) error { return nil },
 		WatchdogPollMS:   50,
@@ -97,6 +226,11 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetMasterVolume(0.001)
+	if _, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", ""); err == nil {
+		t.Fatal("capture admitted with positive position but zero applied gain")
+	}
+	m.SetMasterVolume(0.6)
 
 	cap, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", "")
 	if err != nil {
@@ -124,11 +258,11 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 		t.Fatal("capture did not resume after the indication returned")
 	}
 
-	m.SetMasterVolume(0)
+	m.SetMasterVolume(0.001) // positive position, but the Fat taper quantizes to silence
 	advanceCapture(t, source, 640)
 	select {
 	case ev := <-cap.Events():
-		t.Fatalf("chunk delivered at zero master volume: %+v", ev)
+		t.Fatalf("chunk delivered at zero applied gain: %+v", ev)
 	case <-time.After(100 * time.Millisecond):
 	}
 	m.SetMasterVolume(0.6)

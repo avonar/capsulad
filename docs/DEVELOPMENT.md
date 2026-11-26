@@ -424,6 +424,10 @@ app outputs alone. Flags:
   working; the 78.5 MiB device partition never qualifies, and `/tmp` is a separate tmpfs on
   the Capsula Mini anyway.
 - `-timeout` bounds the health gate (default 45 s).
+  Boot-service stop and restart each have a separate 90 s deadline. A timed-out
+  hook may have left children running, so the installer reports an uncertain
+  state and retains recovery backups rather than racing them with rollback.
+  Inspect the device and its watchdog owner before retrying.
 
 Nothing is staged inside `<data-dir>`. The 78.5 MiB data partition already holds the ~40 MiB
 daemon, so a second copy of it does not fit: an archive bundle is unpacked into staging, the
@@ -474,9 +478,19 @@ The steps, in order:
    API probe).
 9. On success, remove the transient backups. On failure, restore the replaced binaries and
    boot hook and restart the previous stack (package installs are not reverted); report the
-   original failure and any step that could not be undone. If a compressed backup cannot be
-   restored, the staging tree is kept and the error names the backup: it is the only remaining
-   copy of that binary.
+   original failure and any step that could not be undone. Hook stdout and
+   stderr go directly to the installer output; the error also includes new
+   boot-log records, not earlier boot history. A first install has
+   no previous daemon to health-check; restoring a vendor hook does not by itself prove
+   that the vendor assistant is healthy. If a compressed backup cannot be restored, the
+   staging tree is kept and the error names the backup: it is the only remaining copy.
+   On Fat Capsule, if a first-install hook succeeded but the CLI health gate
+   then fails, deployment first asks that hook to stop the daemon, hand the
+   watchdog back and restore/start the vendor chain. Only after that succeeds
+   does it restore the original boot hook; no disabled marker is created.
+   Custom hooks must redirect or detach long-lived children's standard streams;
+   otherwise a child can keep the installer's transport open after the hook
+   exits. The CLI does not close a child's output pipe to force completion.
 
 A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or `boot/S99btctl.sh` is
 rejected as having no actionable payload. Nothing is written outside `<data-dir>` except
@@ -714,6 +728,7 @@ Platform selection:
 | `rockchip-stock` (alias `rockchip`) | RK3308 stock backend | hardware profile; the stock watchdog opener is wired by `cmd/capsulad` |
 | `amlogic-stock` | Amlogic A113X stock backend | stock Buildroot, glibc 2.28; the clock panel's vendor ABI is unrecovered and reports `UNVERIFIED` |
 | `amlogic-alpine` | Amlogic A113X Alpine backend | Alpine, musl; the panel and ring are probed, not assumed |
+| `fat-capsula-stock` | Fat Capsula stock backend | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, jailbroken stock only, glibc 2.33; no Alpine path, segment display or mic GPIO gate; Capsule-14 switch, touch and LED mappings are operator-observed, assumed on hardware-matched Capsule-15 but unverified there |
 
 Any other `-platform` value fails with `unknown platform ... (simulator, rockchip-stock,
 amlogic-stock, amlogic-alpine)`. See [Amlogic A113X targets](#amlogic-a113x-targets) for the
@@ -850,7 +865,7 @@ staged directory under `build/apps`. None of them is part of `all`, `release` or
 |---|---|---|
 | `make simon` | `org.capsulad.simon` | Simon Says, a QuickJS colour-and-tone memory game: the LED ring replays a growing four-colour sequence (north red, east yellow, south green, west blue) with one packaged tone per colour, the four side keys repeat it, an optional four-digit segment display keeps the score, and holding the unmarked centre leaves the game. The package is `manifest.toml`, `main.js`, the app guide `README.md` and the pre-rendered `audio/*.wav` cues; the contract test suite stays out of it. It needs a QuickJS host with `Call.tryRecv` and `capsulad.readPackageFile`, so build `make interpreter-quickjs` and ship its `lib/capsulad-quickjs` — an older host makes the app log that it must be rebuilt and stop cleanly. |
 | `make soundboard` | `org.capsulad.soundboard` | Soundboard, a QuickJS app: the centre key plays the active shared `/assets` WAV, left/right swipes switch sounds and briefly show the active name, and the ring lights the sound's fixed or random colour. Its package carries `manifest.toml`, `main.js`, `README.md` and `ui/settings.html`; user WAVs are assets, not package files. The host must provide `capsulad.readAssetFile` and `Call.tryRecv`; an older host logs that it must be rebuilt and stops. |
-| `make hardwaretest` | `org.capsulad.hardwaretest` | Hardware Test, a native foreground app: `12:34` with the upper colon dot at 1 Hz and the lower at 2 Hz in ten-second phases, a clockwise rainbow chase, a 20% 440 Hz tone checked through the microphone with a red ring failure flash, and a full-panel capture showing 1-5 for the held key. Its package carries the binary, manifest and app guide; it needs the host native runtime and the rebuilt native SDK that understands `colonTop`/`colonBottom`. |
+| `make hardwaretest` | `org.capsulad.hardwaretest` | Hardware Test, a native foreground app. On Mini it shows `12:34` with independent colon blinks, runs a clockwise rainbow chase, checks a 20% 440 Hz tone through the microphone, and shows held touch keys on the segment display. On Fat, its visual run cycles logical ring pixels through red, green and blue, then shows touch directions on the ring; the audio check follows the color sequence. It requires an unmuted public state and stops if mute or an unavailable state is detected. Stop it before setting `mute_observe=true` and starting a separate run to observe switch state logs and the normal indicator; restore `false` before restarting the visual test. See the app guide for details and limitations. Its package carries the binary, manifest and app guide; it needs the host native runtime and the rebuilt native SDK that understands `colonTop`/`colonBottom`. |
 | `make pa` | `org.capsulad.pa` | PA Speaker, a background MicroPython service: another app routes one `SpeakerService/Play` (a streamed WAV) and the app plays it through the framework speaker, replying after the queued audio drains. |
 | `make radio` | `org.capsulad.radio` | Internet Radio, a single native app: it keeps the station list, fetches one HTTP(S) MP3 stream through the shared `libcapsulad` transport, strips ICY metadata, decodes MP3 and writes paced PCM to the framework speaker in the same process, and serves the standard media contract. Its package carries the binary, the manifest, the `ui/settings.html` station picker, the media descriptor and the app guide. It installs as one package. |
 | `make homeassistant` | `org.capsulad.homeassistant` | The Home Assistant integration, a native app: an MQTT client that publishes the speaker to Home Assistant through discovery, publishes state topics, and applies the commands it sends back to the ring, the segment display and the Bluetooth source. Its package carries the binary, the manifest, the descriptor and `docs/bridge.md`. |

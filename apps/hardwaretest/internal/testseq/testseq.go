@@ -46,13 +46,13 @@ func ColonDots(elapsedNS uint64) (top, bottom bool) {
 // KeyDigit maps a panel key to the digit shown while it is held.
 func KeyDigit(key string) int {
 	switch key {
-	case "mic_toggle":
+	case "up":
 		return 1 // north
-	case "volume_up":
+	case "right":
 		return 2 // east
-	case "play_pause":
+	case "down":
 		return 3 // south
-	case "volume_down":
+	case "left":
 		return 4 // west
 	case "center":
 		return 5 // centre
@@ -84,6 +84,61 @@ func RainbowChase(pixels int, elapsedNS uint64) []capsulad.RGB {
 		hue := float64(i)/float64(pixels) - offset
 		hue -= math.Floor(hue)
 		frame[i] = HSV(hue, 1, 1)
+	}
+	return frame
+}
+
+// PixelCheck shows each logical pixel in red, green and blue for 300 ms.
+// The cap bounds the operator sequence even on unexpectedly large rings.
+func PixelCheck(pixels int, elapsedNS uint64) (frame []capsulad.RGB, step int, active bool) {
+	const stepNS = uint64(300_000_000)
+	if pixels <= 0 || pixels > 64 || elapsedNS/stepNS >= uint64(pixels*3) {
+		return nil, 0, false
+	}
+	step = int(elapsedNS / stepNS)
+	frame = make([]capsulad.RGB, pixels)
+	switch step % 3 {
+	case 0:
+		frame[step/3].R = 255
+	case 1:
+		frame[step/3].G = 255
+	case 2:
+		frame[step/3].B = 255
+	}
+	return frame, step, true
+}
+
+// TouchRing maps normalized panel coordinates to a radial white highlight.
+// Physical pixel zero is 15 degrees clockwise from north; indices run clockwise.
+func TouchRing(pixels int, x, y float64) []capsulad.RGB {
+	if pixels <= 0 || math.IsNaN(x) || math.IsNaN(y) || x < 0 || x > 1 || y < 0 || y > 1 {
+		return nil
+	}
+	frame := make([]capsulad.RGB, pixels)
+	dx, dy := x-0.5, y-0.5
+	radius := math.Min(1, 2*math.Hypot(dx, dy))
+	position := (math.Atan2(dx, -dy) - math.Pi/12) * float64(pixels) / (2 * math.Pi)
+	position = math.Mod(position, float64(pixels))
+	if position < 0 {
+		position += float64(pixels)
+	}
+	first := int(math.Floor(position)) % pixels
+	fraction := position - math.Floor(position)
+	if pixels == 1 {
+		fraction = 0
+	}
+	peak := math.Max(1-fraction, fraction)
+	base := 1 - radius
+	for i := range frame {
+		weight := 0.0
+		if i == first {
+			weight += 1 - fraction
+		}
+		if i == (first+1)%pixels {
+			weight += fraction
+		}
+		level := uint8(math.Round(255 * (base + radius*weight/peak)))
+		frame[i] = capsulad.RGB{R: level, G: level, B: level}
 	}
 	return frame
 }

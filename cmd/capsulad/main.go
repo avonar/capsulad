@@ -67,7 +67,7 @@ func main() {
 	cfg := daemon.Config{}
 	rk := profile.RK3308Rev4Stock
 	fs := flag.NewFlagSet("capsulad", flag.ExitOnError)
-	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, rockchip-stock, amlogic-stock, amlogic-alpine")
+	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine")
 	fs.StringVar(&cfg.DataDir, "data-dir", os.Getenv("CAPSULAD_DATA_DIR"), "durable state directory (default .capsulad; production: /var/lib/capsulad)")
 	fs.StringVar(&cfg.RunDir, "run-dir", "", "runtime directory (default <data-dir>/run)")
 	fs.StringVar(&cfg.SocketPath, "socket", "", "framework Unix socket (default <run-dir>/hal.sock)")
@@ -104,6 +104,15 @@ func main() {
 	case "rockchip-stock", "rockchip":
 		selected = rk
 		cfg.WatchdogOpen = hardwareWatchdog(profile.RK3308Rev4Stock.Watchdog.DefaultTimeout)
+		cfg.NewBackend = func(p profile.Profile, warnf, infof func(string, ...any)) (backend.Backend, error) {
+			rc := rockchip.ConfigFor(p)
+			rc.Warnf = warnf
+			rc.Infof = infof
+			return rockchip.New(rc)
+		}
+	case "fat-capsula-stock", "fat-capsula":
+		selected = profile.RK3308FatStock
+		cfg.WatchdogOpen = hardwareWatchdog(profile.RK3308FatStock.Watchdog.DefaultTimeout)
 		cfg.NewBackend = func(p profile.Profile, warnf, infof func(string, ...any)) (backend.Backend, error) {
 			rc := rockchip.ConfigFor(p)
 			rc.Warnf = warnf

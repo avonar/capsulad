@@ -447,6 +447,41 @@ func TestDumbAssistantMuteCancels(t *testing.T) {
 	})
 }
 
+func TestDumbAssistantPhysicalMuteCancels(t *testing.T) {
+	d, appID := startDumbAssistant(t)
+	d.handlePhysicalMicSwitch(1)
+	waitFor(t, 3*time.Second, "physical unmute", func() bool {
+		_, muted, _, _ := d.wake.State()
+		return !muted && !d.audio.Muted()
+	})
+	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
+		t.Fatal("wakeword trigger failed after physical unmute")
+	}
+	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
+		return inputOpen(d, appID)
+	})
+	waitAssistantListening(t, d, 1)
+	d.handlePhysicalMicSwitch(0)
+	waitFor(t, 4*time.Second, "physical mute cancellation", func() bool {
+		text := logText(d)
+		return strings.Contains(text, "microphone notice MICROPHONE_MUTED") && strings.Contains(text, "cancelled before reply")
+	})
+	waitFor(t, 3*time.Second, "microphone stream closed", func() bool {
+		return !inputOpen(d, appID)
+	})
+	if playbackOpen(d, appID) {
+		t.Fatal("physically muted microphone produced reply playback")
+	}
+	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); ok {
+		t.Fatal("wakeword accepted while physically muted")
+	}
+	d.handlePhysicalMicSwitch(1)
+	waitFor(t, 3*time.Second, "physical unmute restores audio and wakeword", func() bool {
+		_, muted, _, _ := d.wake.State()
+		return !muted && !d.audio.Muted()
+	})
+}
+
 // TestDumbAssistantTalkReleaseEndsTurn proves a hold-to-talk turn ends on the
 // framework release event, not on a silence window. It uses the real talk key,
 // which the framework labels as a touch-origin activation, so the app must

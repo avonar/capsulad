@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"capsulad/internal/settings"
+	"capsulad/internal/sounds"
 )
 
 // Canonical system control paths.
@@ -84,16 +85,129 @@ func (d *Daemon) restoreVolumeAfterFullSwipe(level float64) {
 	d.logs.Infof("daemon", "", "full-panel swipe reverted the leading volume step to %d%%", int(math.Round(level*100)))
 }
 
-// applyMicrophoneMute persists the microphone mute state. The settings watcher
-// owns the muted-indicator lifetime and microphone watchdog transitions, so
-// this path never manipulates captures itself.
+// applyMicrophoneMute persists the software microphone preference. The
+// physical switch state is independent: the effective mute is the OR of the
+// preference and the (fail-closed) physical state, so a settings write never
+// reopens a physically muted microphone. All live application is serialized.
 func (d *Daemon) applyMicrophoneMute(muted bool) error {
+	d.physicalMicMu.Lock()
 	if err := d.writeUserSettings([]string{"microphone_muted"}, func(s *settings.UserSettings) {
 		s.MicrophoneMuted = muted
 	}); err != nil {
+		d.physicalMicMu.Unlock()
 		return err
 	}
-	d.audio.SetMuted(muted)
-	d.wake.SetMuted(muted)
+	if muted {
+		d.wake.SetMuted(true)
+		d.audio.BlockCapture()
+	}
+	d.physicalMicMu.Unlock()
+	d.applyEffectiveMicMute()
 	return nil
+}
+
+// handlePhysicalMicSwitch applies the read-only physical microphone switch.
+// The calibrated switch reports 0 when muted and 1 when unmuted. Unknown,
+// invalid, and disconnected states fail closed without changing the preference.
+func (d *Daemon) handlePhysicalMicSwitch(raw int) {
+	d.physicalMicMu.Lock()
+	d.physicalMicKnown = raw == 0 || raw == 1
+	d.physicalMicMuted = raw != 1
+	if raw != 1 {
+		d.wake.SetMuted(true)
+		d.audio.BlockCapture()
+	}
+	d.physicalMicMu.Unlock()
+	select {
+	case d.micMuteRequests <- struct{}{}:
+	default:
+	}
+	d.logs.Infof("daemon", "", "physical microphone switch raw=%d effective_muted=%v", raw, d.effectiveMicMuted())
+}
+
+// runPhysicalMicMute coalesces switch updates without blocking the evdev
+// reader on a hardware mixer call. Restrictive transitions are applied in the
+// callback before this worker is signalled.
+func (d *Daemon) runPhysicalMicMute() {
+	defer close(d.micMuteDone)
+	for {
+		select {
+		case <-d.closing:
+			return
+		case <-d.ctx.Done():
+			return
+		case <-d.micMuteRequests:
+			d.applyEffectiveMicMute()
+		}
+	}
+}
+
+// applyEffectiveMicMute is the single serialized application path for the
+// effective mute state across audio, wakeword and indicator transitions.
+func (d *Daemon) applyEffectiveMicMute() {
+	d.micMuteApplyMu.Lock()
+	defer d.micMuteApplyMu.Unlock()
+	d.physicalMicMu.Lock()
+	effective := d.effectiveMicMutedLocked()
+	generation := d.audio.MuteGeneration()
+	d.physicalMicMu.Unlock()
+	if effective {
+		d.wake.SetMuted(true)
+		d.audio.SetMuted(true)
+	} else {
+		d.audio.UnmuteAtGeneration(generation)
+	}
+	d.physicalMicMu.Lock()
+	effective = d.effectiveMicMutedLocked()
+	known := d.physicalMicKnown
+	if !effective && !d.audio.Muted() {
+		d.wake.SetMuted(false)
+	}
+	d.physicalMicMu.Unlock()
+	changed := effective != d.lastMuted
+	initialResolution := known && !d.micPhysicalResolved
+	if known {
+		d.micPhysicalResolved = true
+	}
+	if changed {
+		d.lastMuted = effective
+		d.updateMicIndicator(effective)
+		if d.micStateInitialized && !initialResolution {
+			if effective {
+				d.playUISound(sounds.MicrophoneMuted())
+			} else {
+				d.playUISound(sounds.MicrophoneLive())
+			}
+		}
+	}
+	d.micStateInitialized = true
+}
+
+// refreshMicIndicator reapplies an updated indication policy without racing a
+// physical or software mute transition.
+func (d *Daemon) refreshMicIndicator() {
+	d.micMuteApplyMu.Lock()
+	defer d.micMuteApplyMu.Unlock()
+	if d.lastMuted {
+		d.updateMicIndicator(true)
+	}
+}
+
+// effectiveMicMuted is the canonical effective mute state.
+func (d *Daemon) effectiveMicMuted() bool {
+	d.physicalMicMu.Lock()
+	defer d.physicalMicMu.Unlock()
+	return d.effectiveMicMutedLocked()
+}
+
+func (d *Daemon) effectiveMicMutedLocked() bool {
+	physicalMuted := d.physicalMicMuted
+	if !d.physicalMicKnown {
+		physicalMuted = true
+	}
+	software := false
+	if d.user != nil {
+		software = d.user.Get().Values.MicrophoneMuted
+	}
+	return software || physicalMuted
 }
