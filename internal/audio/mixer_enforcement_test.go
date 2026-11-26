@@ -169,6 +169,93 @@ func TestMasterVolumeGainIsLogarithmic(t *testing.T) {
 	}
 }
 
+func TestStockFatVolumeGain(t *testing.T) {
+	// PA values are the firmware's truncated integer percentages, then
+	// quantized to pa_volume_t before PulseAudio's cubic conversion.
+	for _, tc := range []struct {
+		position float64
+		percent  int
+	}{
+		{0, 0}, {0.05, 8}, {0.25, 25}, {0.5, 41},
+		{0.75, 65}, {1, 100},
+	} {
+		pa := float64(tc.percent*65536/100) / 65536
+		if got, want := StockFatVolumeGain(tc.position), pa*pa*pa; math.Abs(got-want) > 1e-12 {
+			t.Errorf("position %v: got %v, want %v", tc.position, got, want)
+		}
+	}
+	if StockFatVolumeGain(math.NaN()) != 0 || StockFatVolumeGain(-1) != 0 || StockFatVolumeGain(2) != 1 {
+		t.Fatal("Fat gain must clamp invalid and out-of-range positions")
+	}
+	if StockFatVolumeGain(0.501) != StockFatVolumeGain(0.5) {
+		t.Fatal("Fat stock position must use integer percentages")
+	}
+	for i := 1; i <= 100; i++ {
+		if StockFatVolumeGain(float64(i)/100) < StockFatVolumeGain(float64(i-1)/100) {
+			t.Fatalf("Fat gain decreases at %d%%", i)
+		}
+	}
+}
+
+func TestStockFatMixerUsesSelectedGain(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &levelSink{}
+	m := NewManager(context.Background(), clock, logs, &levelDevice{sink: sink}, Options{StockVolumeCurve: true})
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	m.SetMasterVolume(0.5)
+	format := backend.AudioFormat{Format: backend.S16LE, RateHz: 44100, Channels: 2}
+	peak := playAndMeasure(t, m, sink, "test.audio", format, s16FullScale(44100, 4410*4), 400*time.Millisecond)
+	if want := s16Level(StockFatVolumeGain(0.5)); math.Abs(float64(peak-want)) > 4 {
+		t.Fatalf("Fat mixer peak %d, want %d", peak, want)
+	}
+}
+
+func TestIndicationCueReceiptBelongsToPlayback(t *testing.T) {
+	m := newLevelManager(t, &levelSink{})
+	format := backend.AudioFormat{Format: backend.S16LE, RateHz: 48000, Channels: 2}
+	a, err := m.OpenPlayback("system", "run", "audio.output.speaker", format, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BeginIndicationCue(a.ID())
+	if err := a.Write(s16FullScale(48000, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	a.CloseInput()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-a.Events():
+			if !ok {
+				goto drained
+			}
+		case <-deadline:
+			t.Fatal("cue did not drain")
+		}
+	}
+drained:
+	b, err := m.OpenPlayback("system", "run", "audio.output.speaker", format, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	m.BeginIndicationCue(b.ID())
+	defer m.EndIndicationCue(b.ID())
+	if !a.AudibleWrite() {
+		t.Fatal("new cue erased the drained playback's audible receipt")
+	}
+	if b.AudibleWrite() {
+		t.Fatal("new cue inherited the previous playback's audible receipt")
+	}
+}
+
 // TestMixerAppliesMasterTaper pins the tapered master below the limiter
 // threshold. The earlier linear contract was verified at 1.0 as well; that
 // level now passes through the limiter and is covered separately.

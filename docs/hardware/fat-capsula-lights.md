@@ -148,6 +148,31 @@ PY
 rm -rf "$tmp"
 ```
 
+### Volume animation recovered from public stock firmware (static analysis)
+
+The public [Capsule-14 44.90 OTA](https://vcfw.vkcdn.ru/Capsule-14/44.90)
+has SHA-256 `b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26`.
+Its embedded `usr/bin/voice-agent` has SHA-256
+`566e30bd0059428d5f46d6134ab538ea862f2b993ff525e8499b1304f8434209`.
+`volume.json` and `volume_night.json` contain 360 frames at 16.6 ms intervals;
+each frame has 13 RGB colors. `volume_mute.json` contains 51 frames. The day
+palette moves from teal through green to orange; the night palette is purple.
+Stock `FUN_0036b480` selects `floor(359 * percent / 100)` and routes zero to
+the mute animation. The 13th color is not intrinsically the top indicator:
+the channel table at `0xb06270` maps asset entry 8 to the separate AW2013
+channels and the other twelve to the ring. Together with the operator's
+physical calibration, asset indices 0–7, 9–12 map to logical ring indices
+1–8, 10, 11, 0, 9. This is binary analysis plus an operator observation, not
+an optical capture of the vendor effect.
+
+The stock default volume-in, still and fade-out settings are 330, 270 and
+730 ms respectively; the animated path, night-mode selection and overlap
+behavior have not been measured on hardware. The framework loads the installed
+day and mute assets once, without bundling vendor files, and omits the separate
+top indicator. Missing or malformed stock assets do not provide a Fat volume
+ring. Output arbitration uses a framework system capture, not concurrent writes
+alongside the vendor process.
+
 
 ## Backend considerations
 

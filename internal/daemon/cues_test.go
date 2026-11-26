@@ -48,7 +48,7 @@ func TestMicrophoneCueIsConsumedBeforeCapture(t *testing.T) {
 	defer logs.Close()
 	sim := backend.NewSimulator(backend.SimulatorOptions{})
 	defer sim.Close()
-	manager := audio.NewManager(ctx, clock, logs, sim.Audio(), audio.Options{})
+	manager := audio.NewManager(ctx, clock, logs, sim.Audio(), audio.Options{StockVolumeCurve: true})
 	if err := manager.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +77,17 @@ func TestMicrophoneCueIsConsumedBeforeCapture(t *testing.T) {
 	manager.SetMasterVolume(0)
 	if err := d.audibleMicIndication("test.app"); err == nil {
 		t.Fatal("zero master volume was accepted as an audible indication")
+	}
+	manager.SetMasterVolume(0.001)
+	if err := d.audibleMicIndication("test.app"); err == nil {
+		t.Fatal("positive Fat volume with zero applied gain was accepted")
+	}
+	manager.SetMasterVolume(0.02)
+	if manager.MasterGain() <= 0 {
+		t.Fatal("expected positive Fat gain at 2%")
+	}
+	if err := d.audibleMicIndication("test.app"); err == nil {
+		t.Fatal("quantized-silent Fat cue was accepted as audible")
 	}
 	manager.SetMasterVolume(0.5)
 	manager.SetMuted(true)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"capsulad/internal/audio"
 	"capsulad/internal/bluetooth"
 )
 
@@ -32,8 +33,16 @@ func TestBluetoothFallbackUsesCanonicalTaper(t *testing.T) {
 		level float64
 		want  int
 	}{{0, 0}, {0.05, 11}, {0.5, 32}, {1, 100}} {
-		if got := bluetoothSinkInputPercent(tc.level); got != tc.want {
+		if got := bluetoothSinkInputPercent(audio.MasterVolumeGain(tc.level)); got != tc.want {
 			t.Errorf("master %.2f -> %d%% sink-input, want %d%%", tc.level, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		level float64
+		want  int
+	}{{0, 0}, {0.25, 25}, {0.5, 41}, {0.75, 65}, {1, 100}} {
+		if got := bluetoothSinkInputPercent(audio.StockFatVolumeGain(tc.level)); got != tc.want {
+			t.Errorf("Fat master %.2f -> %d%% sink-input, want %d%%", tc.level, got, tc.want)
 		}
 	}
 }

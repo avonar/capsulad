@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"capsulad/internal/audio"
 	"capsulad/internal/backend"
 )
 
@@ -279,7 +278,7 @@ func (d *Daemon) setBluetoothPlaybackGain(level float64) {
 	}
 	// The level is a control position, not an amplitude; use the one taper the
 	// mixer uses so the two Bluetooth routes sound the same.
-	pct := bluetoothSinkInputPercent(level)
+	pct := bluetoothSinkInputPercent(d.audio.GainForPosition(level))
 	go func() {
 		for attempt := 0; attempt < 6; attempt++ {
 			if index := loopbackSinkInputIndex(); index != "" {
@@ -295,12 +294,10 @@ func (d *Daemon) setBluetoothPlaybackGain(level float64) {
 	}()
 }
 
-// bluetoothSinkInputPercent converts a master position to the PulseAudio
-// sink-input percentage that produces its canonical gain. PA applies a cubic
-// curve to sink-input volume, so the cube root of the taper is the percentage
-// whose output equals the framework mixer's gain.
-func bluetoothSinkInputPercent(level float64) int {
-	return int(math.Round(math.Cbrt(audio.MasterVolumeGain(level)) * 100))
+// bluetoothSinkInputPercent converts the selected mixer's linear gain into
+// PulseAudio's cubic sink-input percentage.
+func bluetoothSinkInputPercent(gain float64) int {
+	return int(math.Round(math.Cbrt(gain) * 100))
 }
 
 func loopbackSinkInputIndex() string {

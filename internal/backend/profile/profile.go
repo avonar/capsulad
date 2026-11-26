@@ -51,6 +51,8 @@ type Audio struct {
 	PlaybackFormat   string
 	PlaybackRateHz   int
 	PlaybackChannels int
+	// StockVolumeCurve selects the Fat firmware's PulseAudio master taper.
+	StockVolumeCurve bool
 	CaptureFormat    string
 	CaptureRateHz    int
 	CaptureChannels  int
@@ -79,6 +81,10 @@ type LED struct {
 	// RingChannelPrefix names the 1-based monochrome LED class channels of a
 	// calibrated RGB ring. Empty means this profile has no such ring.
 	RingChannelPrefix string
+	// StockVolumeAnimation is the vendor-provided volume frame table, when
+	// present on the stock image. It is not distributed with capsulad.
+	StockVolumeAnimation string
+	StockVolumeMuteAnimation string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -389,6 +395,7 @@ var RK3308FatStock = Profile{
 		PlaybackFormat:   s16le,
 		PlaybackRateHz:   48000,
 		PlaybackChannels: 2,
+		StockVolumeCurve: true,
 		CaptureFormat:    s16le,
 		CaptureRateHz:    16000,
 		CaptureChannels:  1,
@@ -399,6 +406,8 @@ var RK3308FatStock = Profile{
 		SysfsClassDir:     "/sys/class/leds",
 		DefaultPath:       "",
 		RingChannelPrefix: "led",
+		StockVolumeAnimation: "/usr/share/voice-agent/led/volume.json",
+		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
 		WS2812Channels:    36,
 		WS2812Pixels:      12,
 		MultiCtrlChannels: 0,

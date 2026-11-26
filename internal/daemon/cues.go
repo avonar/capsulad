@@ -73,8 +73,8 @@ func (d *Daemon) playVolumeCue() { d.playUISound(sounds.Volume()) }
 
 // audibleMicIndication is the audible half of the live-microphone indication
 // for supervised application captures. It returns an error instead of letting
-// a capture proceed silently: no output device, an explicit zero volume or
-// mute, a cue the mixer cannot open, or a cue that never drains all deny the
+// a capture proceed silently: no output device, zero applied gain or mute, a
+// cue the mixer cannot open, or a cue that never drains all deny the
 // capture. The mixer makes this playback the exclusive source while it runs,
 // and the caller waits for the stream to drain to the output sink rather than
 // accepting queue admission as proof.
@@ -82,8 +82,8 @@ func (d *Daemon) audibleMicIndication(appID string) error {
 	if d.dev == nil || d.dev.Audio() == nil {
 		return fmt.Errorf("no audio output for the microphone indication")
 	}
-	if d.audio == nil || d.audio.MasterVolume() <= 0 {
-		return fmt.Errorf("master volume is zero; raise it to enable microphone capture")
+	if d.audio == nil || d.audio.MasterGain() <= 0 {
+		return fmt.Errorf("master gain is zero; raise volume to enable microphone capture")
 	}
 	if d.audio.Muted() {
 		return fmt.Errorf("microphone is globally muted")
@@ -138,14 +138,17 @@ func (d *Daemon) playMicCue() error {
 		case <-deadline.C:
 			return fmt.Errorf("the microphone cue was not consumed by the mixer")
 		case <-health.C:
-			if d.audio.MasterVolume() <= 0 {
-				return fmt.Errorf("master volume dropped to zero during the microphone cue")
+			if d.audio.MasterGain() <= 0 {
+				return fmt.Errorf("master gain dropped to zero during the microphone cue")
 			}
 			if d.audio.Muted() {
 				return fmt.Errorf("the microphone was muted during the cue")
 			}
 		case ev, ok := <-p.Events():
 			if !ok {
+				if d.audio.MasterGain() <= 0 || !p.AudibleWrite() {
+					return fmt.Errorf("the microphone cue produced no audible output")
+				}
 				return nil
 			}
 			if ev.Notice != nil && ev.Notice.Code != "STREAM_CLOSED" {
@@ -487,6 +490,10 @@ const volumeOSDTimeout = 900 * time.Millisecond
 // moment. It is a system capture like the muted-microphone indication, so the
 // clock resumes on release.
 func (d *Daemon) showVolumeOSD(pct int) {
+	if d.stockVolume != nil {
+		d.showStockVolumeOSD(pct)
+		return
+	}
 	resourceID := ""
 	for _, info := range d.resources {
 		if info.Kind == frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY {
@@ -533,6 +540,7 @@ func (d *Daemon) hideVolumeOSD() {
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()
 	d.osdGen++
+	d.stockVolumeState = stockVolumeState{}
 	if d.osdTimer != nil {
 		d.osdTimer.Stop()
 		d.osdTimer = nil

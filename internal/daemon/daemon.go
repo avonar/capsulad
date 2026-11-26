@@ -291,6 +291,8 @@ type Daemon struct {
 	osdCapture   string
 	osdTimer     *time.Timer
 	osdGen       uint64
+	stockVolume  *stockVolumeAnimation
+	stockVolumeState stockVolumeState
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
 	// ring owner.
@@ -489,6 +491,12 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		installSlot:       make(chan struct{}, 1),
 		physicalMicKnown:  !cfg.Profile.Input.PhysicalMicSwitch,
 	}
+	if cfg.Profile.LED.StockVolumeAnimation != "" {
+		d.stockVolume, err = loadStockVolumeAnimation(cfg.Profile.LED.StockVolumeAnimation, cfg.Profile.LED.StockVolumeMuteAnimation)
+		if err != nil {
+			logs.Warnf("daemon", "", "stock volume ring unavailable: %v", err)
+		}
+	}
 
 	switch cfg.Platform {
 	case "simulator", "":
@@ -632,6 +640,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 			RateHz:   cfg.Profile.Audio.PlaybackRateHz,
 			Channels: cfg.Profile.Audio.PlaybackChannels,
 		},
+		StockVolumeCurve: cfg.Profile.Audio.StockVolumeCurve,
 		IndicationActive: d.indicationActive,
 		IndicationCue:    d.audibleMicIndication,
 		WatchdogGraceMS:  5000,
@@ -1083,6 +1092,7 @@ func (d *Daemon) shutdown() {
 		// The boot introduction owns a system capture; release it through the
 		// router before the presentation manager tears every stream down.
 		d.stopStartupRing("shutdown")
+		d.hideVolumeOSD()
 		d.pres.CloseAll()
 		d.audio.Close()
 		d.wake.Close()

@@ -46,6 +46,8 @@ type lastWrite struct {
 	pixels       []backend.RGB
 	blankCells   []uint16
 	blankPixels  []backend.RGB
+	stockPixels  [12]backend.RGB
+	stockLast    [12]backend.RGB
 	colonTop     bool
 	colonBottom  bool
 	brightness   float64
@@ -120,7 +122,11 @@ func (s *ringSubmissionState) status(expected ringSubmission) indicationStatus {
 // outputLoop renders the selected presentation into the physical backend.
 // Effects are executed here so apps do not need to stream animation frames.
 func (d *Daemon) outputLoop() {
-	ticker := time.NewTicker(33 * time.Millisecond)
+	interval := 33 * time.Millisecond
+	if d.stockVolume != nil {
+		interval = 16600 * time.Microsecond
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	// Seed the gauge with the loop's own start so a slow daemon bootstrap does
 	// not read as a hung runtime before the first tick.
@@ -136,6 +142,9 @@ func (d *Daemon) outputLoop() {
 		// loop is the physical writer, so a step that stops completing is
 		// exactly the failure the timer exists to end.
 		d.live.beat()
+		if d.stockVolume != nil {
+			d.advanceStockVolume(time.Now())
+		}
 		d.updateSystemRing()
 		for _, info := range d.resources {
 			var (
@@ -202,7 +211,10 @@ func (d *Daemon) outputLoop() {
 			if ring != nil {
 				var pixels []backend.RGB
 				var rendered bool
-				if p != nil {
+				stock := d.stockVolume != nil && d.stockVolumePixels(sel.SelectedPresentation, &lw.stockPixels)
+				if stock {
+					pixels, rendered = lw.stockPixels[:], true
+				} else if p != nil {
 					pixels, rendered = p.RenderRing(ring.Caps(), d.clock.NowNS())
 				}
 				if !rendered {
@@ -231,7 +243,12 @@ func (d *Daemon) outputLoop() {
 					d.logWriteError(lw, info.ResourceId, err)
 					continue
 				}
-				lw.pixels = pixels
+				if stock {
+					lw.stockLast = lw.stockPixels
+					lw.pixels = lw.stockLast[:]
+				} else {
+					lw.pixels = pixels
+				}
 			}
 			lw.valid = true
 			lw.brightness = b

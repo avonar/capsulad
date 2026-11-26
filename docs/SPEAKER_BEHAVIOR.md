@@ -24,6 +24,18 @@ effective-state edge plays the corresponding mute/unmute cue through normal
 framework playback, not preference writes that leave the effective state
 unchanged. Startup and the first resolution of an initially unknown physical
 switch are silent; unknown or disconnected switch state fails closed.
+On Fat, touch volume feedback uses a transient framework ring capture when the stock image
+retains `/usr/share/voice-agent/led/volume.json` and `volume_mute.json`; the daemon reads them
+once at startup and does not distribute them. Their absence or invalid format leaves the normal
+segment OSD path in place (Fat has no segment display). The vendor's 360-frame day palette is
+selected by integer volume, with the separate top indicator omitted; zero uses its mute animation.
+The ring uses the recovered 330 ms fill, 270 ms hold and 730 ms fade defaults; the sole output
+loop samples at the assets' 16.6 ms cadence, subject to hardware write latency. A new step
+preserves the current frame and retargets from it; a repeated level extends the indication.
+That retargeting and fade are framework approximations, not proven stock continuous-adjustment
+behavior. Mute follows the stock JSON timestamps. Optical parity has not been verified.
+Release restores the selected baseline, including when another capture obscures the indication.
+
 
 ## Interaction contract
 
@@ -219,8 +231,10 @@ switch are silent; unknown or disconnected switch state fails closed.
   cannot blank or release a newer owner (a newer indication merely wins selection while the
   introduction remains privately owned and is destroyed by its own release).
   Cues are framework playback streams under the master gain: they never block boot or input
-  handling, and each toggle or step produces exactly one cue. The persisted 0–1 master position
-  is mapped once to an exponential 60 dB taper (linear in dB, so 5% is about -57 dBFS) and is the
+  handling, and each toggle or step produces exactly one cue. On Fat, the persisted 0–1 master
+  position is rounded to an integer percent and mapped through the stock PulseAudio curve,
+  including its percent and PulseAudio-volume quantization and cubic gain. Other platforms use
+  an exponential 60 dB taper (linear in dB, so 5% is about -57 dBFS). The resulting gain is the
   ceiling on every app's contribution, the mixer holds its output below full scale with a soft limiter, and
   the PulseAudio **sink** is pinned at unity at startup and on volume changes, so the sink stage
   cannot rescale framework output. That pin covers the sink (device) volume only: `pacat`'s

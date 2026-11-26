@@ -111,10 +111,11 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 
 - A 1 kHz tone from an app reached `master.monitor`; a conversation ducked it to 0.25× with about a
   150 ms fade (digital output).
-- The canonical master taper is host-pinned: exact silence at 0 and unity at 1, 5 % → −57 dB,
+- The non-Fat master taper is host-pinned: exact silence at 0 and unity at 1, 5 % → −57 dB,
   50 % → −30 dB, equal dB steps per position step; full-scale S16 and hot F32 through the real mix
-  loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. These are
-  digital-output measurements; perceived loudness is unmeasured.
+  loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. Fat uses
+  the separately recovered stock PulseAudio curve; the above taper values do not apply there.
+  These are digital-output measurements; perceived loudness is unmeasured.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
@@ -423,6 +424,29 @@ subscribers are unchanged. A stationary two-finger raw chord switches to
 partial gesture logging after both lifts, restart restores raw mode, and press
 feedback releases to black. Partial circles remain framework volume controls.
 Host checks do not establish physical touch behavior or emitted light.
+
+**Stock volume ring host evidence.** The public Capsule-14 44.90 OTA and extracted
+`voice-agent` binary are identified by hashes in
+[fat-capsula-lights.md](hardware/fat-capsula-lights.md#volume-animation-recovered-from-public-stock-firmware-static-analysis).
+On macOS, the following focused race-enabled run passed with the extracted stock
+`volume.json` and `volume_mute.json` supplied locally (they are not bundled):
+
+```sh
+CAPSULAD_STOCK_LED_DIR=/tmp/capsula14-stock CGO_ENABLED=1 \
+  go test -race -ldflags='-linkmode=external' ./internal/daemon \
+  -run 'TestStockVolume|TestVolumeOSDSupersededTimerKeepsOverlay|TestStartup' -count=1
+```
+
+The real-asset test loaded both tables and checked that 50% selects day frame 179,
+whose asset entry 0 maps to logical ring pixel 1 at RGB `57/cb/00`, and that the
+mute frame at 415 ms maps pixel 1 to `00/54/48`. Synthetic tests cover two
+channel-map positions, frame lifetime, repeated-step continuity and
+deadline extension, capture expiry and cleanup. These checks exercise the host
+renderer and routing, not an optical output measurement. Asset availability,
+the 16.6 ms output cadence under device load, output brightness, physical
+direction, interaction with other captures, day/night selection and continuous
+adjustment parity still need device verification. The framework's retargeting
+and fade are approximations, not proven copies of stock timing.
 
 On a deployed Fat unit, use Hardware Test to observe each logical ring pixel
 in red, green and blue, then check the white touch-direction markers and

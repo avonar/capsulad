@@ -80,6 +80,36 @@ func MasterVolumeGain(level float64) float64 {
 	return math.Pow(10, masterTaperRangeDB*(level-1)/20)
 }
 
+// StockFatVolumeGain reproduces the Capsule-14 voice-agent's master sink
+// taper. The firmware converts integer slider percentages through this table,
+// truncates the resulting PulseAudio percentage, and sets pa_volume_t. Pulse
+// applies that volume cubically; the mixer applies the equivalent PCM gain.
+func StockFatVolumeGain(level float64) float64 {
+	level = clamp01(level)
+	if level <= 0 || math.IsNaN(level) {
+		return 0
+	}
+	if level >= 1 {
+		return 1
+	}
+	level = math.Round(level*100) / 100
+	points := [...]struct{ position, volume float64 }{
+		{0, 0}, {0.0833, 0.1333}, {0.1667, 0.2067}, {0.25, 0.255},
+		{0.3333, 0.3033}, {0.4167, 0.36}, {0.5, 0.41}, {0.5833, 0.4683},
+		{0.6667, 0.56}, {0.75, 0.65}, {0.8633, 0.75}, {0.9167, 0.8751}, {1, 1},
+	}
+	for i := 1; i < len(points); i++ {
+		if level <= points[i].position {
+			a, b := points[i-1], points[i]
+			volume := a.volume + (b.volume-a.volume)*(level-a.position)/(b.position-a.position)
+			percent := int(volume * 100)
+			paVolume := float64(percent*65536/100) / 65536
+			return paVolume * paVolume * paVolume
+		}
+	}
+	return 1
+}
+
 // ErrPlaybackLimit reports that the app already holds
 // maxPlaybackStreamsPerApp concurrent playback streams. The media service maps
 // it to RESOURCE_EXHAUSTED; other open errors remain precondition failures.
@@ -90,6 +120,9 @@ type Options struct {
 	// falls back to the backend's PlaybackFormat so a caller that does not
 	// select a profile keeps the previous behaviour.
 	OutputFormat backend.AudioFormat
+	// StockVolumeCurve selects the Fat stock PulseAudio taper instead of the
+	// default 60 dB taper. The persisted value remains a control position.
+	StockVolumeCurve bool
 	// IndicationActive reports whether an app currently shows a qualifying
 	// visible ring/segment indication.
 	IndicationActive func(appID string) bool
@@ -224,7 +257,7 @@ func NewManager(parent context.Context, clock *ids.Clock, logs *logbus.Bus, dev 
 	}
 	return &Manager{
 		ctx: ctx, cancel: cancel, clock: clock, logs: logs, dev: dev, opts: opts, out: out,
-		volume: 0.6, masterGain: MasterVolumeGain(0.6),
+		volume: 0.6, masterGain: masterVolumeGain(0.6, opts.StockVolumeCurve),
 		playbacks: map[string]*Playback{}, captures: map[string]*capture{},
 		conversations: map[string]conversation{},
 		dspEnabled:    !opts.CaptureDSP.Disabled && captureDSPSupported(dev.CaptureFormat()),
@@ -353,7 +386,7 @@ func (m *Manager) Close() {
 
 func (m *Manager) SetMasterVolume(v float64) {
 	v = clamp01(v)
-	gain := MasterVolumeGain(v)
+	gain := m.GainForPosition(v)
 	m.mu.Lock()
 	m.volume = v
 	m.masterGain = gain
@@ -361,6 +394,19 @@ func (m *Manager) SetMasterVolume(v float64) {
 	if err := m.dev.SetMasterVolume(1); err != nil {
 		m.logs.Warnf("audio", "", "sink gain pin incomplete: %v", err)
 	}
+}
+
+func masterVolumeGain(level float64, stock bool) float64 {
+	if stock {
+		return StockFatVolumeGain(level)
+	}
+	return MasterVolumeGain(level)
+}
+
+// GainForPosition exposes the selected taper to playback routes that bypass
+// the mixer, so they apply the same gain exactly once.
+func (m *Manager) GainForPosition(level float64) float64 {
+	return masterVolumeGain(level, m.opts.StockVolumeCurve)
 }
 
 // BeginIndicationCue makes playback id the exclusive mixer source for the
@@ -389,6 +435,14 @@ func (m *Manager) MasterVolume() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.volume
+}
+
+// MasterGain is the applied linear gain, which can be zero even when the
+// persisted control position is positive.
+func (m *Manager) MasterGain() float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.masterGain
 }
 
 // BlockCapture immediately denies admission and cancels existing captures.
@@ -514,6 +568,7 @@ type Playback struct {
 	trim         float64
 	paused       bool
 	inputClosed  bool
+	audibleWrite bool
 
 	// nextSeq orders chunks against control commands for every producer of
 	// this stream. flushThrough is the newest FLUSH sequence the mixer has
@@ -525,6 +580,14 @@ type Playback struct {
 func (p *Playback) ID() string                   { return p.id }
 func (p *Playback) Events() <-chan PlaybackEvent { return p.events }
 func (p *Playback) AppID() string                { return p.appID }
+
+// AudibleWrite reports whether this playback produced nonzero PCM in a
+// successful sink write while it owned the exclusive indication.
+func (p *Playback) AudibleWrite() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.audibleWrite
+}
 
 // Close stops playback immediately and discards queued audio. CloseInput,
 // unlike Close, lets a successfully completed stream drain its queued tail.
@@ -769,12 +832,14 @@ func (m *Manager) mixLoop() {
 		m.mu.Unlock()
 
 		apps = apps[:0]
+		var cuePlayback *Playback
 		if cueID != "" {
 			// The microphone indication owns the mixer. Only the cue stream's
 			// app is grouped, so every other playback is frozen without being
 			// fed and cannot mask or delay the cue.
 			for _, p := range playbacks {
 				if p.id == cueID {
+					cuePlayback = p
 					apps = append(apps, p.appID)
 					break
 				}
@@ -864,6 +929,7 @@ func (m *Manager) mixLoop() {
 		}
 
 		gainMaster := float32(masterGain)
+		cueNonzero := false
 		for i := 0; i < len(mix); i += 2 {
 			l := finite32(mix[i] * gainMaster)
 			r := finite32(mix[i+1] * gainMaster)
@@ -889,12 +955,18 @@ func (m *Manager) mixLoop() {
 			} else if r < -1 {
 				r = -1
 			}
-			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(int16(l*32767)))
-			binary.LittleEndian.PutUint16(pcm[(i+1)*2:], uint16(int16(r*32767)))
+			left, right := int16(l*32767), int16(r*32767)
+			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(left))
+			binary.LittleEndian.PutUint16(pcm[(i+1)*2:], uint16(right))
+			cueNonzero = cueNonzero || (cueID != "" && (left != 0 || right != 0))
 		}
 		if sink != nil {
 			if err := sink.WritePCM(pcm); err != nil {
 				m.logs.Warnf("audio", "", "hardware playback write failed: %v", err)
+			} else if cueNonzero && cuePlayback != nil {
+				cuePlayback.mu.Lock()
+				cuePlayback.audibleWrite = true
+				cuePlayback.mu.Unlock()
 			}
 		}
 
@@ -1080,6 +1152,9 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 	// the visible hook reads routing state and the cue hook opens a playback
 	// stream through this same manager.
 	if appID != "" {
+		if m.MasterGain() <= 0 {
+			return nil, fmt.Errorf("microphone capture requires audible master gain")
+		}
 		if m.opts.IndicationActive == nil || m.opts.IndicationCue == nil {
 			return nil, fmt.Errorf("microphone capture requires visible and audible indication")
 		}
@@ -1114,6 +1189,10 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 	if m.muted || generation != m.muteGeneration {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("microphone mute changed during capture admission")
+	}
+	if appID != "" && m.masterGain <= 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("microphone indication is not audible at the current master gain")
 	}
 	c.emit(CaptureEvent{Started: &Started{StreamID: c.id, Format: format,
 		WatchdogMS: uint32(m.opts.WatchdogGraceMS), ProcessingTap: tap}})
@@ -1195,7 +1274,7 @@ func (m *Manager) watchdog(c *capture) {
 			return
 		case <-ticker.C:
 			now := m.clock.NowNS()
-			if m.opts.IndicationActive(c.appID) {
+			if m.MasterGain() > 0 && m.opts.IndicationActive(c.appID) {
 				c.mu.Lock()
 				c.lastQualifying = now
 				c.mu.Unlock()
@@ -1215,14 +1294,14 @@ func (m *Manager) watchdog(c *capture) {
 				since = fmt.Sprintf("%.1fs", float64(m.clock.NowNS()-last)/1e9)
 			}
 			m.logs.Warnf("audio", c.appID,
-				"microphone watchdog expired stream=%s: no qualifying visible indication (last=%s dropped_frames=%d)",
+				"microphone watchdog expired stream=%s: no qualifying visible or audible indication (last=%s dropped_frames=%d)",
 				c.id, since, dropped)
 			m.mu.Lock()
 			delete(m.captures, c.id)
 			m.retireCaptureLocked(c)
 			m.mu.Unlock()
 			c.close(Notice{Code: "WATCHDOG_EXPIRED",
-				Detail: "no qualifying visible ring/segment indication; capture terminated"})
+				Detail: "no qualifying visible or audible indication; capture terminated"})
 			return
 		}
 	}
@@ -1319,7 +1398,7 @@ func (m *Manager) captureLoop() {
 			}
 		}
 		m.addPrerollLocked(chunk, processed)
-		volume := m.volume
+		gain := m.masterGain
 		muted := m.muted
 		subs := make([]*capture, 0, len(m.captures))
 		for _, c := range m.captures {
@@ -1332,7 +1411,7 @@ func (m *Manager) captureLoop() {
 				// Both halves are re-evaluated for every chunk: zero volume or
 				// a lost visible indication withholds audio immediately rather
 				// than waiting for the termination watchdog.
-				deliver = !muted && volume > 0 && m.opts.IndicationActive != nil && m.opts.IndicationActive(c.appID)
+				deliver = !muted && gain > 0 && m.opts.IndicationActive != nil && m.opts.IndicationActive(c.appID)
 			}
 			c.mu.Lock()
 			delivering := deliver

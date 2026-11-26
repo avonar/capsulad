@@ -216,6 +216,7 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 	var visible atomic.Bool
 	visible.Store(true)
 	m := NewManager(context.Background(), clock, logs, &gatedDevice{source: source}, Options{
+		StockVolumeCurve: true,
 		IndicationActive: func(string) bool { return visible.Load() },
 		IndicationCue:    func(string) error { return nil },
 		WatchdogPollMS:   50,
@@ -225,6 +226,11 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetMasterVolume(0.001)
+	if _, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", ""); err == nil {
+		t.Fatal("capture admitted with positive position but zero applied gain")
+	}
+	m.SetMasterVolume(0.6)
 
 	cap, err := m.StartCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0, "", "")
 	if err != nil {
@@ -252,11 +258,11 @@ func TestStartedCaptureWithholdsWhenIndicationOrVolumeDrops(t *testing.T) {
 		t.Fatal("capture did not resume after the indication returned")
 	}
 
-	m.SetMasterVolume(0)
+	m.SetMasterVolume(0.001) // positive position, but the Fat taper quantizes to silence
 	advanceCapture(t, source, 640)
 	select {
 	case ev := <-cap.Events():
-		t.Fatalf("chunk delivered at zero master volume: %+v", ev)
+		t.Fatalf("chunk delivered at zero applied gain: %+v", ev)
 	case <-time.After(100 * time.Millisecond):
 	}
 	m.SetMasterVolume(0.6)
