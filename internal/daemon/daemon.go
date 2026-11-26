@@ -289,6 +289,9 @@ type Daemon struct {
 	osdMu        sync.Mutex
 	osdPres      *presentations.Presentation
 	osdCapture   string
+	osdRingPres    *presentations.Presentation
+	osdRingCapture string
+	osdMicAdmissions int
 	osdTimer     *time.Timer
 	osdGen       uint64
 	stockVolume  *stockVolumeAnimation

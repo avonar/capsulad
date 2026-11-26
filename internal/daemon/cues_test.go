@@ -324,6 +324,38 @@ func startDaemonWithRing(t *testing.T, base string, ring backend.RingDevice) *Da
 	return d
 }
 
+func TestMiniVolumeBackendFrames(t *testing.T) {
+	base := shortTempDir(t)
+	if err := os.WriteFile(filepath.Join(base, startupSoundMarker), []byte("played\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ring := newObservedRing(12)
+	d := startDaemonWithRing(t, base, ring)
+	ringID := d.ringResourceID()
+	waitForAppSelection(t, d, ringID, ringAppID)
+	d.showVolumeOSD(50)
+	waitFor(t, time.Second, "50% volume ring frame", func() bool {
+		pixels := ring.Snapshot().Pixels
+		if len(pixels) != 12 { return false }
+		for i, pixel := range pixels {
+			want := backend.RGB{}
+			if i < 6 { want.G = 255 }
+			if pixel != want { return false }
+		}
+		return true
+	})
+	d.showVolumeOSD(0)
+	waitFor(t, time.Second, "zero volume ring frame", func() bool {
+		pixels := ring.Snapshot().Pixels
+		if len(pixels) != 12 { return false }
+		for _, pixel := range pixels { if pixel != (backend.RGB{}) { return false } }
+		return true
+	})
+	waitFor(t, 2*time.Second, "volume ring release", func() bool {
+		return d.router.Current(ringID).SelectedAppID == ringAppID
+	})
+}
+
 // TestStartupRingLightsEveryPixelOfAdvertisedRing drives the cue through the
 // real output loop on a 48-pixel ring and asserts the written frames: all 48
 // pixels light, not a fixed 12-pixel run. This is the capability-geometry

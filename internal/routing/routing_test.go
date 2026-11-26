@@ -88,6 +88,42 @@ func TestDisplayRoutingAndCaptures(t *testing.T) {
 	}
 }
 
+func TestBackgroundRingNeverDisplacesForegroundCapture(t *testing.T) {
+	const resource = "light.ring.main"
+	for _, backgroundFirst := range []bool{true, false} {
+		r, pres, _ := newHarness(t)
+		baseline := pres.Open(resource, "baseline", "run", presentations.Ring)
+		if err := pres.Update(baseline, presentations.Blank()); err != nil { t.Fatal(err) }
+		r.SetDefault(resource, baseline.AppID)
+		background := pres.Open(resource, SystemAppID, "system", presentations.Ring)
+		if err := pres.Update(background, presentations.Blank()); err != nil { t.Fatal(err) }
+		foreground := pres.Open(resource, "listening", "run", presentations.Ring)
+		if err := pres.Update(foreground, presentations.Blank()); err != nil { t.Fatal(err) }
+		var bg, fg *Capture
+		var err error
+		addBackground := func() {
+			bg, err = r.AcquireBackgroundRing(resource, background.ID)
+			if err != nil { t.Fatal(err) }
+		}
+		addForeground := func() {
+			fg, err = r.Acquire(resource, foreground.AppID, foreground.RunID, foreground.ID, TouchNone)
+			if err != nil { t.Fatal(err) }
+		}
+		if backgroundFirst { addBackground(); addForeground() } else { addForeground(); addBackground() }
+		if got := r.Current(resource); got.SelectedCaptureID != fg.ID {
+			t.Fatalf("backgroundFirst=%v: foreground not selected: %+v", backgroundFirst, got)
+		}
+		if !r.Release(fg.ID, foreground.AppID, foreground.RunID) { t.Fatal("foreground release failed") }
+		if got := r.Current(resource); got.SelectedCaptureID != bg.ID {
+			t.Fatalf("backgroundFirst=%v: background not restored: %+v", backgroundFirst, got)
+		}
+		if !r.Release(bg.ID, SystemAppID, "") { t.Fatal("background release failed") }
+		if got := r.Current(resource); got.SelectedPresentation != baseline.ID {
+			t.Fatalf("backgroundFirst=%v: baseline not restored: %+v", backgroundFirst, got)
+		}
+	}
+}
+
 func TestTouchModesAndLastCaptureWins(t *testing.T) {
 	r, _, _ := newHarness(t)
 	r.Recompute("touch.panel.main", "setup")

@@ -448,6 +448,19 @@ direction, interaction with other captures, day/night selection and continuous
 adjustment parity still need device verification. The framework's retargeting
 and fade are approximations, not proven copies of stock timing.
 
+Mini volume progress is framework-generated rather than decoded from Fat's
+13-color-entry assets; Mini stock ring assets use 12 colors per frame. The
+focused race-enabled host regressions `TestMiniVolumeRingAndSegmentLifecycle`,
+`TestMiniVolumePreservesMicrophoneRingCapture`,
+`TestMiniVolumeYieldsDuringBaselineMicrophoneAdmission`, and
+`TestMiniVolumeBackendFrames` cover capture generations, captured and baseline
+listening indications, admission, segment feedback, zero, cancellation, ring
+backend frames and release. Router priority tests
+cover foreground and background acquisition in both orders and restoration.
+On macOS, `CGO_ENABLED=1 go test -race -ldflags='-linkmode=external' ./internal/routing ./internal/daemon -run 'TestBackgroundRing|TestMiniVolume|TestStockVolume|TestVolumeOSD' -count=1`
+passed. These are host checks, not evidence of physical brightness, orientation
+or timing on Rockchip or Amlogic Mini. No device access was performed.
+
 On a deployed Fat unit, use Hardware Test to observe each logical ring pixel
 in red, green and blue, then check the white touch-direction markers and
 all-white centre response. The visual run also performs an audio check; it

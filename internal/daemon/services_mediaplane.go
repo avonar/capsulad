@@ -622,7 +622,9 @@ func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream fram
 		s.d.logs.Warnf("audio", appID, "ignored activation %q for microphone pre-roll: not issued to this app", activationID)
 		activationID = ""
 	}
+	s.d.beginVolumeMicAdmission()
 	cap, err := s.d.audio.StartCapture(appID, runID, req.EndpointId, formatFromProto(req.PreferredFormat), req.PacketMs, activationID, req.ConversationId)
+	s.d.endVolumeMicAdmission()
 	if err != nil {
 		s.d.logs.Warnf("audio", appID, "capture denied endpoint=%s: %v", req.EndpointId, err)
 		return status.Error(codes.FailedPrecondition, err.Error())

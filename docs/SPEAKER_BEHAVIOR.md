@@ -36,6 +36,20 @@ That retargeting and fade are framework approximations, not proven stock continu
 behavior. Mute follows the stock JSON timestamps. Optical parity has not been verified.
 Release restores the selected baseline, including when another capture obscures the indication.
 
+On Mini profiles, each physical volume step also captures the available ring
+and displays green clockwise progress from pixel 0, with a proportional leading
+pixel. This framework-generated frame does not require stock assets. The
+segment percentage remains visible at the same time when a segment display is
+available. A zero level shows an empty ring and the segment digit `0`, not a
+microphone-mute cue. Repeated steps refresh both captures for 900 ms after the
+last step; cancellation and expiry restore the selected baselines. Ring
+progress is below other ring captures, so a captured microphone indication
+remains selected. Mini ring progress yields before microphone admission and is
+skipped during admission and while audio input is active, to protect a
+microphone indication supplied by a baseline; segment feedback remains
+available. An unavailable display does not prevent the other from showing
+feedback.
+
 
 ## Interaction contract
 
