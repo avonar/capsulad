@@ -133,11 +133,14 @@ type Options struct {
 	// guaranteed (no output, zero master volume, mute, or a failed stream). A
 	// nil hook denies app captures: silence is never an implicit microphone
 	// indication.
-	IndicationCue   func(appID string) error
-	WatchdogGraceMS int
-	WatchdogPollMS  int
-	DuckGain        float64
-	DuckFadeMS      int
+	IndicationCue func(appID string) error
+	// DefaultAssistantEligible checks the configured assistant and absence of
+	// an overriding role capture together. A nil hook denies guarded capture.
+	DefaultAssistantEligible func(appID string) bool
+	WatchdogGraceMS          int
+	WatchdogPollMS           int
+	DuckGain                 float64
+	DuckFadeMS               int
 	// CaptureDSP applies the bounded framework capture cleanup to application
 	// capture, wakeword inference and enrollment. The zero value is
 	// deliberately conservative because the Rockchip capture source (`speex`)
@@ -195,25 +198,27 @@ type Manager struct {
 
 	// muteMu orders hardware transitions and startup reconciliation without
 	// blocking admission checks on the potentially slow hardware operation.
-	muteMu        sync.Mutex
-	mu            sync.Mutex
-	started       bool
+	muteMu         sync.Mutex
+	mu             sync.Mutex
+	started        bool
 	muteGeneration uint64
-	volume        float64 // persisted control position, [0,1]
-	masterGain    float64 // taper(volume), cached so the mix loop never computes pow
-	muted         bool
-	hardwareMute  bool
-	playbacks     map[string]*Playback
-	captures      map[string]*capture
-	conversations map[string]conversation
-	preroll       []prerollEntry
-	sink          backend.Sink
-	source        backend.Source
-	lastProgress  uint64
-	frameSinks    map[int]chan Frame
-	nextFrameSink int
-	dspEnabled    bool
-	resetDSP      bool
+	volume         float64 // persisted control position, [0,1]
+	masterGain     float64 // taper(volume), cached so the mix loop never computes pow
+	muted          bool
+	hardwareMute   bool
+	playbacks      map[string]*Playback
+	captures       map[string]*capture
+	conversations  map[string]conversation
+	preroll        []prerollEntry
+	sink           backend.Sink
+	source         backend.Source
+	lastProgress   uint64
+	frameSinks     map[int]chan Frame
+	nextFrameSink  int
+	dspEnabled     bool
+	resetDSP       bool
+	// roleGeneration invalidates pending guarded admissions on role changes.
+	roleGeneration uint64
 	// cueID is the playback stream that owns the microphone indication. While
 	// it is set, only that stream is mixed; application playbacks cannot mask
 	// or delay the audible indication with concurrent audio.
@@ -1071,6 +1076,7 @@ type capture struct {
 	id, appID, runID, endpoint, activationID, conversationID string
 	format                                                   backend.AudioFormat
 	processed                                                bool
+	defaultAssistant                                         bool
 	mgr                                                      *Manager
 	events                                                   chan CaptureEvent
 	done                                                     chan struct{}
@@ -1085,6 +1091,14 @@ type capture struct {
 
 func (c *capture) Events() <-chan CaptureEvent { return c.events }
 func (c *capture) ID() string                  { return c.id }
+
+// CanDeliverGuarded checks the live grant after dequeuing guarded PCM.
+func (c *capture) CanDeliverGuarded() bool {
+	m := c.mgr
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.captures[c.id] == c && !m.muted && m.defaultAssistantEligible(c.appID)
+}
 
 func (c *capture) emit(e CaptureEvent) bool {
 	c.mu.Lock()
@@ -1107,7 +1121,7 @@ func (c *capture) close(n Notice) {
 		return
 	}
 	c.closed = true
-	if n.Code == "MICROPHONE_MUTED" {
+	if c.defaultAssistant || n.Code == "MICROPHONE_MUTED" {
 	drain:
 		for {
 			select {
@@ -1126,7 +1140,11 @@ func (c *capture) close(n Notice) {
 	close(c.done)
 }
 
-func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioFormat, _ uint32, activationID, conversationID string) (*capture, error) {
+func (m *Manager) defaultAssistantEligible(appID string) bool {
+	return m.opts.DefaultAssistantEligible != nil && m.opts.DefaultAssistantEligible(appID)
+}
+
+func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversationID string, defaultAssistant bool) (*capture, error) {
 	endpoint := CaptureEndpoint
 	processed := true
 	switch endpointID {
@@ -1142,6 +1160,10 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 		return nil, fmt.Errorf("microphone is globally muted")
 	}
 	generation := m.muteGeneration
+	var roleGeneration uint64
+	if defaultAssistant {
+		roleGeneration = m.roleGeneration
+	}
 	if processed && !m.dspEnabled {
 		processed = false
 	}
@@ -1152,6 +1174,9 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 	// the visible hook reads routing state and the cue hook opens a playback
 	// stream through this same manager.
 	if appID != "" {
+		if defaultAssistant && !m.defaultAssistantEligible(appID) {
+			return nil, fmt.Errorf("microphone capture requires the unoverridden default assistant")
+		}
 		if m.MasterGain() <= 0 {
 			return nil, fmt.Errorf("microphone capture requires audible master gain")
 		}
@@ -1177,8 +1202,9 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 	}
 	c := &capture{
 		id: ids.New("mic"), appID: appID, runID: runID, endpoint: endpoint,
-		processed:    processed,
-		activationID: activationID, conversationID: conversationID, format: format,
+		processed:        processed,
+		defaultAssistant: defaultAssistant,
+		activationID:     activationID, conversationID: conversationID, format: format,
 		mgr: m, events: make(chan CaptureEvent, captureQueue), done: make(chan struct{}),
 		// The initial grace period runs from the start, so a capture that never
 		// shows an indication is still terminated on time. Frames are withheld
@@ -1189,6 +1215,14 @@ func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioF
 	if m.muted || generation != m.muteGeneration {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("microphone mute changed during capture admission")
+	}
+	if defaultAssistant && roleGeneration != m.roleGeneration {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("default assistant role changed during capture admission")
+	}
+	if defaultAssistant && !m.defaultAssistantEligible(appID) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("microphone capture requires the unoverridden default assistant")
 	}
 	if appID != "" && m.masterGain <= 0 {
 		m.mu.Unlock()
@@ -1243,6 +1277,35 @@ func tapName(tap string) string {
 	return tap
 }
 
+// StartCapture preserves the existing public-ish manager API.
+func (m *Manager) StartCapture(appID, runID, endpointID string, _ backend.AudioFormat, _ uint32, activationID, conversationID string) (*capture, error) {
+	return m.startCapture(appID, runID, endpointID, activationID, conversationID, false)
+}
+
+// StartDefaultAssistantCapture opens a guarded default-assistant microphone
+// capture with no activation or pre-roll.
+func (m *Manager) StartDefaultAssistantCapture(appID, runID, endpointID string, _ backend.AudioFormat, _ uint32) (*capture, error) {
+	return m.startCapture(appID, runID, endpointID, "", "", true)
+}
+
+// RevokeDefaultAssistantCaptures invalidates pending and closes active guarded captures.
+func (m *Manager) RevokeDefaultAssistantCaptures(reason string) {
+	m.mu.Lock()
+	m.roleGeneration++
+	var caps []*capture
+	for id, c := range m.captures {
+		if c.defaultAssistant {
+			caps = append(caps, c)
+			delete(m.captures, id)
+			m.retireCaptureLocked(c)
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range caps {
+		m.logs.Infof("audio", c.appID, "capture stream=%s ended: %s", c.id, reason)
+		c.close(Notice{Code: "ROLE_REVOKED", Detail: reason})
+	}
+}
 func (m *Manager) StopCapture(streamID string) bool {
 	m.mu.Lock()
 	c := m.captures[streamID]
@@ -1408,10 +1471,15 @@ func (m *Manager) captureLoop() {
 		for _, c := range subs {
 			deliver := true
 			if c.appID != "" {
-				// Both halves are re-evaluated for every chunk: zero volume or
-				// a lost visible indication withholds audio immediately rather
-				// than waiting for the termination watchdog.
 				deliver = !muted && gain > 0 && m.opts.IndicationActive != nil && m.opts.IndicationActive(c.appID)
+			}
+			if c.defaultAssistant && !m.defaultAssistantEligible(c.appID) {
+				m.mu.Lock()
+				delete(m.captures, c.id)
+				m.retireCaptureLocked(c)
+				m.mu.Unlock()
+				c.close(Notice{Code: "ROLE_REVOKED", Detail: "configured assistant or role changed"})
+				continue
 			}
 			c.mu.Lock()
 			delivering := deliver

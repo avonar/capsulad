@@ -23,19 +23,18 @@ type fakePres struct {
 	frames   int
 	nonBlank bool
 	closed   bool
+	effect   string
 }
 
 func (p *fakePres) ID() string { return "pres-1" }
 
-func (p *fakePres) Ring(pixels []capsulad.RGB) error {
+func (p *fakePres) Effect(id string, params map[string]any) error {
 	p.owner.mu.Lock()
 	defer p.owner.mu.Unlock()
 	p.frames++
-	for _, px := range pixels {
-		if px.R != 0 || px.G != 0 || px.B != 0 {
-			p.nonBlank = true
-			break
-		}
+	p.effect = id
+	if id == "system.ring.assistant.listening" {
+		p.nonBlank = true
 	}
 	if p.frames == 1 {
 		p.owner.order = append(p.owner.order, "frame")
@@ -171,6 +170,31 @@ func TestRingAcquiresCaptureAfterFirstFrame(t *testing.T) {
 	got = client.sequence()
 	if len(got) < 2 || got[len(got)-2] != "capture.close" || got[len(got)-1] != "presentation.close" {
 		t.Fatalf("close order = %v; the capture must be released before the presentation", got)
+	}
+}
+
+func TestRingTurnEffects(t *testing.T) {
+	client, pres, _ := newFakeRing()
+	r := newRingIndicator(client, log.New(&syncLog{}, "", 0))
+	if err := r.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, step := range []struct {
+		change func()
+		effect string
+	}{
+		{r.Thinking, "system.ring.assistant.thinking"},
+		{r.Speaking, "system.ring.assistant.speaking"},
+		{r.Failed, "system.ring.assistant.error"},
+		{r.EnterListen, "system.ring.assistant.listening"},
+	} {
+		step.change()
+		waitFor(t, step.effect, func() bool {
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			return pres.effect == step.effect
+		})
 	}
 }
 

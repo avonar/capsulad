@@ -93,31 +93,51 @@ func TestBackgroundRingNeverDisplacesForegroundCapture(t *testing.T) {
 	for _, backgroundFirst := range []bool{true, false} {
 		r, pres, _ := newHarness(t)
 		baseline := pres.Open(resource, "baseline", "run", presentations.Ring)
-		if err := pres.Update(baseline, presentations.Blank()); err != nil { t.Fatal(err) }
+		if err := pres.Update(baseline, presentations.Blank()); err != nil {
+			t.Fatal(err)
+		}
 		r.SetDefault(resource, baseline.AppID)
 		background := pres.Open(resource, SystemAppID, "system", presentations.Ring)
-		if err := pres.Update(background, presentations.Blank()); err != nil { t.Fatal(err) }
+		if err := pres.Update(background, presentations.Blank()); err != nil {
+			t.Fatal(err)
+		}
 		foreground := pres.Open(resource, "listening", "run", presentations.Ring)
-		if err := pres.Update(foreground, presentations.Blank()); err != nil { t.Fatal(err) }
+		if err := pres.Update(foreground, presentations.Blank()); err != nil {
+			t.Fatal(err)
+		}
 		var bg, fg *Capture
 		var err error
 		addBackground := func() {
 			bg, err = r.AcquireBackgroundRing(resource, background.ID)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		addForeground := func() {
 			fg, err = r.Acquire(resource, foreground.AppID, foreground.RunID, foreground.ID, TouchNone)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
-		if backgroundFirst { addBackground(); addForeground() } else { addForeground(); addBackground() }
+		if backgroundFirst {
+			addBackground()
+			addForeground()
+		} else {
+			addForeground()
+			addBackground()
+		}
 		if got := r.Current(resource); got.SelectedCaptureID != fg.ID {
 			t.Fatalf("backgroundFirst=%v: foreground not selected: %+v", backgroundFirst, got)
 		}
-		if !r.Release(fg.ID, foreground.AppID, foreground.RunID) { t.Fatal("foreground release failed") }
+		if !r.Release(fg.ID, foreground.AppID, foreground.RunID) {
+			t.Fatal("foreground release failed")
+		}
 		if got := r.Current(resource); got.SelectedCaptureID != bg.ID {
 			t.Fatalf("backgroundFirst=%v: background not restored: %+v", backgroundFirst, got)
 		}
-		if !r.Release(bg.ID, SystemAppID, "") { t.Fatal("background release failed") }
+		if !r.Release(bg.ID, SystemAppID, "") {
+			t.Fatal("background release failed")
+		}
 		if got := r.Current(resource); got.SelectedPresentation != baseline.ID {
 			t.Fatalf("backgroundFirst=%v: baseline not restored: %+v", backgroundFirst, got)
 		}
@@ -179,5 +199,48 @@ func TestOutOfOrderReleaseAndOwnership(t *testing.T) {
 	}
 	if got := r.Current("light.ring.main"); got.SelectedCaptureID != ca.ID {
 		t.Fatalf("older capture did not resume: %+v", got)
+	}
+}
+
+func TestQuietCaptureNeverDisplacesOrdinaryCapture(t *testing.T) {
+	const resource = "light.ring.main"
+	r, pres, _ := newHarness(t)
+	baseline := pres.Open(resource, "baseline", "run", presentations.Ring)
+	if err := pres.Update(baseline, presentations.Blank()); err != nil {
+		t.Fatal(err)
+	}
+	r.SetDefault(resource, baseline.AppID)
+	quietPres := pres.Open(resource, "quiet.app", "run-quiet", presentations.Ring)
+	fgPres := pres.Open(resource, "foreground", "run-fg", presentations.Ring)
+	for _, p := range []*presentations.Presentation{quietPres, fgPres} {
+		if err := pres.Update(p, presentations.RingFrame(nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	quiet, err := r.AcquireQuiet(resource, quietPres.AppID, quietPres.RunID, quietPres.ID, TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fg, err := r.Acquire(resource, fgPres.AppID, fgPres.RunID, fgPres.ID, TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Current(resource); got.SelectedCaptureID != fg.ID {
+		t.Fatalf("ordinary capture did not win: %+v", got)
+	}
+	if got := r.Current(resource); got.SelectedCaptureID == quiet.ID {
+		t.Fatal("quiet capture displaced ordinary capture")
+	}
+	// Quiet capture acquired after the ordinary one must not become selected.
+	quiet2, err := r.AcquireQuiet(resource, quietPres.AppID, quietPres.RunID, quietPres.ID, TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Current(resource); got.SelectedCaptureID != fg.ID {
+		t.Fatalf("later quiet capture displaced ordinary capture: %+v", got)
+	}
+	r.Release(fg.ID, fgPres.AppID, fgPres.RunID)
+	if got := r.Current(resource); got.SelectedCaptureID != quiet2.ID && got.SelectedCaptureID != quiet.ID {
+		t.Fatalf("quiet capture did not resume after ordinary release: %+v", got)
 	}
 }

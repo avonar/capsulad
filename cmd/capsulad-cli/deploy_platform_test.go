@@ -20,7 +20,7 @@ func TestSelectDeployProfileSwitchesTheContract(t *testing.T) {
 	}{
 		{"rockchip-stock", profile.RK3308Rev4Stock.Deploy.InitScript, profile.RK3308Rev4Stock.Deploy.BootHookName},
 		{"rockchip", profile.RK3308Rev4Stock.Deploy.InitScript, profile.RK3308Rev4Stock.Deploy.BootHookName},
-		{"amlogic-stock", "/etc/init.d/S99sysmon.sh", "S99sysmon.sh"},
+		{"amlogic-stock", "/etc/init.d/S99capsulad.sh", "S99capsulad.sh"},
 		{"amlogic-alpine", "/etc/init.d/capsulad", "capsulad"},
 	} {
 		if _, err := selectDeployProfile(tc.platform); err != nil {

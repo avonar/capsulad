@@ -44,7 +44,7 @@ const (
 
 // agentVersion is the build identity sent as agent_version. It is a build
 // constant, not a protocol version.
-const agentVersion = "0.1.0"
+const agentVersion = "0.2.0"
 
 // Assistant is the process-wide state. One instance serves one supervised run.
 type Assistant struct {
@@ -53,6 +53,7 @@ type Assistant struct {
 	client *capsulad.Client
 	log    *log.Logger
 	ring   *ring.View
+	alarms alarmClock
 
 	activations chan activationItem
 	actions     chan actionItem
@@ -61,12 +62,19 @@ type Assistant struct {
 	settingsReady chan struct{}
 	settingsOnce  sync.Once
 
-	mu          sync.Mutex
-	cfg         config.Config
-	revision    uint64
-	frameworkID string
-	fallbackID  string
-	lastRingLog time.Time
+	mu                 sync.Mutex
+	cfg                config.Config
+	revision           uint64
+	cancelAnnouncement context.CancelFunc
+	frameworkID        string
+	fallbackID         string
+	lastRingLog        time.Time
+	releases           map[string]chan struct{}
+
+	alarmSession     *session           // guarded by mu
+	cancelAlarmMusic context.CancelFunc // guarded by mu
+	alarmRingMu      sync.Mutex         // serializes alarm and disconnect ring acquisition
+
 	// disconnected marks that this outage already showed the amber indication,
 	// so repeated dial failures during backoff do not re-claim the ring.
 	disconnected bool
@@ -80,6 +88,8 @@ type activationItem struct {
 	activation   *capsulad.Activation
 	queuedAt     time.Time
 	expiresAfter time.Duration
+	release      <-chan struct{}
+	dismissEpoch uint64
 }
 
 func (a activationItem) expired() bool {
@@ -105,6 +115,7 @@ func New(ctx context.Context, env capsulad.Env, client *capsulad.Client, logger 
 		ring:          ring.New(client, logger),
 		activations:   make(chan activationItem, activationQueue),
 		actions:       make(chan actionItem, actionQueue),
+		releases:      make(map[string]chan struct{}),
 		wake:          make(chan struct{}, 1),
 		settingsReady: make(chan struct{}),
 		cfg:           config.Default(),
@@ -145,7 +156,8 @@ func (a *Assistant) Handlers() capsulad.Handlers {
 		Activation: func(_ context.Context, activation *capsulad.Activation) {
 			a.onActivation(activation)
 		},
-		Settings: a.onSettings,
+		TouchRelease: a.onTouchRelease,
+		Settings:     a.onSettings,
 		Action: func(_ context.Context, invocation *capsulad.ActionInvoked) {
 			a.onAction(invocation)
 		},
@@ -163,13 +175,28 @@ func (a *Assistant) onActivation(activation *capsulad.Activation) {
 		a.log.Printf("opencapsula: activation without an id dropped origin=%s", activation.Origin.String())
 		return
 	}
+	if activation.Origin == capsulad.ActivationOriginTouch {
+		if a.alarms.dismiss() {
+			return
+		}
+	} else if a.alarms.active() {
+		return
+	}
 	item := activationItem{activation: activation, queuedAt: time.Now()}
 	if activation.ExpiresMonotonicNS > activation.MonotonicTimeNS {
 		item.expiresAfter = time.Duration(activation.ExpiresMonotonicNS-activation.MonotonicTimeNS) * time.Nanosecond
 	}
+	if activation.Origin == capsulad.ActivationOriginTouch && activation.HoldToTalk {
+		ch := make(chan struct{})
+		a.mu.Lock()
+		a.releases[activation.ID] = ch
+		a.mu.Unlock()
+		item.release = ch
+	}
 	select {
 	case a.activations <- item:
 	default:
+		a.forgetRelease(activation.ID)
 		a.log.Printf("opencapsula: activation %s dropped; queue is full", activation.ID)
 		return
 	}
@@ -180,8 +207,30 @@ func (a *Assistant) onActivation(activation *capsulad.Activation) {
 	}
 }
 
+func (a *Assistant) onTouchRelease(released *capsulad.InputReleased) {
+	if released == nil {
+		return
+	}
+	a.mu.Lock()
+	if ch := a.releases[released.ActivationID]; ch != nil {
+		delete(a.releases, released.ActivationID)
+		close(ch)
+	}
+	a.mu.Unlock()
+}
+
+func (a *Assistant) forgetRelease(id string) {
+	a.mu.Lock()
+	delete(a.releases, id)
+	a.mu.Unlock()
+}
+
 func (a *Assistant) onAction(invocation *capsulad.ActionInvoked) {
 	if invocation == nil || invocation.ActionID != dismissAction {
+		return
+	}
+	if a.alarms.dismiss() {
+		go a.notifyAction(invocation, true, "alarm dismissed")
 		return
 	}
 	select {
@@ -206,6 +255,13 @@ func (a *Assistant) onSettings(changed *capsulad.SettingsChanged) {
 	old := a.cfg
 	next, rejected := config.Apply(a.cfg, changed)
 	a.cfg = next
+	if a.cancelAlarmMusic != nil && alarmSourceFor(old) != alarmSourceFor(next) {
+		a.cancelAlarmMusic()
+	}
+	if a.cancelAnnouncement != nil && (old.AnnouncementReplies != next.AnnouncementReplies ||
+		old.ServerURL != next.ServerURL || old.Token != next.Token || old.DeviceID != next.DeviceID) {
+		a.cancelAnnouncement()
+	}
 	if changed.Revision > a.revision {
 		a.revision = changed.Revision
 	}
@@ -251,6 +307,8 @@ func (a *Assistant) nextTurnID(cfg config.Config) string {
 // immediately failing dial still backs off before the next attempt.
 func (a *Assistant) Run() {
 	defer a.ring.Release()
+	a.alarms.start(a.ctx, a.playAlarm)
+	defer a.alarms.close()
 	// The framework sends the initial settings snapshot right after AppReady.
 	// Waiting briefly avoids a first connection to the manifest default when
 	// the operator configured another server. A missing snapshot still starts
@@ -268,7 +326,8 @@ func (a *Assistant) Run() {
 			return
 		}
 		cfg := a.Config()
-		hello := a.hello(cfg)
+		hardware := a.discoverSurfaceHardware(a.ctx)
+		hello := a.hello(cfg, hardware)
 		link, err := remote.Dial(a.ctx, a.env, cfg, hello)
 		if err != nil {
 			if a.ctx.Err() != nil {
@@ -295,7 +354,8 @@ func (a *Assistant) Run() {
 		// The link is up and no turn has claimed the ring yet.
 		a.ring.Release()
 
-		session := newSession(a, link)
+		session := newSession(a, link, cfg)
+		session.surfaceHardware = hardware
 		session.run()
 		link.CloseNow()
 		if a.ctx.Err() != nil {
@@ -324,6 +384,11 @@ func (a *Assistant) wait(delay time.Duration) bool {
 }
 
 func (a *Assistant) showDisconnected() {
+	a.alarmRingMu.Lock()
+	defer a.alarmRingMu.Unlock()
+	if a.alarms.active() {
+		return
+	}
 	a.mu.Lock()
 	if a.disconnected {
 		a.mu.Unlock()
@@ -359,14 +424,19 @@ func (a *Assistant) showDisconnected() {
 	}()
 }
 
-func (a *Assistant) hello(cfg config.Config) *protocol.Message {
-	capabilities := make([]string, len(commands.Capabilities))
-	copy(capabilities, commands.Capabilities)
+func (a *Assistant) hello(cfg config.Config, hardware surfaceHardware) *protocol.Message {
+	capabilities := make([]string, 0, len(commands.Capabilities))
+	for _, action := range commands.Capabilities {
+		if hardware.supports(action) {
+			capabilities = append(capabilities, action)
+		}
+	}
 	return &protocol.Message{Type: protocol.TypeHello, Hello: &protocol.Hello{
 		ProtocolVersion: protocol.Version,
 		DeviceID:        a.deviceID(cfg),
 		InputFormat:     protocol.DeviceInputFormat,
 		Capabilities:    capabilities,
+		Features:        []string{"remote_turn", "announce", "alarms"},
 		Language:        cfg.Language,
 		Location:        cfg.Location,
 		TimeZone:        cfg.Timezone,

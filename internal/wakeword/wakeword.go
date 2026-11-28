@@ -8,6 +8,7 @@ package wakeword
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -66,6 +67,8 @@ type Detection struct {
 	DisplayName string
 	TimeNS      uint64
 	UnixMS      int64
+	audio       []int16
+	saving      bool
 }
 
 // recentDetectionLimit bounds the in-memory history. Detections are rare
@@ -79,10 +82,11 @@ type Manager struct {
 	logs   *logbus.Bus
 	models []Model
 
-	mu      sync.Mutex
-	enabled bool
-	muted   bool
-	onFire  func(Activation)
+	mu             sync.Mutex
+	enabled        bool
+	muted          bool
+	muteGeneration uint64
+	onFire         func(Activation)
 	// recent holds real detector activations only, oldest first.
 	recent []Detection
 	// gate reports whether detection may run right now. The daemon suspends it
@@ -113,6 +117,9 @@ func (m *Manager) Models() []Model {
 
 func (m *Manager) SetEnabled(v bool) {
 	m.mu.Lock()
+	if m.enabled != v {
+		m.muteGeneration++
+	}
 	m.enabled = v
 	m.mu.Unlock()
 }
@@ -125,11 +132,20 @@ func (m *Manager) Enabled() bool {
 
 func (m *Manager) SetMuted(v bool) {
 	m.mu.Lock()
+	if m.muted != v {
+		m.muteGeneration++
+	}
 	m.muted = v
 	m.mu.Unlock()
 	if v {
 		m.logs.Infof("wakeword", "", "detection suspended: microphone muted")
 	}
+}
+
+func (m *Manager) currentMuteGeneration() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.muteGeneration
 }
 
 // SetGate installs the activity predicate consulted before every window.
@@ -208,7 +224,9 @@ func (m *Manager) RecentDetections(limit int) []Detection {
 	}
 	out := make([]Detection, 0, n)
 	for i := len(m.recent) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, m.recent[i])
+		detection := m.recent[i]
+		detection.audio = nil
+		out = append(out, detection)
 	}
 	return out
 }
@@ -224,11 +242,59 @@ func (m *Manager) DismissDetection(id string) bool {
 	defer m.mu.Unlock()
 	for i, d := range m.recent {
 		if d.ID == id {
-			m.recent = append(m.recent[:i], m.recent[i+1:]...)
+			copy(m.recent[i:], m.recent[i+1:])
+			m.recent[len(m.recent)-1] = Detection{}
+			m.recent = m.recent[:len(m.recent)-1]
 			return true
 		}
 	}
 	return false
+}
+
+// SaveFalseDetection reserves one detection without holding the inference lock
+// over storage I/O. Eviction or expiry never recreates a failed reservation.
+func (m *Manager) SaveFalseDetection(id string, save func(Detection, []int16) error) error {
+	m.mu.Lock()
+	var reserved Detection
+	for i := range m.recent {
+		detection := &m.recent[i]
+		if detection.ID != id {
+			continue
+		}
+		if detection.saving {
+			m.mu.Unlock()
+			return fmt.Errorf("detection save is already in progress")
+		}
+		if len(detection.audio) != 37120 || m.clock.NowNS()-detection.TimeNS > uint64(2*time.Minute) {
+			m.mu.Unlock()
+			return fmt.Errorf("detection audio is unavailable or expired")
+		}
+		detection.saving = true
+		reserved = *detection
+		break
+	}
+	m.mu.Unlock()
+	if reserved.ID == "" {
+		return fmt.Errorf("detection not found")
+	}
+
+	err := save(reserved, reserved.audio)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.recent {
+		if m.recent[i].ID != id || !m.recent[i].saving {
+			continue
+		}
+		if err != nil {
+			m.recent[i].saving = false
+		} else {
+			copy(m.recent[i:], m.recent[i+1:])
+			m.recent[len(m.recent)-1] = Detection{}
+			m.recent = m.recent[:len(m.recent)-1]
+		}
+		break
+	}
+	return err
 }
 
 // detectionTarget resolves the live policy for one detector model: the global
@@ -265,7 +331,21 @@ func (m *Manager) modelLocked(modelID string) (Model, bool) {
 // not gated on detector availability or per-word enablement; engine detections
 // are gated on both.
 func (m *Manager) Trigger(origin, modelID string) (Activation, bool) {
+	return m.trigger(origin, modelID, nil)
+}
+
+func (m *Manager) trigger(origin, modelID string, pcm []int16) (Activation, bool) {
+	return m.triggerWithGeneration(origin, modelID, pcm, nil)
+}
+
+// triggerWithGeneration rejects detector results from before a mute or
+// enablement transition while holding the same lock that publishes the result.
+func (m *Manager) triggerWithGeneration(origin, modelID string, pcm []int16, generation *uint64) (Activation, bool) {
 	m.mu.Lock()
+	if generation != nil && *generation != m.muteGeneration {
+		m.mu.Unlock()
+		return Activation{}, false
+	}
 	manual := ManualOrigin(origin)
 	// A physical button is explicit intent: it works even with hands-free
 	// detection switched off. Muting the microphone still blocks activation.
@@ -305,10 +385,22 @@ func (m *Manager) Trigger(origin, modelID string) (Activation, bool) {
 	// presented as keyword detections.
 	if origin == "wakeword" {
 		m.recent = append(m.recent, Detection{
-			ID: ids.New("det"), ModelID: modelID, DisplayName: displayName, TimeNS: now, UnixMS: act.UnixMS,
+			ID: ids.New("det"), ModelID: modelID, DisplayName: displayName, TimeNS: now, UnixMS: act.UnixMS, audio: pcm,
+		})
+		detectionID := m.recent[len(m.recent)-1].ID
+		time.AfterFunc(2*time.Minute, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			for i := range m.recent {
+				if m.recent[i].ID == detectionID {
+					m.recent[i].audio = nil
+					break
+				}
+			}
 		})
 		if len(m.recent) > recentDetectionLimit {
 			copy(m.recent, m.recent[len(m.recent)-recentDetectionLimit:])
+			clear(m.recent[recentDetectionLimit:])
 			m.recent = m.recent[:recentDetectionLimit]
 		}
 	}
@@ -321,4 +413,10 @@ func (m *Manager) Trigger(origin, modelID string) (Activation, bool) {
 	return act, true
 }
 
-func (m *Manager) Close() { m.cancel() }
+func (m *Manager) Close() {
+	m.cancel()
+	m.mu.Lock()
+	clear(m.recent)
+	m.recent = nil
+	m.mu.Unlock()
+}

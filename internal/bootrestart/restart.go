@@ -12,9 +12,8 @@ import (
 )
 
 var allowedInitScripts = map[string]bool{
-	"/etc/init.d/S99btctl.sh":  true,
-	"/etc/init.d/S99sysmon.sh": true,
-	"/etc/init.d/capsulad":     true,
+	"/etc/init.d/S99capsulad.sh": true,
+	"/etc/init.d/capsulad":       true,
 }
 
 // procRoot is the proc filesystem root; tests may override it.
@@ -47,19 +46,10 @@ func InitScriptForPlatform(platform string) string {
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "amlogic-alpine", "capsula_mini_amlogic_alpine", "capsula-mini-amlogic-alpine":
 		return "/etc/init.d/capsulad"
-	case "amlogic-stock", "capsula_mini_amlogic_stock", "capsula-mini-amlogic-stock":
-		return "/etc/init.d/S99sysmon.sh"
-	case "rockchip-stock", "rockchip", "capsula_mini_rockchip_stock", "capsula-mini-rockchip-stock":
-		return "/etc/init.d/S99btctl.sh"
-	}
-	// backend constants are uppercase
-	switch platform {
-	case "CAPSULA_MINI_AMLOGIC_ALPINE":
-		return "/etc/init.d/capsulad"
-	case "CAPSULA_MINI_AMLOGIC_STOCK":
-		return "/etc/init.d/S99sysmon.sh"
-	case "CAPSULA_MINI_ROCKCHIP_STOCK":
-		return "/etc/init.d/S99btctl.sh"
+	case "amlogic-stock", "capsula_mini_amlogic_stock", "capsula-mini-amlogic-stock",
+		"rockchip-stock", "rockchip", "capsula_mini_rockchip_stock", "capsula-mini-rockchip-stock",
+		"fat-capsula-stock", "fat_capsula_stock":
+		return "/etc/init.d/S99capsulad.sh"
 	}
 	return ""
 }
@@ -73,15 +63,14 @@ func IsManagedPlatform(platform string) bool {
 // is not known. It prefers an existing file and never invents a new name.
 func DetectInitScript() string {
 	for _, p := range []string{
-		"/etc/init.d/S99btctl.sh",
-		"/etc/init.d/S99sysmon.sh",
+		"/etc/init.d/S99capsulad.sh",
 		"/etc/init.d/capsulad",
 	} {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p
 		}
 	}
-	return "/etc/init.d/S99btctl.sh"
+	return "/etc/init.d/S99capsulad.sh"
 }
 
 // Eligible reports whether dataDir/initScript describe an intended, managed

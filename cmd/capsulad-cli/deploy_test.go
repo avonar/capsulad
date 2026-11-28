@@ -44,6 +44,84 @@ func writeTestFile(t *testing.T, root, rel, body string, mode os.FileMode) {
 	}
 }
 
+// stockBundleFixture models an existing managed stock install. The bundled
+// service defaults to the existing fake so each test keeps its call behavior.
+func stockBundleFixture(t *testing.T, bundle, dataDir, initScript string) {
+	t.Helper()
+	service := filepath.Join(bundle, "boot", "S99capsulad.sh")
+	if _, err := os.Stat(service); errors.Is(err, fs.ErrNotExist) {
+		body, err := os.ReadFile(initScript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, bundle, "boot/S99capsulad.sh", string(body), 0o755)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, filepath.Dir(initScript), "S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, dataDir, "vendor-init/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+}
+
+func TestLiveStockRejectsNoncanonicalPathsBeforeStaging(t *testing.T) {
+	oldOS := runtimeGOOS
+	runtimeGOOS = "linux"
+	t.Cleanup(func() { runtimeGOOS = oldOS })
+	for _, init := range []string{"/etc/init.d/S99sysmon.sh", "/etc/init.d/S99btctl.sh"} {
+		err := runDeploy([]string{"unused", "-init-script", init}, "/data/capsulad", "")
+		if err == nil || !strings.Contains(err.Error(), "live stock deployment requires") {
+			t.Fatalf("init %s: %v", init, err)
+		}
+	}
+}
+
+func TestStockRefusesDispatcherAsVendorOriginal(t *testing.T) {
+	sameFilesystemHook(t, false)
+	data, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	original := "#!/bin/sh\nexec /etc/init.d/S99capsulad.sh start\n"
+	writeTestFile(t, initDir, "S99sysmon.sh", original, 0o755)
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", filepath.Join(initDir, "S99capsulad.sh")}, data, "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a recoverable original") {
+		t.Fatalf("error = %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(initDir, "S99sysmon.sh"))
+	if err != nil || string(body) != original {
+		t.Fatalf("dispatcher changed: %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "vendor-init", "S99sysmon.sh")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected vendor backup: %v", err)
+	}
+}
+
+func TestStockFreshInstallStartsService(t *testing.T) {
+	sameFilesystemHook(t, false)
+	data, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	calls := filepath.Join(initDir, "calls")
+	writeTestFile(t, initDir, "S99sysmon.sh", "#!/bin/sh\n# original vendor\n", 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", filepath.Join(initDir, "S99capsulad.sh")}, data, "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(calls)
+	if err != nil || string(body) != "start\n" {
+		t.Fatalf("boot calls = %q, %v", body, err)
+	}
+	body, err = os.ReadFile(filepath.Join(data, "vendor-init", "S99sysmon.sh"))
+	if err != nil || string(body) != "#!/bin/sh\n# original vendor\n" {
+		t.Fatalf("vendor backup = %q, %v", body, err)
+	}
+}
+
 func TestAppPackageWritesCanonicalArtifact(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "manifest.toml", cliTestManifest, 0o644)
@@ -90,6 +168,23 @@ func TestAppPackageDefaultName(t *testing.T) {
 	}
 }
 
+func TestRefuseLegacyRootsPreservesState(t *testing.T) {
+	root := t.TempDir()
+	legacy := filepath.Join(root, "capsdemo")
+	other := filepath.Join(root, "local", "capsulad")
+	if err := refuseLegacyRoots(legacy, other); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, legacy, "run/watchdog.feeder", "123 shell\n", 0o600)
+	if err := refuseLegacyRoots(legacy, other); err == nil {
+		t.Fatal("expected legacy root refusal")
+	}
+	body, err := os.ReadFile(filepath.Join(legacy, "run", "watchdog.feeder"))
+	if err != nil || string(body) != "123 shell\n" {
+		t.Fatalf("legacy feeder changed: %q, %v", body, err)
+	}
+}
+
 // A dry run inspects the bundle, executes the incoming daemon's -version probe
 // and prints a plan without writing into the data directory.
 func TestDeployDryRunChangesNothing(t *testing.T) {
@@ -97,7 +192,8 @@ func TestDeployDryRunChangesNothing(t *testing.T) {
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, "capsulad", "#!/bin/sh\necho 'capsulad test (sdk 0.5)'\n", 0o755)
 	writeTestFile(t, bundle, "lib/capsulad-native.json", `{"abi_major":1,"abi_minor":0,"library":"libcapsulad.so.1"}`, 0o644)
-	writeTestFile(t, bundle, "boot/S99btctl.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	dataDir := t.TempDir()
 	initScript := filepath.Join(t.TempDir(), "S99btctl.sh")
 	writeTestFile(t, filepath.Dir(initScript), filepath.Base(initScript), "#!/bin/sh\nexit 0\n", 0o755)
@@ -117,7 +213,8 @@ func TestDeployDryRunChangesNothing(t *testing.T) {
 func TestDeployRejectsInvalidBootHook(t *testing.T) {
 	sameFilesystemHook(t, false)
 	bundle := t.TempDir()
-	writeTestFile(t, bundle, "boot/S99btctl.sh", "#!/bin/sh\nif [ -f x ]; then\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nif [ -f x ]; then\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
 	if err == nil || !strings.Contains(err.Error(), "not a valid POSIX shell script") {
 		t.Fatalf("error = %v, want a shell validation failure", err)
@@ -136,6 +233,8 @@ func TestDeployIgnoresUnknownEntries(t *testing.T) {
 	sameFilesystemHook(t, false)
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, "capsulad", "#!/bin/sh\necho 'capsulad test'\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	writeTestFile(t, bundle, "unexpected.txt", "ignored", 0o644)
 	initScript := filepath.Join(t.TempDir(), "S99btctl.sh")
 	writeTestFile(t, filepath.Dir(initScript), filepath.Base(initScript), "#!/bin/sh\nexit 0\n", 0o755)
@@ -175,6 +274,8 @@ func TestDeployDryRunDefersDaemonProbe(t *testing.T) {
 	sameFilesystemHook(t, false)
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, "capsulad", "#!/bin/sh\nexit 7\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	dataDir := t.TempDir()
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-dry-run"}, dataDir, "")
@@ -796,9 +897,11 @@ func TestAcceptDropsTransientBackups(t *testing.T) {
 // activation paths are exercised on a single filesystem.
 func sameFilesystemHook(t *testing.T, same bool) {
 	t.Helper()
-	old := sameFilesystem
+	old, oldOS := sameFilesystem, runtimeGOOS
 	sameFilesystem = func(string, string) bool { return same }
-	t.Cleanup(func() { sameFilesystem = old })
+	// These are local shell fixtures, not evidence about any real board.
+	runtimeGOOS = "darwin"
+	t.Cleanup(func() { sameFilesystem, runtimeGOOS = old, oldOS })
 }
 
 // A staged binary on another filesystem cannot be renamed into place, and the
@@ -1231,6 +1334,7 @@ func TestDeployFreshFailureDoesNotWaitForPreviousDaemon(t *testing.T) {
 	initScript := filepath.Join(initDir, bootHookName)
 	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\nexit 0\n", 0o755)
 	writeTestFile(t, bundle, "boot/"+bootHookName, "#!/bin/sh\n[ \"$1\" = stop ] && exit 0\necho actual-start-failure >&2\nexit 1\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript, "-timeout", "200ms"}, dataDir, "")
 	})
@@ -1249,6 +1353,7 @@ func TestDeployStopsUnhealthyNewDaemonBeforeRollback(t *testing.T) {
 	writeTestFile(t, bundle, daemonBinaryName, "#!/bin/sh\n[ \"$1\" = -version ] && echo 'capsulad test' && exit 0\nexit 1\n", 0o755)
 	calls := filepath.Join(initDir, "calls")
 	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, filepath.Join(initDir, bootHookName))
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", filepath.Join(initDir, bootHookName), "-timeout", "100ms"}, dataDir, "")
 	})
@@ -1278,6 +1383,7 @@ func TestDeployStopsInstallsAndRestarts(t *testing.T) {
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName,
 		"#!/bin/sh\necho \"$1 $CAPSULAD_DATA_DIR\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1331,6 +1437,7 @@ func TestDeployWithoutCLILeavesInstalledCLI(t *testing.T) {
 
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1475,6 +1582,7 @@ func TestDeployRestartsPreviousStackAfterAFailedApply(t *testing.T) {
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript, "-timeout", "500ms"}, dataDir, "")
@@ -1482,7 +1590,7 @@ func TestDeployRestartsPreviousStackAfterAFailedApply(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("deploy error = %v, want the activation failure", err)
 	}
-	if !strings.Contains(err.Error(), "no binary or boot hook was replaced") {
+	if !strings.Contains(err.Error(), "restored") {
 		t.Fatalf("deploy error does not report the rollback state: %v", err)
 	}
 	logged, err := os.ReadFile(calls)
@@ -1561,6 +1669,7 @@ func TestDeployInstallsHookAndCLIBeforeTheDaemon(t *testing.T) {
 	writeTestFile(t, bundle, cliBinaryName, deployFakeScript, 0o755)
 	writeTestFile(t, bundle, "boot/"+bootHookName,
 		"#!/bin/sh\n# new hook\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1716,6 +1825,7 @@ func TestDeployRestartsTheStackWhenTheStopCannotBeVerified(t *testing.T) {
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1786,6 +1896,7 @@ func TestDeployNeverRestartInstallsWithoutStopping(t *testing.T) {
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript, "-restart", "never"}, dataDir, "")
@@ -1878,6 +1989,7 @@ func TestDeployRefusesWhenTheDataPartitionCannotTakeTheBinaries(t *testing.T) {
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1978,7 +2090,6 @@ func TestWaitDaemonStoppedRequiresThePIDToBeGone(t *testing.T) {
 	}
 }
 
-
 func TestGuardLiveBoardPolicy(t *testing.T) {
 	old := runtimeGOOS
 	runtimeGOOS = "linux"
@@ -1998,11 +2109,10 @@ func TestGuardLiveBoardPolicy(t *testing.T) {
 	}
 }
 
-
 func TestBoardFamilyMismatch(t *testing.T) {
 	cases := []struct {
 		name, platform, compat string
-		fail                  bool
+		fail                   bool
 	}{
 		{"fat on amlogic", "fat-capsula-stock", "amlogic,a113x", true},
 		{"amlogic on rockchip", "amlogic-stock", "rockchip,rk3308", true},

@@ -1,0 +1,130 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"capsulad/apps/opencapsula/internal/config"
+	"capsulad/apps/opencapsula/internal/protocol"
+)
+
+type mediaFake struct {
+	method  string
+	target  string
+	replies map[string]string
+}
+
+func (f *mediaFake) CallJSON(_ context.Context, target, _, method string, _ any, response any, _ time.Duration) error {
+	f.method, f.target = method, target
+	return json.Unmarshal([]byte(f.replies[target+"/"+method]), response)
+}
+
+func TestMediaSelectsPlayingOverPausedAndRoutesToggle(t *testing.T) {
+	f := &mediaFake{replies: map[string]string{
+		"/ListInterfaces": `{"interfaces":[{"appId":"a","grpcService":"capsulad.contracts.media.v1.MediaPlayerService","available":true},{"appId":"b","grpcService":"capsulad.contracts.media.v1.MediaPlayerService","available":true}]}`,
+		"a/ListPlayers":   `{"players":[{"playerId":"p1","playbackState":"PLAYBACK_PAUSED"}]}`,
+		"b/ListPlayers":   `{"players":[{"playerId":"p2","playbackState":"PLAYBACK_PLAYING","title":"Song"}]}`,
+		"b/Pause":         `{"accepted":true}`,
+	}}
+	p, err := selectMediaPlayer(context.Background(), f)
+	if err != nil || p == nil || p.appID != "b" {
+		t.Fatalf("player=%+v error=%v", p, err)
+	}
+	data, err := p.command(context.Background(), f, "toggle")
+	if err != nil || f.target != "b" || f.method != "Pause" || data["playing"] != true {
+		t.Fatalf("result=%v target=%s method=%s error=%v", data, f.target, f.method, err)
+	}
+}
+
+func TestMediaRejectsUnsupportedAndRefusedCommands(t *testing.T) {
+	f := &mediaFake{replies: map[string]string{"a/Play": `{"accepted":false,"detail":"unavailable"}`}}
+	p := &selectedPlayer{appID: "a", mediaPlayer: mediaPlayer{PlayerID: "p"}}
+	if _, err := p.command(context.Background(), f, "stop"); err == nil {
+		t.Fatal("stop accepted")
+	}
+	if _, err := p.command(context.Background(), f, "play"); err == nil {
+		t.Fatal("refusal accepted")
+	}
+}
+
+func TestServerPlayerStopRetainsPlaybackUntilFinished(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cur := &serverPlayback{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	p := &serverPlayer{current: cur}
+	p.wg.Add(1)
+	if _, ok, err := p.control("pause"); !ok || err != nil {
+		t.Fatalf("pause: %v %v", ok, err)
+	}
+	if data, ok := p.status(); !ok || data["playing"] != false {
+		t.Fatalf("status: %v %v", data, ok)
+	}
+	if _, ok, err := p.control("stop"); !ok || err != nil {
+		t.Fatalf("stop: %v %v", ok, err)
+	}
+	if ctx.Err() == nil || p.current != cur {
+		t.Fatal("stop must cancel but retain the stream until cleanup")
+	}
+	if _, ok := p.status(); ok {
+		t.Fatal("canceled playback reported active")
+	}
+	p.finish(cur)
+	p.stop()
+}
+
+func TestServerMediaRejectsMissingSelectionsAndStoppedSession(t *testing.T) {
+	s := &session{ctx: context.Background()}
+	for _, action := range []string{"media.play_url", "media.play_search"} {
+		if _, err := s.executeCommand(context.Background(), nil, &protocol.Command{Action: action}, 0); err == nil {
+			t.Fatalf("%s accepted missing argument", action)
+		}
+	}
+	s.media.stop()
+	if _, err := s.startServerMedia(context.Background(), "q", "song"); err == nil {
+		t.Fatal("stopped session accepted playback")
+	}
+}
+
+func TestSessionRetainsDialSnapshot(t *testing.T) {
+	cfg := config.Config{ServerURL: "wss://one.example/v1/stream", Token: "original"}
+	s := newSession(&Assistant{}, nil, cfg)
+	cfg.ServerURL, cfg.Token = "wss://two.example/v1/stream", "changed"
+	if s.dialConfig.ServerURL != "wss://one.example/v1/stream" || s.dialConfig.Token != "original" {
+		t.Fatalf("dial snapshot changed: %+v", s.dialConfig)
+	}
+}
+
+func TestServerMediaReplacementCanceledDuringShutdown(t *testing.T) {
+	s := &session{ctx: context.Background(), a: &Assistant{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	previous := &serverPlayback{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	s.media.current = previous
+	s.media.wg.Add(1)
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.startServerMedia(context.Background(), "invalid", "value")
+		result <- err
+	}()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("replacement did not cancel previous playback")
+	}
+	stopped := make(chan struct{})
+	go func() { s.media.stop(); close(stopped) }()
+	s.media.finish(previous)
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("canceled replacement succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement did not complete")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown leaked a startup")
+	}
+}

@@ -1,6 +1,6 @@
 id = "org.capsulad.dumbassistant"
 name = "Dumb Assistant"
-version = "0.2.0"
+version = "0.3.0"
 description = "Optional first-party assistant that listens to real microphone PCM, waits for speech to end, and answers with a packaged WAV after a configurable delay."
 background = false
 start_on_boot = false

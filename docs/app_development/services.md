@@ -39,7 +39,7 @@ controlling the speaker's physical level. It is not a manifest permission; see
 | `PresentationService` | full, app identity required |
 | `AudioService` | full for streams and state reads; `SetMasterVolume` administrator or the installed AirPlay 2 receiver's authenticated READY run; `SetMicrophoneMuted` administrator only |
 | `InputService` | own selected touch capture only |
-| `AssistantService` | `ListWakewordModels`, `BeginConversation`; wakeword sample/training RPCs administrator only |
+| `AssistantService` | `ListWakewordModels`, `BeginConversation`; `ControlSpeaker` requires an explicitly granted live assistant conversation; wakeword sample/training RPCs administrator only |
 | `ApplicationService` | `ListApplications`, `ListRuntimes`, `GetBinaryProvenance`, own runs; `Launch`/`Stop`/`InstallApplication`/`UninstallApplication` administrator only |
 | `ApplicationConfigurationService` | `Describe` public; `Get`/`Update`/`TriggerAction` own app |
 | `AppInterfaceService` | full |
@@ -253,11 +253,24 @@ Details, including the five panel keys and gesture names, are in
 |---|---|---|---|
 | `ListWakewordModels` | unary | any local caller | Installed wakeword models. |
 | `BeginConversation` | unary request → server stream `ConversationEvent` | any local caller | Marks a conversation lifetime for audio ducking. |
+| `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. |
 | `RecordWakewordSample` | unary | administrator | Record a training take. |
 | `ListWakewordSamples` | unary | administrator | List takes. |
 | `DeleteWakewordSample` | unary | administrator | Delete a take. |
 | `TrainWakewordClassifier` | server stream `TrainWakewordEvent` | administrator | On-device training with quality gates, for a new word or one existing word in place. |
 | `DeleteWakewordClassifier` | unary | administrator | Remove one trained word's artifact and settings entry. Recordings are kept. |
+
+`BeginConversation` normally remains a ducking marker only. To request speaker control, send
+`{"activationId":"…","speakerControl":true}` before capture and keep its stream open.
+The activation must be framework-issued, unexpired, delivered to this live run, and its
+speaker grant is consumed once independently of the pre-roll grant. `ControlSpeaker` takes
+`{"conversationId":"…","setVolume":0.5}`, `{"conversationId":"…","adjustVolume":-0.1}`,
+or `{"conversationId":"…","muted":true}` (one command only). Set accepts finite [0,1];
+adjust accepts finite [-1,1] and clamps the result to [0,1]. The response is `AudioState`.
+Mute sets master volume to zero; unmute restores the last nonzero volume only while no other
+master-volume write has superseded the mute. A zero master level means muted. The run, peer,
+conversation lifetime and current selected/bound routing are checked at commit. Commands
+cannot control the microphone or Bluetooth pairing.
 
 `WakewordModelInfo` = `{model_id, display_name, language, engine_id, available, metrics[],
 threshold, enabled, app_id, detail}`. `metrics` is the gate certificate recorded when that model was

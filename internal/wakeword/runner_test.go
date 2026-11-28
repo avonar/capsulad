@@ -3,6 +3,7 @@ package wakeword
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -53,6 +54,262 @@ func newTestManager(t *testing.T, available bool) *Manager {
 func frameWithSamples(n int) audio.Frame {
 	pcm := make([]byte, n*2)
 	return audio.Frame{PCM: pcm, RateHz: 16000, ProcessingTap: audio.CaptureProcessingTap}
+}
+
+// A confirmed false hit owns exactly the detector's contiguous processed
+// context; failed saves and replays cannot consume or duplicate it.
+func TestFalseDetectionContextAndReplay(t *testing.T) {
+	m := newTestManager(t, true)
+	engine := &scriptedEngine{scores: make([]float64, 30)}
+	engine.scores[28], engine.scores[29] = 0.9, 0.9
+	r := NewRunner(m, engine, "test.word", RunnerOptions{Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap})
+	for hop := range 30 {
+		f := frameWithSamples(1280)
+		for i := range 1280 {
+			binary.LittleEndian.PutUint16(f.PCM[i*2:], uint16(hop))
+		}
+		r.HandleFrame(f)
+	}
+	hits := m.RecentDetections(20)
+	if len(hits) != 1 {
+		t.Fatalf("hits = %d", len(hits))
+	}
+	id := hits[0].ID
+	if err := m.SaveFalseDetection(id, func(Detection, []int16) error { return errors.New("disk failure") }); err == nil {
+		t.Fatal("failed save accepted")
+	}
+	err := m.SaveFalseDetection(id, func(d Detection, pcm []int16) error {
+		if d.ModelID != "test.word" || len(pcm) != 37120 || pcm[0] != 1 || pcm[len(pcm)-1] != 29 {
+			t.Fatalf("wrong detector context: model=%s length=%d", d.ModelID, len(pcm))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SaveFalseDetection(id, func(Detection, []int16) error { t.Fatal("replay saved"); return nil }); err == nil {
+		t.Fatal("replay accepted")
+	}
+}
+
+func TestFalseDetectionSaveDoesNotBlockCaptureOrMute(t *testing.T) {
+	m := newTestManager(t, true)
+	if _, ok := m.trigger("wakeword", "test.word", make([]int16, 37120)); !ok {
+		t.Fatal("detection rejected")
+	}
+	id := m.RecentDetections(20)[0].ID
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- m.SaveFalseDetection(id, func(Detection, []int16) error {
+			close(entered)
+			<-release
+			return errors.New("disk failure")
+		})
+	}()
+	<-entered
+
+	// A stalled disk write must not hold the manager lock. Include a frame,
+	// mute transitions and a duplicate save in the same barrier.
+	done := make(chan error, 1)
+	go func() {
+		r := NewRunner(m, &scriptedEngine{}, "test.word", RunnerOptions{ProcessingTap: audio.CaptureProcessingTap})
+		r.HandleFrame(frameWithSamples(1280))
+		m.SetMuted(true)
+		m.SetMuted(false)
+		if _, ok := m.trigger("wakeword", "test.word", make([]int16, 37120)); !ok {
+			done <- errors.New("second detection rejected")
+			return
+		}
+		other := m.RecentDetections(20)[0].ID
+		if err := m.SaveFalseDetection(other, func(Detection, []int16) error { return nil }); err != nil {
+			done <- err
+			return
+		}
+		done <- m.SaveFalseDetection(id, func(Detection, []int16) error {
+			return errors.New("duplicate callback invoked")
+		})
+	}()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "detection save is already in progress" {
+			close(release)
+			t.Fatalf("duplicate save: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("capture or mute blocked by save")
+	}
+	close(release)
+	if err := <-result; err == nil {
+		t.Fatal("disk failure was lost")
+	}
+	if err := m.SaveFalseDetection(id, func(Detection, []int16) error { return nil }); err != nil {
+		t.Fatalf("retry after failed save: %v", err)
+	}
+}
+
+func TestFalseDetectionFailedSaveDoesNotRestoreRemovedOrExpiredAudio(t *testing.T) {
+	for _, disposition := range []string{"dismissed", "evicted", "expired"} {
+		t.Run(disposition, func(t *testing.T) {
+			m := newTestManager(t, true)
+			if _, ok := m.trigger("wakeword", "test.word", make([]int16, 37120)); !ok {
+				t.Fatal("detection rejected")
+			}
+			id := m.RecentDetections(20)[0].ID
+			entered, release := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				result <- m.SaveFalseDetection(id, func(Detection, []int16) error {
+					close(entered)
+					<-release
+					return errors.New("disk failure")
+				})
+			}()
+			<-entered
+			switch disposition {
+			case "dismissed":
+				if !m.DismissDetection(id) {
+					t.Fatal("dismiss failed")
+				}
+			case "evicted":
+				for range recentDetectionLimit {
+					if _, ok := m.trigger("wakeword", "test.word", nil); !ok {
+						t.Fatal("detection rejected")
+					}
+				}
+			case "expired":
+				m.mu.Lock()
+				m.recent[0].audio = nil // The expiry timer releases retained PCM.
+				m.mu.Unlock()
+			}
+			close(release)
+			if err := <-result; err == nil {
+				t.Fatal("disk failure was lost")
+			}
+			if err := m.SaveFalseDetection(id, func(Detection, []int16) error { return nil }); err == nil {
+				t.Fatal("removed or expired audio was restored")
+			}
+		})
+	}
+}
+
+func TestFalseDetectionContextContainsOnlyPostMuteAudio(t *testing.T) {
+	m := newTestManager(t, true)
+	engine := &scriptedEngine{scores: make([]float64, 59)}
+	engine.scores[57], engine.scores[58] = 0.9, 0.9
+	r := NewRunner(m, engine, "test.word", RunnerOptions{Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap})
+	for range 30 {
+		r.HandleFrame(frameWithSamples(1280))
+	}
+	m.SetMuted(true)
+	m.SetMuted(false)
+	for range 29 {
+		f := frameWithSamples(1280)
+		for i := range 1280 {
+			binary.LittleEndian.PutUint16(f.PCM[i*2:], 7)
+		}
+		r.HandleFrame(f)
+	}
+	hits := m.RecentDetections(20)
+	if len(hits) != 1 {
+		t.Fatalf("hits = %d", len(hits))
+	}
+	if err := m.SaveFalseDetection(hits[0].ID, func(_ Detection, pcm []int16) error {
+		for i, sample := range pcm {
+			if sample != 7 {
+				t.Fatalf("sample %d leaked pre-mute audio: %d", i, sample)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDetectorTriggerRejectsStaleStreamGeneration(t *testing.T) {
+	for _, transition := range []string{"mute", "enabled"} {
+		t.Run(transition, func(t *testing.T) {
+			m := newTestManager(t, true)
+			generation := m.currentMuteGeneration()
+			if transition == "mute" {
+				m.SetMuted(true)
+				m.SetMuted(false)
+			} else {
+				m.SetEnabled(false)
+				m.SetEnabled(true)
+			}
+			if _, ok := m.triggerWithGeneration("wakeword", "test.word", make([]int16, 37120), &generation); ok {
+				t.Fatal("stale detector result accepted")
+			}
+			if len(m.RecentDetections(20)) != 0 {
+				t.Fatal("stale detector result recorded")
+			}
+		})
+	}
+}
+
+func TestFalseDetectionRefusesIncompleteContext(t *testing.T) {
+	m := newTestManager(t, true)
+	r := NewRunner(m, &scriptedEngine{scores: []float64{0.9, 0.9, 0.9}}, "test.word", RunnerOptions{Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap})
+	r.HandleFrame(frameWithSamples(1280))
+	f := frameWithSamples(1280)
+	f.Discontinuity = true
+	r.HandleFrame(f)
+	r.HandleFrame(frameWithSamples(1280))
+	hits := m.RecentDetections(20)
+	if len(hits) != 1 {
+		t.Fatalf("hits = %d", len(hits))
+	}
+	if err := m.SaveFalseDetection(hits[0].ID, func(Detection, []int16) error { t.Fatal("incomplete save"); return nil }); err == nil {
+		t.Fatal("incomplete context accepted")
+	}
+}
+
+func TestFalseDetectionMuteBetweenFramesResetsContext(t *testing.T) {
+	m := newTestManager(t, true)
+	engine := &scriptedEngine{scores: make([]float64, 32)}
+	engine.scores[30], engine.scores[31] = 0.9, 0.9
+	r := NewRunner(m, engine, "test.word", RunnerOptions{Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap})
+	for range 30 {
+		r.HandleFrame(frameWithSamples(1280))
+	}
+	m.SetMuted(true)
+	m.SetMuted(false)
+	for range 2 {
+		r.HandleFrame(frameWithSamples(1280))
+	}
+	hits := m.RecentDetections(20)
+	if len(hits) != 1 {
+		t.Fatalf("hits = %d", len(hits))
+	}
+	if err := m.SaveFalseDetection(hits[0].ID, func(Detection, []int16) error { t.Fatal("saved across mute"); return nil }); err == nil {
+		t.Fatal("context spanning mute accepted")
+	}
+}
+
+func TestFalseDetectionRejectsExpiredAndManual(t *testing.T) {
+	m := newTestManager(t, true)
+	if _, ok := m.Trigger("touch", ""); !ok {
+		t.Fatal("manual activation rejected")
+	}
+	if len(m.RecentDetections(20)) != 0 {
+		t.Fatal("manual activation entered history")
+	}
+	if _, ok := m.trigger("wakeword", "test.word", make([]int16, 37120)); !ok {
+		t.Fatal("detection rejected")
+	}
+	id := m.RecentDetections(20)[0].ID
+	m.mu.Lock()
+	m.recent[0].TimeNS = m.clock.NowNS() - uint64(3*time.Minute)
+	m.mu.Unlock()
+	if err := m.SaveFalseDetection(id, func(Detection, []int16) error { t.Fatal("expired audio saved"); return nil }); err == nil {
+		t.Fatal("expired audio accepted")
+	}
+	if err := m.SaveFalseDetection("missing", func(Detection, []int16) error { t.Fatal("missing audio saved"); return nil }); err == nil {
+		t.Fatal("unknown id accepted")
+	}
 }
 
 func TestRunnerFiresAfterTwoWindowsAndRespectsCooldown(t *testing.T) {

@@ -731,12 +731,12 @@ func (s *Server) opFalseDetection(c opSink, reqID uint64, cmd *webv1.FalseDetect
 		c.sendError(reqID, errInvalid, "detection id is required")
 		return
 	}
-	if s.Wakeword == nil {
-		c.sendError(reqID, errInternal, "wakeword history is unavailable")
+	if s.SaveFalseDetection == nil {
+		c.sendError(reqID, errInternal, "false-detection saving is unavailable")
 		return
 	}
-	if !s.Wakeword.DismissDetection(id) {
-		c.sendError(reqID, errNotFound, "detection not found")
+	if err := s.SaveFalseDetection(id); err != nil {
+		c.sendError(reqID, errNotFound, err.Error())
 		return
 	}
 	c.sendResult(reqID, &webv1.Result{Value: &webv1.Result_Deleted{Deleted: &webv1.Empty{}}})

@@ -21,7 +21,7 @@ import (
 
 // appVersion is advertised in Hello and shown in logs. It is not a protocol
 // version: the link speaks cadence.v2's protocol 2.
-const appVersion = "0.1.0"
+const appVersion = "0.2.0"
 
 // deviceService is the framework's app-readable identity service.
 const deviceService = "capsulad.framework.v1.DeviceService"

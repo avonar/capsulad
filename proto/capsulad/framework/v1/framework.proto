@@ -259,6 +259,7 @@ service RoutingService {
   rpc GetRouting(GetRoutingRequest) returns (RoutingState);
   rpc WatchRouting(WatchRoutingRequest) returns (stream RoutingState);
   rpc Capture(CaptureRequest) returns (stream CaptureEvent);
+  rpc CaptureQuiet(CaptureRequest) returns (stream CaptureEvent);
   rpc ReleaseCapture(ReleaseCaptureRequest) returns (ReleaseCaptureResponse);
   rpc ForceRelease(ForceReleaseRequest) returns (ForceReleaseResponse);
 }
@@ -323,6 +324,7 @@ message ForceReleaseResponse { bool released = 1; }
 
 service PresentationService {
   rpc Open(stream PresentationRequest) returns (stream PresentationEvent);
+  rpc OpenCaptureOnly(stream PresentationRequest) returns (stream PresentationEvent);
   rpc ListPresets(ListPresentationPresetsRequest)
       returns (ListPresentationPresetsResponse);
 }
@@ -435,6 +437,7 @@ message PresentationEvent {
 service AudioService {
   rpc ListEndpoints(ListAudioEndpointsRequest) returns (ListAudioEndpointsResponse);
   rpc Capture(CaptureAudioRequest) returns (stream CaptureAudioEvent);
+  rpc CaptureDefaultAssistant(CaptureAudioRequest) returns (stream CaptureAudioEvent);
   // First request MUST be `open`. Closing request side ends playback after
   // already queued data drains or according to the backend's drain policy.
   rpc Playback(stream PlaybackRequest) returns (stream PlaybackEvent);
@@ -611,6 +614,8 @@ service AssistantService {
   // Optional lifetime marker for automatic audio ducking; NOT a priority API.
   rpc BeginConversation(BeginConversationRequest)
       returns (stream ConversationEvent);
+  // Limited speaker controls for an explicitly granted live conversation.
+  rpc ControlSpeaker(ControlSpeakerRequest) returns (AudioState);
   // Keyword training workflow: the device records takes, trains the embedding
   // classifier on-device, and installs it only when every quality gate passes.
   // No audio or feature data leaves the unit. The browser only supplies the
@@ -788,7 +793,20 @@ message AssistantActivation {
   string app_id = 7;
 }
 message AssistantInputReleased { string activation_id = 1; }
-message BeginConversationRequest { string activation_id = 1; }
+message BeginConversationRequest {
+  string activation_id = 1;
+  // Consume the activation's one-shot speaker-control grant. Start this
+  // conversation before opening capture; the capture grant remains separate.
+  bool speaker_control = 2;
+}
+message ControlSpeakerRequest {
+  string conversation_id = 1;
+  oneof command {
+    float set_volume = 2;
+    float adjust_volume = 3;
+    bool muted = 4;
+  }
+}
 message ConversationStarted { string conversation_id = 1; }
 message ConversationNotice {
   string code = 1;

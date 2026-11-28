@@ -17,15 +17,16 @@ import (
 
 // Manifest setting keys, in one place.
 const (
-	KeyServerURL       = "server_url"
-	KeyToken           = "token"
-	KeyDeviceID        = "device_id"
-	KeyLanguage        = "language"
-	KeyLocation        = "location"
-	KeyTimezone        = "timezone"
-	KeyFollowUp        = "follow_up"
-	KeyFollowUpTimeout = "follow_up_timeout_ms"
-	KeyEarcons         = "earcons"
+	KeyServerURL           = "server_url"
+	KeyToken               = "token"
+	KeyDeviceID            = "device_id"
+	KeyLanguage            = "language"
+	KeyLocation            = "location"
+	KeyTimezone            = "timezone"
+	KeyFollowUp            = "follow_up"
+	KeyFollowUpTimeout     = "follow_up_timeout_ms"
+	KeyAnnouncementReplies = "announcement_replies"
+	KeyEarcons             = "earcons"
 )
 
 const (
@@ -41,15 +42,16 @@ const (
 
 // Config is the validated application configuration.
 type Config struct {
-	ServerURL       string
-	Token           string
-	DeviceID        string
-	Language        string
-	Location        string
-	Timezone        string
-	FollowUp        bool
-	FollowUpTimeout time.Duration
-	Earcons         bool
+	ServerURL           string
+	Token               string
+	DeviceID            string
+	Language            string
+	Location            string
+	Timezone            string
+	FollowUp            bool
+	FollowUpTimeout     time.Duration
+	AnnouncementReplies bool
+	Earcons             bool
 }
 
 // Default returns the manifest defaults for a fresh installation.
@@ -160,6 +162,13 @@ func Apply(current Config, changed *capsulad.SettingsChanged) (Config, []string)
 				continue
 			}
 			next.FollowUpTimeout = time.Duration(value) * time.Millisecond
+		case KeyAnnouncementReplies:
+			value, ok := jsonBool(setting.ValueJSON)
+			if !ok {
+				rejected = append(rejected, KeyAnnouncementReplies+": expected true or false")
+				continue
+			}
+			next.AnnouncementReplies = value
 		case KeyEarcons:
 			value, ok := jsonBool(setting.ValueJSON)
 			if !ok {

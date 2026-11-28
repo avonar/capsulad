@@ -1269,6 +1269,14 @@ func (v *ringView) writeFrame() error {
 	listenLevel := v.listenLevel
 	delayAt := v.delayAt
 	fade := v.fade
+	if mode == ringListening {
+		v.mu.Unlock()
+		return v.pres.Effect("system.ring.assistant.listening", map[string]any{"level": level})
+	}
+	if transitionProgress(now, delayAt, fade) >= 1 {
+		v.mu.Unlock()
+		return v.pres.Effect("system.ring.assistant.thinking", nil)
+	}
 
 	switch mode {
 	case ringDelay:

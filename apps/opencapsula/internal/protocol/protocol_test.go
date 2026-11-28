@@ -134,3 +134,23 @@ func TestAudioFormatValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteMessages(t *testing.T) {
+	for _, wire := range []string{
+		`{"type":"remote_turn","turn_id":"remote"}`,
+		`{"type":"announce","turn_id":"notice","announce":{"listen":true}}`,
+	} {
+		m, err := Decode([]byte(wire))
+		if err != nil || m.TurnID == "" {
+			t.Fatalf("decode %s: %+v, %v", wire, m, err)
+		}
+	}
+	for _, wire := range []string{
+		`{"type":"remote_turn"}`,
+		`{"type":"announce","turn_id":"notice"}`,
+	} {
+		if _, err := Decode([]byte(wire)); err == nil {
+			t.Fatalf("accepted %s", wire)
+		}
+	}
+}

@@ -330,7 +330,7 @@ func (d *Daemon) showStartupRing() {
 		d.closeAppPresentation(routing.SystemAppID, "", pres)
 		return
 	}
-	cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, pres.ID, routing.TouchNone)
+	cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, pres.ID, routing.TouchNone, false)
 	if err != nil {
 		d.logs.Warnf("daemon", "", "startup ring capture: %v", err)
 		_ = d.updateAppPresentation(routing.SystemAppID, "", pres, presentations.Blank())
@@ -545,7 +545,7 @@ func (d *Daemon) showVolumeOSD(pct int) {
 			d.osdPres, _ = d.openAppPresentation(routing.SystemAppID, "", segmentID)
 		}
 		if d.osdPres != nil && d.updateAppPresentation(routing.SystemAppID, "", d.osdPres, presentations.SegmentFrame(volumeCells(pct), false)) == nil && d.osdCapture == "" {
-			if cap, err := d.acquireAppCapture(routing.SystemAppID, "", segmentID, d.osdPres.ID, routing.TouchNone); err == nil {
+			if cap, err := d.acquireAppCapture(routing.SystemAppID, "", segmentID, d.osdPres.ID, routing.TouchNone, false); err == nil {
 				d.osdCapture = cap.ID
 			}
 		}
@@ -630,6 +630,19 @@ func (d *Daemon) beginVolumeMicAdmission() {
 	d.osdMu.Lock()
 	d.osdMicAdmissions++
 	d.closeVolumeRingOSD()
+	// Quiet captures must never cover the selected ring/display baseline while
+	// a microphone capture is starting. Release them before indicator
+	// validation runs, using only non-blocking router snapshots.
+	for _, info := range d.resources {
+		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+			continue
+		}
+		for _, c := range d.router.ActiveCaptures(info.ResourceId) {
+			if c.Quiet {
+				d.router.Release(c.ID, c.AppID, c.RunID)
+			}
+		}
+	}
 	d.osdMu.Unlock()
 }
 

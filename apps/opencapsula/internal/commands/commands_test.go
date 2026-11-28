@@ -8,7 +8,8 @@ import (
 
 func TestCapabilitiesAreTheImplementedActions(t *testing.T) {
 	want := []string{
-		"volume.get", "media.control", "media.status", "conversation.end",
+		"volume.get", "volume.set", "volume.adjust", "volume.mute", "media.control", "media.status", "media.play_url", "media.play_search", "conversation.end",
+		"light.night", "ring.set", "ring.reset", "display.show", "display.reset", "sensors.get",
 	}
 	if len(Capabilities) != len(want) {
 		t.Fatalf("capabilities = %v", Capabilities)
@@ -31,6 +32,17 @@ func TestVolumePercent(t *testing.T) {
 	for _, tc := range cases {
 		if got := VolumePercent(tc.master); got != tc.want {
 			t.Errorf("VolumePercent(%v) = %d, want %d", tc.master, got, tc.want)
+		}
+	}
+}
+
+func TestVolumeDataUsesOutputZeroAsMute(t *testing.T) {
+	for _, tc := range []struct {
+		volume float32
+		muted  bool
+	}{{0, true}, {0.5, false}} {
+		if got := VolumeData(capsulad.AudioState{MasterVolume: tc.volume})["muted"]; got != tc.muted {
+			t.Fatalf("volume %v muted=%v, want %v", tc.volume, got, tc.muted)
 		}
 	}
 }

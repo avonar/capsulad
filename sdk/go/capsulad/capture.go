@@ -39,6 +39,18 @@ type Capture struct {
 // display/ring/assistant captures and explicit for touch captures.
 func (c *Client) OpenCapture(ctx context.Context, resourceID, presentationID string,
 	mode CaptureMode) (*Capture, error) {
+	return c.openCapture(ctx, resourceID, presentationID, mode, "Capture")
+}
+
+// OpenQuietCapture acquires an opt-in quiet display/ring capture. It has lower
+// routing priority than an ordinary capture and may be granted unselected or
+// declined while a microphone capture or its admission is active.
+func (c *Client) OpenQuietCapture(ctx context.Context, resourceID, presentationID string) (*Capture, error) {
+	return c.openCapture(ctx, resourceID, presentationID, CaptureModeUnspecified, "CaptureQuiet")
+}
+
+func (c *Client) openCapture(ctx context.Context, resourceID, presentationID string,
+	mode CaptureMode, method string) (*Capture, error) {
 	ctx = orBackground(ctx)
 	request := struct {
 		ResourceID     string      `json:"resourceId,omitempty"`
@@ -46,7 +58,7 @@ func (c *Client) OpenCapture(ctx context.Context, resourceID, presentationID str
 		TouchMode      CaptureMode `json:"touchMode,omitempty"`
 	}{ResourceID: resourceID, PresentationID: presentationID, TouchMode: mode}
 
-	call, err := c.startCall(ctx, "", routingService, "Capture", callKindServerStream, 0)
+	call, err := c.startCall(ctx, "", routingService, method, callKindServerStream, 0)
 	if err != nil {
 		return nil, err
 	}

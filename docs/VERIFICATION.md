@@ -25,7 +25,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 
 | Area | Strongest evidence | Current limit | Authoritative detail |
 |---|---|---|---|
-| Platform, sandbox, boot | Device: probe, boot, health gate and in-place upgrade | Power-cycle and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#sandbox-constraints), [HARDWARE.md](HARDWARE.md#boot-service) |
+| Platform, sandbox, boot | Device: previous stock hook; host: canonical service, dispatcher and deploy fixtures | New stock cold boot, vendor handback and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#boot-service) |
 | Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
@@ -52,8 +52,9 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 
 ### Platform, sandbox and boot
 
-- The daemon starts from the single boot hook `/etc/init.d/S99btctl.sh`, including after `/data`
-  overlay setup; the hook's health gate returns 0.
+- The previous stock build started from `/etc/init.d/S99btctl.sh`, including after `/data`
+  overlay setup; its health gate returned 0. The replacement `S99capsulad.sh`/`S99sysmon.sh`
+  path has not been cold-booted on the unit.
 - In-place upgrade replaces the daemon by rename, restarts through the boot service and passes the
   health gate. A replaced binary exists only as a transient `.prev` during that window: it restores
   the same bytes if the restart or gate fails and is deleted once the deployment is accepted.
@@ -277,6 +278,27 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Browser proof (host simulator, signed-in embedded Settings): restart modal Cancel issued 0 POSTs;
   Confirm transmitted an authenticated POST and displayed the daemon's unmanaged-install rejection
   (HTTP 400). No actual device restart was exercised.
+- A signed-in browser against the rebuilt simulator showed **Official apps** inside **Install an app**,
+  left file and URL installation accessible, and reported the simulator as unsupported. The
+  **Core update** card loaded idle status; an explicit check showed the managed-board refusal
+  (HTTP 400). Successful catalog install and version/digest/health rejection paths use controlled
+  host fixtures, not a GitHub update applied to a speaker.
+- Stock installer and bundle fixtures exercised the paired `S99capsulad.sh` service and
+  `S99sysmon.sh` dispatcher, the vendor `S99btctl.sh` left in place, and refusal of legacy layouts.
+  Extraction of the SHA-256-pinned Capsule-14 44.90 OTA confirmed the pre-overlay boot list and
+  vendor script order. This is host and image evidence, not a new cold-boot or watchdog test.
+- The same stock image yielded the optional assistant ring tables. All 100 mapped `listening.json`
+  frames have a channel at or above 254 before brightness scaling. Host render tests cover
+  channel mapping, phase and fallback; they do not establish gamma or emitted light.
+- Focused host race tests cover false-detection context and mute/enable generation, explicit
+  save and replay refusal, per-model retraining input, and activation-scoped speaker commands.
+  OpenCapsula has host regressions for ordered alarm snapshots, reconnect and same-origin alarm
+  media, temporary output ownership, and opt-in announcement reply correlation and revocation.
+  The native application dependency check excludes a separate HTTP, TLS or gRPC stack. A live
+  OpenCapsule session and acoustic wakeword false-alarm rates remain unverified.
+- `TestDumbAssistantTalkReleaseEndsTurn` timed out waiting for ring capture in the changed tree
+  and at the same assertion on pristine `ee373d9` with the matching macOS host runtime. This
+  pre-existing host failure does not establish either success or regression for the hold gesture.
 - The native SDK's transport, HTTP, remote gRPC, stream, UDP, listener, mDNS and primitive paths
   are covered on the host, including TLS verification against an embedded test CA and loopback
   sockets. Device DNS, trust-store contents and LAN reachability are unverified.
@@ -340,13 +362,13 @@ device, acoustic or optical gate.
 3. **Watchdog behavior on the unit.** `kill -STOP` the daemon and confirm the board resets about
    19–21 s later with `dw_wdt: keepalive missed, machine will reset`; with a throwaway build that
    wedges the output loop, confirm the health gate causes a reset after `no core progress for 10s`;
-   confirm `S99btctl.sh stop` keeps the board up inside the 5 min feeder window and `start`
+   confirm `S99capsulad.sh stop` keeps the board up inside the 5 min feeder window and `start`
    reclaims the timer without `EBUSY`; and confirm `disable` returns `/dev/watchdog` to the vendor
    chain. Record the driver-reported timeout and re-check the profile's `nowayout` facts while
    there.
-4. **Power cycle and boot fallback.** Exercise a cold power cycle with the single boot hook,
-   including `disable`/`enable`, the vendor fallback, recovery from an overlay wipe, and the
-   per-application boot preference. Decide the boundary for vendor helpers that keep running
+4. **Power cycle and boot fallback.** Exercise a cold power cycle with the canonical service and
+   dispatcher, `disable`/`enable`, vendor handback, overlay-wipe recovery, an official core update,
+   and the per-application boot preference. Decide the boundary for vendor helpers that keep running
    (`okcall`, `stereoctl`, `telemetryd`, `snapclient`).
 5. **Bluetooth A2DP and AVRCP.** Confirm the conformant four-octet SBC SEP is accepted; listen to
    the native path under real jitter; verify the first incoming connection after BlueZ autopowers

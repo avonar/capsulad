@@ -16,6 +16,12 @@ What runs where:
 | Install a package | device or simulator | `capsulad-cli app install` |
 | Launch, supervise, restart | device or simulator | `capsulad` |
 
+The Web UI's **Install an app** dialog also lists compatible official GitHub
+releases. It checks the selected version and verifies the downloaded archive
+before installation. Stop a running app first (and deselect a borrowed provider
+if needed); updates preserve app settings and do not start the app automatically.
+Uploaded archives and administrator-supplied URLs remain independent options.
+
 ## Artifact format
 
 A package is a gzip-compressed POSIX (PAX) tar whose root contains `manifest.toml`. Entries are
@@ -82,7 +88,8 @@ capsulad-cli app package ./my-app -out build/apps/my-app.tar.gz
 `make deploy-bundle` requires every app directory under `build/apps/` to have a matching
 `<id>-*.tar.gz`; otherwise it fails and tells you which build target to run. The default bundle
 contains `capsulad`, `capsulad-cli`, `lib/` (the native runtime plus headers), `apps/*.tar.gz`
-and `boot/S99btctl.sh`; `BUNDLE_CLI=0` writes the same layout without `capsulad-cli`.
+and, on stock, `boot/S99capsulad.sh` and `boot/S99sysmon.sh`; `BUNDLE_CLI=0`
+writes the same layout without `capsulad-cli`. Alpine carries `boot/capsulad` instead.
 
 ### Cross builds
 
@@ -118,8 +125,8 @@ startup, and a glibc binary fails to load on Alpine.
 ## Install, update and remove
 
 ```sh
-capsulad-cli -data-dir /data/capsdemo app install PATH
-capsulad-cli -data-dir /data/capsdemo app remove ID
+capsulad-cli -data-dir /data/capsulad app install PATH
+capsulad-cli -data-dir /data/capsulad app remove ID
 ```
 
 `PATH` is a `.tar.gz` or, for development convenience, an unpacked package directory. The same
@@ -190,7 +197,7 @@ A deployment bundle moves a whole stack onto an existing device. It is a directo
 | `capsulad-cli` | Optional CLI binary; the default bundle carries it and `BUNDLE_CLI=0` omits it. Installed as `<data-dir>/capsulad-cli`, mode `0755`, when present. |
 | `lib/` | Shared native runtime and headers. Replaces managed runtime files in `<data-dir>/lib`. |
 | `apps/*.tar.gz` | Application packages. Installed or atomically updated. Other names are reported and ignored. |
-| `boot/S99btctl.sh` | Boot hook. Installed only when bundled, and only when the daemon is restarted. |
+| `boot/S99capsulad.sh`, `boot/S99sysmon.sh` | Stock service and rcS dispatcher; both are required for a stock daemon bundle and installed only on restart. Alpine uses `boot/capsulad` instead. |
 
 Unknown top-level entries are reported and ignored. `._*` files from BSD tar are ignored.
 Symlinks anywhere in the bundle are rejected. The bundle itself is capped at 64 MiB per file,
@@ -217,13 +224,13 @@ including its pre-deploy free-space requirement. `<data-dir>` reclaims that spac
 separately installed CLI remains.
 
 ```sh
-capsulad-cli -data-dir /data/capsdemo deploy build/deploy-bundle.tar.gz
-capsulad-cli -data-dir /data/capsdemo deploy build/deploy-bundle -dry-run
+capsulad-cli -data-dir /data/capsulad deploy build/deploy-bundle.tar.gz
+capsulad-cli -data-dir /data/capsulad deploy build/deploy-bundle -dry-run
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-init-script PATH` | `/etc/init.d/S99btctl.sh` | Boot service invoked to stop and restart the daemon. |
+| `-init-script PATH` | `/etc/init.d/S99capsulad.sh` on stock | Boot service invoked to stop and restart the daemon; Alpine uses `/etc/init.d/capsulad`. |
 | `-restart auto\|always\|never` | `auto` | See below. |
 | `-dry-run` | off | Validate and print the plan; change nothing. |
 | `-staging DIR` | temporary directory | Parent of the staging tree (`capsulad-deploy-*`). Never inside the data directory; on the same filesystem only with room for the largest staged tree beside both reserves. |
@@ -241,16 +248,22 @@ Deployment order: every bundle entry is validated first; the data filesystem is 
 space the binary writes cannot free themselves; when a restart is scheduled the daemon is stopped
 through the boot service and its pid is verified gone (`-restart never` instead stops live runs of
 the apps the bundle replaces, if the daemon is reachable); packages are installed or updated and
-`lib/` is synced with nothing running; the boot hook is installed and a bundled CLI is installed
-or replaced (a CLI-free bundle leaves an installed CLI untouched); the daemon is
-replaced last; the daemon is restarted through the boot service; and `capsulad -health` must
-succeed within the timeout. A replaced binary is kept recoverable only until the health gate
-passes: as a sibling `<file>.prev` when the staged file is on the data filesystem, otherwise
-gzip-compressed in the staging tree after the target was removed, because `/data` cannot hold the
-old and new daemon at once. The boot hook is copied in place, never renamed (overlayfs refuses
-that). If a step fails after the stop, the previous binaries and hook are restored and the
-previous stack is restarted; a backup that cannot be restored keeps the staging tree, which is
-named in the error. There is no durable backup.
+`lib/` is synced with nothing running; on stock, the original vendor supervisor is preserved
+and the service and dispatcher are installed (the Bluetooth hook is left unchanged); a bundled
+CLI is installed or replaced; the daemon is replaced last; the daemon is restarted through the
+boot service; and `capsulad -health` must succeed within the timeout. A replaced binary is kept
+recoverable only until the health gate passes: as a sibling `<file>.prev` when the staged file
+is on the data filesystem, otherwise gzip-compressed in the staging tree after the target was
+removed, because `/data` cannot hold the old and new daemon at once. Boot files are copied in
+place, never renamed (overlayfs refuses that). If a step fails after the stop, the previous
+binaries and boot files are restored and the previous stack is restarted; a backup that cannot
+be restored keeps the staging tree, which is named in the error. These transaction backups are
+not durable; retain the device backup separately.
+
+Legacy installations under `/data/capsdemo` or `/data/local/capsulad` are refused before
+changes, not migrated. Follow the backed-up manual recovery procedure in the
+[installer guide](../../installer/README.md#cleanup-is-retire-only); never substitute an
+unknown original vendor script.
 
 `-dry-run` never executes bundle content. A real deployment runs `-version` on the bundle's own
 daemon file in place (raising its mode when needed) before installing it, and never executes it
@@ -260,14 +273,14 @@ under the operator's environment.
 
 | Path | Contents |
 |---|---|
-| `/data/capsdemo` | Data directory used by the stock-device boot hook. |
-| `/data/capsdemo/apps/<app-id>` | Installed package. |
-| `/data/capsdemo/app-settings/<app-id>/settings.json` | App settings and revision. |
-| `/data/capsdemo/assets` | Shared asset store. |
-| `/data/capsdemo/lib` | Native runtime (`libcapsulad`, `capsulad-native.json`, script hosts). |
-| `/data/capsdemo/run/hal.sock` | Framework Unix socket (host path). |
+| `/data/capsulad` | Data directory used by the stock-device boot service. Alpine uses `/var/lib/capsulad`. |
+| `/data/capsulad/apps/<app-id>` | Installed package. |
+| `/data/capsulad/app-settings/<app-id>/settings.json` | App settings and revision. |
+| `/data/capsulad/assets` | Shared asset store. |
+| `/data/capsulad/lib` | Native runtime (`libcapsulad`, `capsulad-native.json`, script hosts). |
+| `/data/capsulad/run/hal.sock` | Framework Unix socket (host path). |
 | `/run/capsulad/hal.sock` | The same socket inside an app's mount namespace. |
-| `/data/capsdemo/capsulad.log` | Active daemon log, capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total. |
+| `/data/capsulad/capsulad.log` | Active daemon log, capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total. |
 
 ## Simulator
 
@@ -320,12 +333,12 @@ stack is fully updated only after that restart.
 capsulad-cli app package ./my-app -out build/apps/my-app.tar.gz
 
 # 2. Install on the target and restart the daemon so the registry sees it.
-capsulad-cli -data-dir /data/capsdemo app install build/apps/my-app.tar.gz
+capsulad-cli -data-dir /data/capsulad app install build/apps/my-app.tar.gz
 
 # 3. Start and observe.
-capsulad-cli -data-dir /data/capsdemo app start org.example.myapp
-capsulad-cli -data-dir /data/capsdemo app runs org.example.myapp
-capsulad-cli -data-dir /data/capsdemo logs -app org.example.myapp -n 50
+capsulad-cli -data-dir /data/capsulad app start org.example.myapp
+capsulad-cli -data-dir /data/capsulad app runs org.example.myapp
+capsulad-cli -data-dir /data/capsulad logs -app org.example.myapp -n 50
 ```
 
 Limits to remember:

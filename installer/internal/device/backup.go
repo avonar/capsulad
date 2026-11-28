@@ -29,10 +29,9 @@ var StockBackupIncludes = []string{
 	"/etc/network",
 }
 
-// StockBackupExcludes are the generic paths that must not be captured:
-// lost+found is filesystem noise and /data/capsdemo is the Rockchip stock data
-// directory. BackupExcludes also removes the active platform's data directory.
-var StockBackupExcludes = []string{"/data/lost+found", "/data/capsdemo"}
+// StockBackupExcludes omits only filesystem noise. Legacy data roots must be
+// included in the backup because automatic migration is refused.
+var StockBackupExcludes = []string{"/data/lost+found"}
 
 // BackupSentinel is written to stderr only after tar exits successfully. It
 // is the transport-independent success signal: exec-out carries no exit status,
@@ -43,7 +42,7 @@ const BackupSentinel = "__CAPSULAD_BACKUP_OK__"
 // A reinstall on Amlogic stock must not capture the previous capsulad payload.
 func BackupExcludes(dataDir string) []string {
 	out := append([]string(nil), StockBackupExcludes...)
-	if dataDir != "" && dataDir != "/data/capsdemo" {
+	if dataDir != "" {
 		out = append(out, dataDir)
 	}
 	return out

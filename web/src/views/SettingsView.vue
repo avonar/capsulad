@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, react
 import { useI18n } from 'vue-i18n'
 import WifiSettings from '../components/WifiSettings.vue'
 import WakewordSettings from '../components/WakewordSettings.vue'
+import CoreUpdateSettings from '../components/CoreUpdateSettings.vue'
 import VolumeControl from '../components/VolumeControl.vue'
 import MicrophoneControl from '../components/MicrophoneControl.vue'
 import ModalDialog from '../components/ModalDialog.vue'
@@ -1036,6 +1037,8 @@ function jumpTo(id) {
         </div>
       </section>
     </template>
+
+    <CoreUpdateSettings />
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">

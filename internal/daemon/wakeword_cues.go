@@ -65,7 +65,7 @@ func (d *Daemon) beginRecordingIndicator() error {
 	if err := d.updateAppPresentation(routing.SystemAppID, "", d.recIndicator, presentations.RingEffect(recordPulsePreset, params)); err != nil {
 		return fmt.Errorf("draw recording indicator: %w", err)
 	}
-	cap, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, d.recIndicator.ID, routing.TouchNone)
+	cap, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, d.recIndicator.ID, routing.TouchNone, false)
 	if err != nil {
 		return fmt.Errorf("select recording indicator: %w", err)
 	}

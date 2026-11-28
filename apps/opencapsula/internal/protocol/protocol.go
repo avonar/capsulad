@@ -26,6 +26,9 @@ const (
 	TypeInterrupted   Type = "interrupted"
 	TypeTurnComplete  Type = "turn_complete"
 	TypeError         Type = "error"
+	TypeRemoteTurn    Type = "remote_turn"
+	TypeAnnounce      Type = "announce"
+	TypeAlarms        Type = "alarms"
 )
 
 // Encoding is a raw PCM encoding. The protocol only defines LINEAR16 for the
@@ -73,6 +76,7 @@ type Hello struct {
 	Language        string      `json:"language,omitempty"`
 	Location        string      `json:"location,omitempty"`
 	TimeZone        string      `json:"timezone,omitempty"`
+	Features        []string    `json:"features,omitempty"`
 	AgentVersion    string      `json:"agent_version,omitempty"`
 }
 
@@ -128,6 +132,71 @@ type Error struct {
 	Message string `json:"message"`
 }
 
+// Announce describes a server-originated spoken notification or question.
+type Announce struct {
+	Text   string `json:"text,omitempty"`
+	Listen bool   `json:"listen,omitempty"`
+}
+
+// Alarms replaces the complete list of upcoming rings.
+type Alarms struct {
+	Rings []AlarmRing `json:"rings"`
+}
+
+func (a *Alarms) UnmarshalJSON(data []byte) error {
+	var fields struct {
+		Rings json.RawMessage `json:"rings"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields.Rings == nil {
+		return fmt.Errorf("alarm snapshot is missing rings")
+	}
+	// A nil Go slice is serialized as null by upstream, meaning no rings.
+	return json.Unmarshal(fields.Rings, &a.Rings)
+}
+
+// AlarmRing is one occurrence; a repeating alarm can have multiple rings.
+type AlarmRing struct {
+	AlarmID string `json:"alarm_id"`
+	InMS    int64  `json:"in_ms"`
+	Label   string `json:"label,omitempty"`
+	Music   string `json:"music,omitempty"`
+	Volume  int    `json:"volume,omitempty"`
+}
+
+func (r *AlarmRing) UnmarshalJSON(data []byte) error {
+	type fields AlarmRing
+	decoded := struct {
+		*fields
+		InMS *int64 `json:"in_ms"`
+	}{fields: (*fields)(r)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.InMS == nil {
+		return fmt.Errorf("alarm ring requires an integer in_ms")
+	}
+	r.InMS = *decoded.InMS
+	return nil
+}
+
+func (a *Alarms) validate() error {
+	const horizonMS = 30 * 24 * 60 * 60 * 1000
+	if len(a.Rings) > 256 {
+		return fmt.Errorf("too many alarm rings")
+	}
+	for i, r := range a.Rings {
+		if len(r.AlarmID) == 0 || len(r.AlarmID) > 256 || len(r.Label) > 1024 ||
+			len(r.Music) > 1024 || r.InMS < -120_000 || r.InMS > horizonMS ||
+			r.Volume < 0 || r.Volume > 100 {
+			return fmt.Errorf("invalid alarm ring at index %d", i)
+		}
+	}
+	return nil
+}
+
 // Message is the envelope of every JSON text frame. Exactly one payload
 // matching Type is expected to be set.
 type Message struct {
@@ -141,6 +210,8 @@ type Message struct {
 	Command       *Command       `json:"command,omitempty"`
 	CommandResult *CommandResult `json:"command_result,omitempty"`
 	Error         *Error         `json:"error,omitempty"`
+	Announce      *Announce      `json:"announce,omitempty"`
+	Alarms        *Alarms        `json:"alarms,omitempty"`
 }
 
 // Validate checks that the payload matches the message type.
@@ -162,6 +233,14 @@ func (m *Message) Validate() error {
 		ok = m.CommandResult != nil && m.CommandResult.ID != ""
 	case TypeError:
 		ok = m.Error != nil
+	case TypeRemoteTurn:
+		ok = m.TurnID != ""
+	case TypeAnnounce:
+		ok = m.TurnID != "" && m.Announce != nil
+	case TypeAlarms:
+		if m.Alarms != nil {
+			return m.Alarms.validate()
+		}
 	case TypeTurnStart, TypeTurnEnd, TypeTurnCancel, TypeListenEnd, TypeInterrupted, TypeTurnComplete:
 		ok = true
 	default:

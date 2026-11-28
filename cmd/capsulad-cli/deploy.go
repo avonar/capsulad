@@ -12,9 +12,9 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"runtime"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,8 +92,8 @@ var deployProfiles = map[string]profile.Profile{
 	"rockchip-stock":    profile.RK3308Rev4Stock,
 	"rockchip":          profile.RK3308Rev4Stock,
 	"fat-capsula-stock": profile.RK3308FatStock,
-	"amlogic-stock":  profile.AmlogicA113XStock,
-	"amlogic-alpine": profile.AmlogicA113XAlpine,
+	"amlogic-stock":     profile.AmlogicA113XStock,
+	"amlogic-alpine":    profile.AmlogicA113XAlpine,
 }
 
 // selectDeployProfile points the package-level deployment contract at one
@@ -128,7 +128,7 @@ func liveDeployment(platform, initScript, dataDir, restart string, dryRun bool) 
 
 func isCanonicalInitScript(path string) bool {
 	switch path {
-	case "/etc/init.d/S99btctl.sh", "/etc/init.d/S99sysmon.sh", "/etc/init.d/capsulad":
+	case "/etc/init.d/S99capsulad.sh", "/etc/init.d/S99btctl.sh", "/etc/init.d/S99sysmon.sh", "/etc/init.d/capsulad":
 		return true
 	}
 	return false
@@ -136,7 +136,7 @@ func isCanonicalInitScript(path string) bool {
 
 func isCanonicalDataDir(path string) bool {
 	switch path {
-	case "/data/capsdemo", "/data/local/capsulad", "/var/lib/capsulad":
+	case "/data/capsulad", "/data/capsdemo", "/data/local/capsulad", "/var/lib/capsulad":
 		return true
 	}
 	return false
@@ -173,11 +173,6 @@ func boardFamilyMismatch(platform, compat string) error {
 	}
 	return nil
 }
-
-
-
-
-
 
 func selectDeployProfile(platform string) (profile.Profile, error) {
 	p, ok := deployProfiles[platform]
@@ -233,14 +228,18 @@ type deployment struct {
 	restart    string
 	dryRun     bool
 	timeout    time.Duration
+	preAccept  func() error
 	staging    string
 
-	daemonSrc    string
-	cliSrc       string
-	daemonStaged string
-	cliStaged    string
-	libSrc       string
-	bootSrc      string
+	daemonSrc     string
+	cliSrc        string
+	daemonStaged  string
+	cliStaged     string
+	libSrc        string
+	bootSrc       string
+	dispatcherSrc string
+	dispatcher    *activation
+	freshService  bool
 
 	packages    []*artifact.Package
 	libFiles    int
@@ -251,7 +250,9 @@ type deployment struct {
 	stopped bool
 	// keepStaging preserves the staging tree after a failure, because it holds
 	// the only remaining copy of a binary that could not be restored.
-	keepStaging bool
+	runtimeBackup  *runtimeBackup
+	runtimeChanged bool
+	keepStaging    bool
 	// hook is the replaced boot hook, kept as <init-script>.prev only until
 	// the health gate accepts the deployment.
 	hook *activation
@@ -262,6 +263,12 @@ type deployment struct {
 // the boot hook, restart through the boot service and gate on a healthy daemon.
 // Nothing is written before the bundle has been fully validated.
 func runDeploy(args []string, dataDir, socket string) error {
+	return runDeployWithCheck(args, dataDir, socket, nil, nil)
+}
+
+// runDeployWithCheck lets the official updater reject a mismatched staged
+// binary and gate acceptance on the restarted daemon's release identity.
+func runDeployWithCheck(args []string, dataDir, socket string, preflight func(string) error, preAccept func() error) (result error) {
 	// The platform decides the boot service, the hook name and the space floors,
 	// and it has to be known before -init-script gets its default value.
 	platform := platformFlag(args)
@@ -321,17 +328,28 @@ Flags:
 	}
 
 	resolvedDataDir, err := filepath.Abs(resolveDataDir(dataDir))
+	if err != nil {
+		return fmt.Errorf("resolve data directory: %w", err)
+	}
+	if *platformName != "amlogic-alpine" && liveDeployment(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun) {
+		if resolvedDataDir != "/data/capsulad" || filepath.Clean(*initScript) != "/etc/init.d/S99capsulad.sh" {
+			return fmt.Errorf("live stock deployment requires -data-dir /data/capsulad and -init-script /etc/init.d/S99capsulad.sh; restore legacy installations before deploying")
+		}
+	}
 	if err := guardLiveBoard(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun); err != nil {
 		return err
 	}
-	if err != nil {
-		return fmt.Errorf("resolve data directory: %w", err)
+	if *platformName != "amlogic-alpine" && (resolvedDataDir == "/data/capsulad" || resolvedDataDir == "/data/capsdemo" || resolvedDataDir == "/data/local/capsulad") {
+		if err := refuseLegacyRoots("/data/capsdemo", "/data/local/capsulad"); err != nil {
+			return err
+		}
 	}
 	d := &deployment{
 		bundlePath: positional[0],
 		platform:   *platformName,
 		dataDir:    resolvedDataDir,
 		socket:     resolveSocket(resolvedDataDir, socket),
+		preAccept:  preAccept,
 		initScript: *initScript,
 		restart:    *restartMode,
 		dryRun:     *dryRun,
@@ -347,7 +365,13 @@ Flags:
 	d.staging = staging
 	defer func() {
 		if d.keepStaging {
+			if d.archive {
+				_ = os.RemoveAll(filepath.Join(d.staging, "bundle"))
+			}
 			fmt.Fprintf(os.Stderr, "deploy: staging kept at %s\n", d.staging)
+			if result != nil {
+				result = fmt.Errorf("%w; recovery staging retained at %s", result, d.staging)
+			}
 			return
 		}
 		_ = os.RemoveAll(d.staging)
@@ -378,11 +402,32 @@ Flags:
 		return err
 	}
 	defer d.close()
+	if preflight != nil {
+		if d.daemonStaged == "" {
+			return fmt.Errorf("official core bundle does not contain a daemon")
+		}
+		if err := preflight(d.daemonStaged); err != nil {
+			return err
+		}
+	}
 	d.printPlan(os.Stdout)
 	if d.dryRun {
 		return nil
 	}
 	return d.apply()
+}
+
+// refuseLegacyRoots avoids moving state while an old watchdog feeder still
+// watches its original handback path.
+func refuseLegacyRoots(paths ...string) error {
+	for _, legacy := range paths {
+		if _, err := os.Lstat(legacy); err == nil {
+			return fmt.Errorf("legacy data root %s exists; automatic cutover is refused: back up its contents and restore the original vendor boot scripts before manual recovery", legacy)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("inspect legacy root %s: %w", legacy, err)
+		}
+	}
+	return nil
 }
 
 // createStaging makes a private staging directory below parent, or below the
@@ -459,6 +504,14 @@ func (d *deployment) prepare() error {
 			return err
 		}
 	}
+	if d.dispatcherSrc != "" {
+		if err := validateShellScript(d.dispatcherSrc); err != nil {
+			return err
+		}
+	}
+	if d.platform != "amlogic-alpine" && (d.bootSrc != "" || d.dispatcherSrc != "") && (d.bootSrc == "" || d.dispatcherSrc == "") {
+		return fmt.Errorf("stock deployment requires both boot/S99capsulad.sh and boot/S99sysmon.sh; legacy bundles are not supported")
+	}
 
 	switch d.restart {
 	case "always":
@@ -471,7 +524,7 @@ func (d *deployment) prepare() error {
 		d.needRestart = d.daemonSrc != "" || d.libSrc != "" || len(d.packages) > 0
 	}
 	if d.needRestart {
-		if err := requireBootService(d.initScript); err != nil {
+		if err := requireBootService(d.initScript); err != nil && !(d.platform != "amlogic-alpine" && d.bootSrc != "" && errors.Is(err, fs.ErrNotExist)) {
 			if !d.dryRun {
 				return err
 			}
@@ -815,6 +868,17 @@ func (d *deployment) scanBundle() error {
 				}
 				d.bootSrc = hook
 			}
+			if d.platform != "amlogic-alpine" {
+				dispatcher := filepath.Join(p, "S99sysmon.sh")
+				if info, err := os.Lstat(dispatcher); err == nil {
+					if !info.Mode().IsRegular() {
+						return fmt.Errorf("bundle dispatcher %q must be a regular file", dispatcher)
+					}
+					d.dispatcherSrc = dispatcher
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
 			bootEntries, err := os.ReadDir(p)
 			if err != nil {
 				return err
@@ -827,7 +891,10 @@ func (d *deployment) scanBundle() error {
 				if entry.Type()&os.ModeSymlink != 0 {
 					return fmt.Errorf("bundle boot entry %q: symlinks are not supported; copy the target into the bundle instead", bootPath)
 				}
-				if entry.Name() != bootHookName {
+				if d.platform != "amlogic-alpine" && entry.Name() == "S99btctl.sh" {
+					return fmt.Errorf("legacy stock boot hook %s is not supported; use a bundle with the canonical service and dispatcher", bootPath)
+				}
+				if entry.Name() != bootHookName && !(d.platform != "amlogic-alpine" && entry.Name() == "S99sysmon.sh") {
 					fmt.Fprintf(os.Stderr, "deploy: ignoring unknown boot entry %q\n", bootPath)
 				}
 			}
@@ -950,7 +1017,45 @@ func (d *deployment) apply() error {
 	if err := d.checkDataSpace(); err != nil {
 		return err
 	}
-	if d.needRestart {
+	if d.preAccept != nil && d.libSrc != "" {
+		var err error
+		d.runtimeBackup, err = backupUpdateRuntime(d.dataDir, d.staging)
+		if err != nil {
+			return fmt.Errorf("prepare runtime rollback before stopping daemon: %w", err)
+		}
+	}
+	if d.needRestart && d.dispatcherSrc != "" {
+		backup := filepath.Join(d.dataDir, "vendor-init", "S99sysmon.sh")
+		candidate := backup
+		info, err := os.Lstat(candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			if _, serviceErr := os.Lstat(d.initScript); serviceErr == nil {
+				return fmt.Errorf("existing capsulad service has no preserved vendor supervisor; restore the exact stock script from a trusted backup before deployment")
+			} else if !errors.Is(serviceErr, fs.ErrNotExist) {
+				return serviceErr
+			}
+			candidate = filepath.Join(filepath.Dir(d.initScript), "S99sysmon.sh")
+			info, err = os.Lstat(candidate)
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("no recoverable vendor S99sysmon.sh; restore the exact stock script from a trusted backup before deployment")
+		}
+		body, err := os.ReadFile(candidate)
+		if err != nil {
+			return fmt.Errorf("read vendor supervisor %s: %w", candidate, err)
+		}
+		if bytes.Contains(body, []byte("S99capsulad.sh")) || bytes.Contains(body, []byte("vendor-init/S99sysmon.sh")) {
+			return fmt.Errorf("vendor supervisor %s is a capsulad dispatcher, not a recoverable original; restore the exact stock script from a trusted backup", candidate)
+		}
+	}
+	if d.needRestart && d.platform != "amlogic-alpine" && d.bootSrc != "" {
+		if _, err := os.Lstat(d.initScript); errors.Is(err, fs.ErrNotExist) {
+			d.freshService = true
+		} else if err != nil {
+			return err
+		}
+	}
+	if d.needRestart && !d.freshService {
 		if err := stopViaBootService(d.initScript, d.dataDir); err != nil {
 			return err
 		}
@@ -967,6 +1072,8 @@ func (d *deployment) apply() error {
 		}
 		d.stopped = true
 		fmt.Printf("stopped the daemon through %s stop\n", d.initScript)
+	} else if d.freshService {
+		d.stopped = true // rollback must restore both newly installed hooks
 	} else if err := d.stopReplacedApps(); err != nil {
 		// -restart never keeps the daemon running, so live runs of a replaced
 		// package must be stopped before the package tree changes.
@@ -1008,11 +1115,30 @@ func (d *deployment) apply() error {
 		fmt.Printf("%s app %s (%s)\n", verb, app.ID(), app.Manifest.Version)
 	}
 	if d.libSrc != "" {
+		d.runtimeChanged = d.runtimeBackup != nil
 		libDst := filepath.Join(d.dataDir, "lib")
 		if err := syncLib(d.libSrc, libDst); err != nil {
 			return fail(err)
 		}
 		fmt.Printf("updated native runtime in %s\n", libDst)
+	}
+	if d.needRestart && d.dispatcherSrc != "" {
+		dispatcher := filepath.Join(filepath.Dir(d.initScript), "S99sysmon.sh")
+		backup := filepath.Join(d.dataDir, "vendor-init", "S99sysmon.sh")
+		if _, err := os.Lstat(backup); errors.Is(err, fs.ErrNotExist) {
+			info, err := os.Lstat(dispatcher)
+			if err != nil || !info.Mode().IsRegular() {
+				return fail(fmt.Errorf("cannot preserve original vendor supervisor %s; restore it from a trusted device backup before installing", dispatcher))
+			}
+			if err := os.MkdirAll(filepath.Dir(backup), 0o750); err != nil {
+				return fail(err)
+			}
+			if err := copyFileAtomic(dispatcher, backup, info.Mode().Perm()); err != nil {
+				return fail(fmt.Errorf("preserve vendor supervisor: %w", err))
+			}
+		} else if err != nil {
+			return fail(err)
+		}
 	}
 	if d.bootSrc != "" {
 		if d.needRestart {
@@ -1026,6 +1152,13 @@ func (d *deployment) apply() error {
 			fmt.Println("boot hook not installed because -restart never")
 		}
 	}
+	if d.needRestart && d.dispatcherSrc != "" {
+		service := d.hook
+		if err := d.activateBootHook(d.dispatcherSrc, filepath.Join(filepath.Dir(d.initScript), "S99sysmon.sh")); err != nil {
+			return fail(err)
+		}
+		d.dispatcher, d.hook = d.hook, service
+	}
 	activated, err = d.activateBinaries()
 	if err != nil {
 		return fail(err)
@@ -1037,17 +1170,29 @@ func (d *deployment) apply() error {
 		fmt.Printf("installed daemon %s\n", d.daemonPath())
 	}
 	if d.needRestart {
-		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
+		action := "restart"
+		if d.freshService {
+			action = "start"
+		}
+		if err := runBootService(d.initScript, action, d.dataDir, bootServiceTimeout); err != nil {
 			if errors.Is(err, errBootServiceTimeout) {
 				// A timed-out hook may have left children running. Restoring files
 				// underneath them would race a possible watchdog handoff.
 				d.keepStaging = true
-				return fmt.Errorf("restart after deployment: %w; state is uncertain, backups retained; inspect the device before retrying", err)
+				return fmt.Errorf("%s after deployment: %w; state is uncertain, backups retained; inspect the device before retrying", action, err)
 			}
-			return fail(fmt.Errorf("restart after deployment: %w", err))
+			return fail(fmt.Errorf("%s after deployment: %w", action, err))
 		}
-		fmt.Printf("restarted through %s restart\n", d.initScript)
-		if err := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout); err != nil {
+		if d.freshService {
+			fmt.Printf("started through %s start\n", d.initScript)
+		} else {
+			fmt.Printf("restarted through %s restart\n", d.initScript)
+		}
+		healthErr := waitDaemonHealthy(d.daemonPath(), d.socket, d.timeout)
+		if healthErr == nil && d.preAccept != nil {
+			healthErr = d.preAccept()
+		}
+		if err := healthErr; err != nil {
 			// The new daemon may still be running despite failing its health
 			// gate. Never replace its executable or hook underneath it.
 			fresh := false
@@ -1057,11 +1202,11 @@ func (d *deployment) apply() error {
 				}
 			}
 			_, markerErr := os.Stat(filepath.Join(d.dataDir, "boot", "disabled"))
-			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
+			if fresh && d.platform != "amlogic-alpine" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
 				d.keepStaging = true
 				return fmt.Errorf("%w; cannot determine vendor handback state: %v; backups retained", err, markerErr)
 			}
-			if fresh && d.platform == "fat-capsula-stock" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
+			if fresh && d.platform != "amlogic-alpine" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
 				// Hand the watchdog and vendor scripts back before restoring
 				// the stock no-op hook.
 				if handbackErr := runBootService(d.initScript, "handback", d.dataDir, bootServiceTimeout); handbackErr != nil {
@@ -1099,6 +1244,9 @@ func (d *deployment) accept(activated []activation) {
 	}
 	if d.hook != nil {
 		d.hook.discard()
+	}
+	if d.dispatcher != nil {
+		d.dispatcher.discard()
 	}
 }
 
@@ -1599,11 +1747,22 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 			problems = append(problems, problem)
 		}
 	}
+	if d.dispatcher != nil {
+		if err := d.dispatcher.restore(); err != nil {
+			problems = append(problems, fmt.Sprintf("restore dispatcher %s: %v", d.dispatcher.target, err))
+		}
+	}
 	if d.hook != nil {
 		// The hook is restored before the restart below: a syntactically
 		// valid but runtime-broken hook must not drive the rollback restart.
 		if err := d.hook.restore(); err != nil {
 			problems = append(problems, fmt.Sprintf("restore boot hook %s: %v", d.hook.target, err))
+		}
+	}
+	if d.runtimeChanged {
+		if err := d.runtimeBackup.restore(d.dataDir); err != nil {
+			d.keepStaging = true
+			problems = append(problems, fmt.Sprintf("restore native runtime (backup at %s): %v", d.runtimeBackup.path, err))
 		}
 	}
 	if len(problems) > 0 {
@@ -1616,7 +1775,7 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 	if len(activated) == 0 && d.hook == nil {
 		state = "no binary or boot hook was replaced, but packages and lib/ may have been updated"
 	}
-	if d.needRestart {
+	if d.needRestart && !d.freshService {
 		if err := restartViaBootService(d.initScript, d.dataDir); err != nil {
 			return fmt.Errorf("%w; %s but restart failed: %v", cause, state, err)
 		}
@@ -2184,7 +2343,7 @@ func validateShellScript(path string) error {
 func requireBootService(script string) error {
 	info, err := os.Stat(script)
 	if err != nil {
-		return fmt.Errorf("boot service %s is missing; deploy it before restarting the daemon", script)
+		return fmt.Errorf("boot service %s is missing; deploy it before restarting the daemon: %w", script, err)
 	}
 	if info.Mode()&0o111 == 0 {
 		return fmt.Errorf("boot service %s is not executable", script)
@@ -2294,7 +2453,6 @@ func runBootService(script, action, dataDir string, timeout time.Duration) error
 	}
 	return fmt.Errorf("%s %s: %v (%s)", script, action, err, strings.TrimSpace(detail))
 }
-
 
 func stopViaBootService(script, dataDir string) error {
 	return runBootService(script, "stop", dataDir, bootServiceTimeout)

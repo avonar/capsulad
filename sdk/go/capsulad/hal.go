@@ -57,8 +57,23 @@ type Presentation struct {
 // OpenPresentation creates a presentation on resourceID and waits for the
 // framework's ready event.
 func (c *Client) OpenPresentation(ctx context.Context, resourceID string) (*Presentation, error) {
+	return c.openPresentation(ctx, resourceID, false)
+}
+
+// OpenCapturePresentation creates a presentation that is eligible only for an
+// explicit capture. It can never become a configured baseline and never
+// qualifies as a microphone indication.
+func (c *Client) OpenCapturePresentation(ctx context.Context, resourceID string) (*Presentation, error) {
+	return c.openPresentation(ctx, resourceID, true)
+}
+
+func (c *Client) openPresentation(ctx context.Context, resourceID string, captureOnly bool) (*Presentation, error) {
+	method := "Open"
+	if captureOnly {
+		method = "OpenCaptureOnly"
+	}
 	ctx = orBackground(ctx)
-	call, err := c.startCall(ctx, "", presentationService, "Open", callKindBidi, 0)
+	call, err := c.startCall(ctx, "", presentationService, method, callKindBidi, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -366,10 +381,11 @@ type captureAudioStartedJSON struct {
 
 // Mic is one fan-out microphone capture.
 type Mic struct {
-	chunks chan MicChunk
-	call   *callHandle
-	done   chan struct{}
-	stop   chan struct{}
+	chunks  chan MicChunk
+	call    *callHandle
+	done    chan struct{}
+	stop    chan struct{}
+	guarded bool
 
 	closeOnce sync.Once
 }
@@ -410,12 +426,48 @@ func (c *Client) OpenMicWithFormat(ctx context.Context, activationID, conversati
 	return m, nil
 }
 
+// OpenDefaultAssistantMic opens a framework-guarded microphone capture for the
+// configured default assistant's reply path. It has no activation or pre-roll.
+func (c *Client) OpenDefaultAssistantMic(ctx context.Context, format AudioFormat) (*Mic, error) {
+	ctx = orBackground(ctx)
+	if format.isZero() {
+		format = DefaultAudioFormat()
+	}
+	call, err := c.startCall(ctx, "", audioService, "CaptureDefaultAssistant", callKindServerStream, 0)
+	if err != nil {
+		return nil, err
+	}
+	request := struct {
+		EndpointID      string      `json:"endpointId,omitempty"`
+		PreferredFormat AudioFormat `json:"preferredFormat,omitempty"`
+	}{EndpointID: "audio.input.microphone", PreferredFormat: format}
+	if err := call.sendJSON(request); err != nil {
+		_ = call.release()
+		return nil, err
+	}
+	if err := call.halfClose(); err != nil {
+		_ = call.release()
+		return nil, err
+	}
+	m := &Mic{
+		chunks:  make(chan MicChunk),
+		call:    call,
+		done:    make(chan struct{}),
+		stop:    make(chan struct{}),
+		guarded: true,
+	}
+	go m.readLoop()
+	return m, nil
+}
+
 func (m *Mic) readLoop() {
 	defer close(m.chunks)
 	defer close(m.done)
 	defer m.call.release()
 
 	var format *AudioFormat
+	var streamID string
+	var dropped uint64
 	for {
 		event, status, _ := audioCaptureRecvNative(m.call.value(), waitForever)
 		if status != statusOK {
@@ -432,8 +484,20 @@ func (m *Mic) readLoop() {
 				copied := *started.ActualFormat
 				format = &copied
 			}
+			streamID = started.StreamID
+			startedChunk := MicChunk{Format: format, StreamID: streamID}
+			if m.guarded {
+				// A missed Started event must not delay terminal detection.
+				select {
+				case m.chunks <- startedChunk:
+				case <-m.stop:
+					return
+				default:
+				}
+				continue
+			}
 			select {
-			case m.chunks <- MicChunk{Format: format, StreamID: started.StreamID}:
+			case m.chunks <- startedChunk:
 			case <-m.stop:
 				return
 			}
@@ -447,6 +511,21 @@ func (m *Mic) readLoop() {
 				Discontinuity:       event.discontinuity,
 				DroppedFramesBefore: event.dropped,
 			}
+			// Do not block the guarded reader behind a slow PCM consumer:
+			// it must still observe a terminal revocation and close Done.
+			if m.guarded {
+				chunk.DroppedFramesBefore += dropped
+				chunk.Discontinuity = chunk.Discontinuity || dropped != 0
+				select {
+				case m.chunks <- MicChunk{Chunk: chunk, Format: format, StreamID: streamID}:
+					dropped = 0
+				case <-m.stop:
+					return
+				default:
+					dropped = chunk.DroppedFramesBefore + uint64(chunk.FrameCount)
+				}
+				continue
+			}
 			select {
 			case m.chunks <- MicChunk{Chunk: chunk, Format: format}:
 			case <-m.stop:
@@ -455,6 +534,12 @@ func (m *Mic) readLoop() {
 		case 3: // notice
 			var notice AudioNotice
 			if err := unmarshalProtoJSON(event.json, &notice); err != nil {
+				continue
+			}
+			if m.guarded {
+				if notice.Code != "CLIENT_TOO_SLOW" {
+					return
+				}
 				continue
 			}
 			select {
@@ -500,14 +585,25 @@ type Conversation struct {
 
 // BeginConversation starts the conversation lifetime for activationID.
 func (c *Client) BeginConversation(ctx context.Context, activationID string) (*Conversation, error) {
+	return c.beginConversation(ctx, activationID, false)
+}
+
+// BeginSpeakerControlConversation consumes an activation's one-shot speaker
+// control grant. Keep the returned conversation open while issuing commands.
+func (c *Client) BeginSpeakerControlConversation(ctx context.Context, activationID string) (*Conversation, error) {
+	return c.beginConversation(ctx, activationID, true)
+}
+
+func (c *Client) beginConversation(ctx context.Context, activationID string, speakerControl bool) (*Conversation, error) {
 	ctx = orBackground(ctx)
 	call, err := c.startCall(ctx, "", assistantService, "BeginConversation", callKindServerStream, 0)
 	if err != nil {
 		return nil, err
 	}
 	if err := call.sendJSON(struct {
-		ActivationID string `json:"activationId,omitempty"`
-	}{ActivationID: activationID}); err != nil {
+		ActivationID   string `json:"activationId,omitempty"`
+		SpeakerControl bool   `json:"speakerControl,omitempty"`
+	}{ActivationID: activationID, SpeakerControl: speakerControl}); err != nil {
 		call.release()
 		return nil, err
 	}

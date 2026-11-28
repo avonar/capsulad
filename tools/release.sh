@@ -59,10 +59,10 @@ platform_libc() {
 
 boot_hook() {
     case "$1" in
-    rockchip-stock) echo deploy/rockchip-stock/S99btctl.sh ;;
-    fat-capsula-stock) echo deploy/fat-capsula-stock/S99btctl.sh ;;
+    rockchip-stock) echo deploy/rockchip-stock/S99capsulad.sh ;;
+    fat-capsula-stock) echo deploy/fat-capsula-stock/S99capsulad.sh ;;
     amlogic-alpine) echo deploy/amlogic-alpine/capsulad ;;
-    *) echo deploy/amlogic-stock/S99sysmon.sh ;;
+    *) echo deploy/amlogic-stock/S99capsulad.sh ;;
     esac
 }
 
@@ -140,6 +140,10 @@ core)
     hook=$(boot_hook "$PLATFORM")
     cp "$ROOT/$hook" "$tmp/bundle/boot/$(basename "$hook")"
     chmod 0755 "$tmp/bundle/boot/$(basename "$hook")"
+    if [ "$PLATFORM" != amlogic-alpine ]; then
+        cp "$ROOT/deploy/S99sysmon.sh" "$tmp/bundle/boot/S99sysmon.sh"
+        chmod 0755 "$tmp/bundle/boot/S99sysmon.sh"
+    fi
     (cd "$tmp/bundle" && COPYFILE_DISABLE=1 tar -czf "$tmp/deploy-bundle.tar.gz" .)
 
     run_stage stage-release \

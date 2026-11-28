@@ -32,6 +32,9 @@ func (d *Daemon) applyRouting(resourceID string) {
 	if resourceID == "touch.panel.main" {
 		d.input.OnRoutingChanged()
 	}
+	if resourceID == "role.voice_assistant" {
+		d.audio.RevokeDefaultAssistantCaptures("configured assistant role changed")
+	}
 }
 
 func emptyDash(s string) string {
@@ -63,9 +66,9 @@ type lastWrite struct {
 // the Fat ring driver accepted with at least one nonzero hardware channel.
 type ringSubmission struct {
 	resource, presentation, capture string
-	updateNS                       uint64
-	brightness                     float64
-	pending                        bool
+	updateNS                        uint64
+	brightness                      float64
+	pending                         bool
 }
 
 type ringSubmissionState struct {
@@ -300,7 +303,7 @@ func (d *Daemon) indicationActive(appID string) bool {
 			continue
 		}
 		p, ok := d.pres.Get(sel.SelectedPresentation)
-		if !ok || !p.Ready() || !p.Visible() {
+		if !ok || !p.Ready() || !p.Visible() || p.CaptureOnly {
 			continue
 		}
 		kind := p.ContentKind()
@@ -425,9 +428,12 @@ func (d *Daemon) deliverActivation(act wakeword.Activation) {
 	// immediately after receiving the activation still gets its pre-roll. Only
 	// the app that received this activation can attach it; it is one-shot and
 	// expires with the activation's delivery window.
-	d.recordActivationGrant(act.ID, appID, act.ExpiresNS)
+	runID, _ := d.bus.ReadyApp(appID)
+	d.recordActivationGrant(act.ID, appID, runID, act.ModelID, act.AppID != "", act.ExpiresNS)
 	if err := d.bus.SendApp(appID, &frameworkv1.AppInbound{Message: &frameworkv1.AppInbound_Activation{Activation: msg}}); err != nil {
-		d.consumeActivationGrant(appID, act.ID)
+		d.actMu.Lock()
+		delete(d.activations, act.ID)
+		d.actMu.Unlock()
 		d.logs.Warnf("wakeword", appID, "activation=%s delivery failed: %v", act.ID, err)
 		return
 	}
@@ -467,13 +473,15 @@ func wakewordDeliveryTarget(boundApp, selectedApp string, ready func(string) boo
 }
 
 type activationGrant struct {
-	appID     string
-	expiresNS uint64
+	appID, runID, modelID            string
+	expiresNS                        uint64
+	bound                            bool
+	captureConsumed, speakerConsumed bool
 }
 
 // recordActivationGrant bounds the table to the live activation window so a
 // stream of undelivered turns cannot grow memory without limit.
-func (d *Daemon) recordActivationGrant(activationID, appID string, expiresNS uint64) {
+func (d *Daemon) recordActivationGrant(activationID, appID, runID, modelID string, bound bool, expiresNS uint64) {
 	if activationID == "" {
 		return
 	}
@@ -488,7 +496,7 @@ func (d *Daemon) recordActivationGrant(activationID, appID string, expiresNS uin
 			delete(d.activations, id)
 		}
 	}
-	d.activations[activationID] = activationGrant{appID: appID, expiresNS: expiresNS}
+	d.activations[activationID] = activationGrant{appID: appID, runID: runID, modelID: modelID, bound: bound, expiresNS: expiresNS}
 }
 
 // activationGrantAllowed reports whether activationID was issued to appID and
@@ -503,7 +511,7 @@ func (d *Daemon) activationGrantAllowed(appID, activationID string) bool {
 	d.actMu.Lock()
 	defer d.actMu.Unlock()
 	grant, ok := d.activations[activationID]
-	return ok && grant.appID == appID && now <= grant.expiresNS
+	return ok && !grant.captureConsumed && grant.appID == appID && now <= grant.expiresNS
 }
 
 // consumeActivationGrant makes an activation grant one-shot: the pre-roll
@@ -516,11 +524,13 @@ func (d *Daemon) consumeActivationGrant(appID, activationID string) bool {
 	d.actMu.Lock()
 	defer d.actMu.Unlock()
 	grant, ok := d.activations[activationID]
-	if !ok {
+	if !ok || grant.captureConsumed || grant.appID != appID || now > grant.expiresNS {
 		return false
 	}
-	delete(d.activations, activationID)
-	return grant.appID == appID && now <= grant.expiresNS
+	// Keep an independently consumable speaker grant until expiry.
+	grant.captureConsumed = true
+	d.activations[activationID] = grant
+	return true
 }
 
 func (d *Daemon) sendTouchRelease() {

@@ -173,6 +173,35 @@ func TestCaptureAdmissionRejectsMuteCycleDuringCue(t *testing.T) {
 	}
 }
 
+func TestGuardedCaptureAdmissionRejectsRoleCycleDuringCue(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	var eligible atomic.Bool
+	eligible.Store(true)
+	var m *Manager
+	m = NewManager(context.Background(), clock, logs, &fakeDevice{}, Options{
+		DefaultAssistantEligible: func(string) bool { return eligible.Load() },
+		IndicationActive:         func(string) bool { return true },
+		IndicationCue: func(string) error {
+			eligible.Store(false)
+			m.RevokeDefaultAssistantCaptures("role changed to another assistant")
+			eligible.Store(true)
+			m.RevokeDefaultAssistantCaptures("role changed back")
+			return nil
+		},
+	})
+	defer m.Close()
+
+	capture, err := m.StartDefaultAssistantCapture("app", "run", CaptureEndpoint, backend.AudioFormat{}, 0)
+	if capture != nil || err == nil || !strings.Contains(err.Error(), "role changed during capture admission") {
+		t.Fatalf("guarded capture after a role cycle during its cue: capture started = %t, error = %v", capture != nil, err)
+	}
+}
+
 func TestBlockedUnmuteCannotOverrideNewMute(t *testing.T) {
 	clock := ids.NewClock()
 	logs, err := logbus.New(clock, 100, "")

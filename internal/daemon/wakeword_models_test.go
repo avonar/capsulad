@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,6 +74,75 @@ func newWakewordTestDaemonAt(t *testing.T, dataDir string) *Daemon {
 		}
 	})
 	return d
+}
+
+type falseTestEngine struct{ calls int }
+
+func (e *falseTestEngine) Process([]int16) float64 {
+	e.calls++
+	if e.calls >= 29 {
+		return 0.9
+	}
+	return 0
+}
+func (*falseTestEngine) Reset() {}
+
+func TestFalseDetectionPersistenceAndSelection(t *testing.T) {
+	d := newWakewordTestDaemon(t)
+	d.wake.SetModels([]wakeword.Model{{ID: "word.alpha", DisplayName: "Alpha", Available: true, Enabled: true}})
+	r := wakeword.NewRunner(d.wake, &falseTestEngine{}, "word.alpha", wakeword.RunnerOptions{Threshold: 0.5, ProcessingTap: d.captureTap()})
+	for range 30 {
+		r.HandleFrame(audio.Frame{PCM: make([]byte, 2560), RateHz: 16000, ProcessingTap: d.captureTap()})
+	}
+	hits := d.wake.RecentDetections(20)
+	if len(hits) != 1 {
+		t.Fatalf("detections = %d", len(hits))
+	}
+	if err := d.saveFalseDetection(hits[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.saveFalseDetection(hits[0].ID); err == nil {
+		t.Fatal("repeat save accepted")
+	}
+	samples, err := d.listSamples()
+	if err != nil || len(samples) != 1 {
+		t.Fatalf("saved samples = %v, %v", samples, err)
+	}
+	id := samples[0].ID
+	pcm, raw, err := d.loadTake(id)
+	if err != nil || raw || len(pcm) != 37120 {
+		t.Fatalf("saved take: %d samples, raw=%t, error=%v", len(pcm), raw, err)
+	}
+	if falseSampleModel(id) != "word.alpha" {
+		t.Fatalf("wrong sample owner: %s", id)
+	}
+	sel := trainSelection{ModelID: "word.alpha", Display: "Alpha", False: []string{id}}
+	for i := range 12 {
+		label := "background"
+		if i < 6 {
+			label = "word"
+		}
+		take := fmt.Sprintf("fixture_%d_%s", i, label)
+		if err := writeWAV(filepath.Join(d.sampleDir(), take+".wav"), make([]int16, 3200)); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case i < 6:
+			sel.Word = append(sel.Word, take)
+		case i < 9:
+			sel.Room = append(sel.Room, take)
+		default:
+			sel.Speech = append(sel.Speech, take)
+		}
+	}
+	en, _, err := d.loadSelection(sel)
+	if err != nil || len(en.False) != 1 || len(en.False[0]) != 37120 {
+		t.Fatalf("false training input = %v, %v", len(en.False), err)
+	}
+	sel.ModelID = "word.beta"
+	if _, _, err := d.loadSelection(sel); err == nil {
+		t.Fatal("cross-word false take accepted")
+	}
 }
 
 // writeWakewordArtifact stores one valid artifact through the daemon's store.

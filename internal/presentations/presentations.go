@@ -101,23 +101,26 @@ type Event struct {
 }
 
 type Presentation struct {
-	ID         string
-	ResourceID string
-	AppID      string
-	RunID      string
-	Kind       Kind
-	CreatedNS  uint64
+	ID          string
+	ResourceID  string
+	AppID       string
+	RunID       string
+	Kind        Kind
+	CaptureOnly bool
+	CreatedNS   uint64
 
-	mu         sync.Mutex
-	content    Content
-	hasContent bool
-	lastUpdate uint64
-	visible    bool
-	visReason  string
-	closed     bool
-	subs       map[int]chan Event
-	nextSub    int
-	clock      *ids.Clock
+	mu          sync.Mutex
+	content     Content
+	hasContent  bool
+	lastUpdate  uint64
+	effectStart uint64
+	stockRing   map[string]*StockRingAnimation
+	visible     bool
+	visReason   string
+	closed      bool
+	subs        map[int]chan Event
+	nextSub     int
+	clock       *ids.Clock
 }
 
 func (p *Presentation) Info() (id, resourceID, appID, runID string, kind Kind) {
@@ -230,7 +233,21 @@ func (p *Presentation) RenderRing(caps backend.RingCaps, nowNS uint64) ([]backen
 	case ContentRingFrame:
 		return fitPixels(p.content.Pixels, caps.PixelCount), true
 	case ContentRingEffect:
-		t := float64(nowNS-p.lastUpdate) / 1e9
+		t := float64(nowNS-p.effectStart) / 1e9
+		if px, ok := p.stockRing[p.content.PresetID].frame(caps.PixelCount, t); ok {
+			if p.content.PresetID == "system.ring.assistant.listening" {
+				visible := false
+				for _, pixel := range px {
+					visible = visible || pixel != (backend.RGB{})
+				}
+				if !visible {
+					for i := range px {
+						px[i] = backend.RGB{G: 13, B: 13}
+					}
+				}
+			}
+			return px, true
+		}
 		px, err := presets.RingFrame(p.content.PresetID, p.content.Params, caps.PixelCount, t)
 		if err != nil {
 			return make([]backend.RGB, caps.PixelCount), true
@@ -259,12 +276,13 @@ func fitPixels(in []backend.RGB, n int) []backend.RGB {
 // Manager owns all live presentations and notifies the router when eligibility
 // or existence changes.
 type Manager struct {
-	clock    *ids.Clock
-	logs     *logbus.Bus
-	mu       sync.Mutex
-	byID     map[string]*Presentation
-	byRes    map[string][]*Presentation
-	onChange func(resourceID string)
+	clock     *ids.Clock
+	logs      *logbus.Bus
+	mu        sync.Mutex
+	byID      map[string]*Presentation
+	byRes     map[string][]*Presentation
+	stockRing map[string]*StockRingAnimation
+	onChange  func(resourceID string)
 }
 
 func NewManager(clock *ids.Clock, logs *logbus.Bus, onChange func(resourceID string)) *Manager {
@@ -275,6 +293,12 @@ func NewManager(clock *ids.Clock, logs *logbus.Bus, onChange func(resourceID str
 	}
 }
 
+// SetStockRingAnimations configures optional immutable stock assets before
+// presentations are opened. Missing entries use framework-generated effects.
+func (m *Manager) SetStockRingAnimations(animations map[string]*StockRingAnimation) {
+	m.stockRing = animations
+}
+
 // OnChange replaces the eligibility/removal callback. Used during wiring so the
 // router and manager can reference each other safely.
 func (m *Manager) OnChange(fn func(resourceID string)) { m.onChange = fn }
@@ -283,6 +307,7 @@ func (m *Manager) Open(resourceID, appID, runID string, kind Kind) *Presentation
 	p := &Presentation{
 		ID: ids.New("prs"), ResourceID: resourceID, AppID: appID, RunID: runID,
 		Kind: kind, CreatedNS: m.clock.NowNS(), subs: map[int]chan Event{},
+		stockRing: m.stockRing,
 	}
 	m.mu.Lock()
 	m.byID[p.ID] = p
@@ -318,6 +343,9 @@ func (m *Manager) Update(p *Presentation, c Content) error {
 		return fmt.Errorf("content type %d is not valid for a %s presentation", c.Type, p.Kind)
 	}
 	first := !p.hasContent
+	if c.Type == ContentRingEffect && (p.content.Type != ContentRingEffect || p.content.PresetID != c.PresetID) {
+		p.effectStart = m.clock.NowNS()
+	}
 	p.content = c
 	p.hasContent = true
 	p.lastUpdate = m.clock.NowNS()

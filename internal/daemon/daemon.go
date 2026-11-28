@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -196,10 +197,10 @@ type Daemon struct {
 	appControl *appcontrol.Manager
 	// mdnsPubs tracks publications by app/run so an unpublish cannot remove
 	// another app's registration and run exit releases everything it owned.
-	mdnsMu     sync.Mutex
-	mdnsPubs   map[string]mdnsPublication
-	audio      *audio.Manager
-	input      *input.Manager
+	mdnsMu   sync.Mutex
+	mdnsPubs map[string]mdnsPublication
+	audio    *audio.Manager
+	input    *input.Manager
 	// physicalMic* tracks the read-only switch independently of the software
 	// preference. An unknown physical state fails closed.
 	physicalMicMu sync.Mutex
@@ -211,10 +212,10 @@ type Daemon struct {
 	micPhysicalResolved bool
 	physicalMicKnown    bool
 	physicalMicMuted    bool
-	sysMedia   *systemMediaController
-	wake       *wakeword.Manager
-	wd         *watchdogSupervisor
-	wakeCancel func()
+	sysMedia            *systemMediaController
+	wake                *wakeword.Manager
+	wd                  *watchdogSupervisor
+	wakeCancel          func()
 	// live is the core runtime's progress gauge. The hardware watchdog feeds
 	// the timer only while the output loop keeps stepping, so a hung daemon
 	// resets the board instead of being kept alive by a live goroutine.
@@ -271,30 +272,31 @@ type Daemon struct {
 	// activations records framework-issued assistant activations so microphone
 	// pre-roll is attached only to a real activation delivered to that app, not
 	// to an arbitrary ID supplied by any caller.
-	actMu       sync.Mutex
-	activations map[string]activationGrant
+	actMu                sync.Mutex
+	activations          map[string]activationGrant
+	speakerConversations map[string]speakerConversation
 
 	runMu   sync.Mutex
 	runSubs map[int]chan supervisor.Run
 	nextSub int
 
-	indicatorMu  sync.Mutex
-	recIndMu     sync.Mutex
-	selMu        sync.Mutex
-	micCaptureID string
-	micIndicator *presentations.Presentation
-	recCaptureID string
-	recIndicator *presentations.Presentation
-	micParams    presets.Params
-	osdMu        sync.Mutex
-	osdPres      *presentations.Presentation
-	osdCapture   string
-	osdRingPres    *presentations.Presentation
-	osdRingCapture string
+	indicatorMu      sync.Mutex
+	recIndMu         sync.Mutex
+	selMu            sync.Mutex
+	micCaptureID     string
+	micIndicator     *presentations.Presentation
+	recCaptureID     string
+	recIndicator     *presentations.Presentation
+	micParams        presets.Params
+	osdMu            sync.Mutex
+	osdPres          *presentations.Presentation
+	osdCapture       string
+	osdRingPres      *presentations.Presentation
+	osdRingCapture   string
 	osdMicAdmissions int
-	osdTimer     *time.Timer
-	osdGen       uint64
-	stockVolume  *stockVolumeAnimation
+	osdTimer         *time.Timer
+	osdGen           uint64
+	stockVolume      *stockVolumeAnimation
 	stockVolumeState stockVolumeState
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
@@ -314,6 +316,9 @@ type Daemon struct {
 	// sender volume can arrive together; the durable write and the mixer apply
 	// must settle in the same order for all of them.
 	volumeMu sync.Mutex
+	// Restore only while no other master-volume write superseded our mute.
+	speakerMuteRevision uint64
+	speakerMutePrevious float64
 
 	btMu           sync.Mutex
 	btInit         bool
@@ -480,19 +485,19 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	}
 	d := &Daemon{
 		cfg: cfg, ctx: ctx, cancel: cancel, clock: clock, logs: logs, bootID: ids.New("boot"),
-		hardwareSerial:    readHardwareSerialAt(serialPath, serialFields),
-		internalToken:     internalToken,
-		prov:              map[string]provenance.Result{},
-		invocations:       map[string]*invocationRecord{},
-		pending:           map[string][]*invocationRecord{},
-		delivery:          map[string]runDelivery{},
-		activations:       map[string]activationGrant{},
-		lastSel:           map[string]string{},
-		runSubs:           map[int]chan supervisor.Run{},
-		closing:           make(chan struct{}),
-		uiChanges:         uichanges.New(),
-		installSlot:       make(chan struct{}, 1),
-		physicalMicKnown:  !cfg.Profile.Input.PhysicalMicSwitch,
+		hardwareSerial:   readHardwareSerialAt(serialPath, serialFields),
+		internalToken:    internalToken,
+		prov:             map[string]provenance.Result{},
+		invocations:      map[string]*invocationRecord{},
+		pending:          map[string][]*invocationRecord{},
+		delivery:         map[string]runDelivery{},
+		activations:      map[string]activationGrant{},
+		lastSel:          map[string]string{},
+		runSubs:          map[int]chan supervisor.Run{},
+		closing:          make(chan struct{}),
+		uiChanges:        uichanges.New(),
+		installSlot:      make(chan struct{}, 1),
+		physicalMicKnown: !cfg.Profile.Input.PhysicalMicSwitch,
 	}
 	if cfg.Profile.LED.StockVolumeAnimation != "" {
 		d.stockVolume, err = loadStockVolumeAnimation(cfg.Profile.LED.StockVolumeAnimation, cfg.Profile.LED.StockVolumeMuteAnimation)
@@ -582,6 +587,25 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.pres = presentations.NewManager(clock, logs, func(resourceID string) {
 		d.router.Recompute(resourceID, "presentation changed")
 	})
+	stockRing := make(map[string]*presentations.StockRingAnimation)
+	for id, path := range map[string]string{
+		"system.ring.assistant.listening": cfg.Profile.LED.StockAssistantListening,
+		"system.ring.assistant.ready":     cfg.Profile.LED.StockAssistantReady,
+		"system.ring.assistant.thinking":  cfg.Profile.LED.StockAssistantThinking,
+		"system.ring.assistant.speaking":  cfg.Profile.LED.StockAssistantSpeaking,
+		"system.ring.assistant.error":     cfg.Profile.LED.StockAssistantError,
+	} {
+		if path == "" {
+			continue
+		}
+		animation, err := presentations.LoadStockRingAnimation(path)
+		if err != nil {
+			logs.Warnf("daemon", "", "stock assistant ring %s unavailable: %v", id, err)
+			continue
+		}
+		stockRing[id] = animation
+	}
+	d.pres.SetStockRingAnimations(stockRing)
 	d.router = routing.New(clock, logs, d.pres)
 	d.router.SetOnChange(d.applyRouting)
 	for resourceID, info := range d.resources {
@@ -646,30 +670,33 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		StockVolumeCurve: cfg.Profile.Audio.StockVolumeCurve,
 		IndicationActive: d.indicationActive,
 		IndicationCue:    d.audibleMicIndication,
-		WatchdogGraceMS:  5000,
+		DefaultAssistantEligible: func(appID string) bool {
+			return d.router.IsUncapturedDefault("role.voice_assistant", appID)
+		},
+		WatchdogGraceMS: 5000,
 		// Delivery is also checked per chunk; the 250 ms poll bounds how long a
 		// lost indication can keep a capture alive before termination.
 		WatchdogPollMS: 250,
 	})
 	d.sysMedia = newSystemMediaController(d)
 	d.input = input.NewManager(ctx, clock, logs, touchCaps(d.dev.Touch()), d.touchState, input.Handlers{
-		VolumeUp:         func() bool { return d.adjustVolume(5) },
-		VolumeDown:       func() bool { return d.adjustVolume(-5) },
-		VolumeLevel:      func() float64 { return d.user.Get().Values.MasterVolume },
-		VolumeRestore:    d.restoreVolumeAfterFullSwipe,
-		MicToggle:        func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
-		MicSwitch:        func(state int) { d.handlePhysicalMicSwitch(state) },
-		CoordinatePanel:  d.dev.Platform() == backend.PlatformFatCapsulaStock,
+		VolumeUp:               func() bool { return d.adjustVolume(5) },
+		VolumeDown:             func() bool { return d.adjustVolume(-5) },
+		VolumeLevel:            func() float64 { return d.user.Get().Values.MasterVolume },
+		VolumeRestore:          d.restoreVolumeAfterFullSwipe,
+		MicToggle:              func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
+		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
+		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,
 		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
-		Release:          d.sendTouchRelease,
-		HoldToTalk:       func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
-		DismissAlert:     d.dismissFrameworkAlerts,
-		DismissAssistant: func() bool { return d.dismissAssistantTurn() },
-		PrimaryActive:    d.clockPrimaryActive,
-		PrimaryGesture:   d.clockPrimaryGesture,
-		MediaToggle:      d.sysMedia.Toggle,
-		MediaPrevious:    d.sysMedia.Previous,
-		MediaNext:        d.sysMedia.Next,
+		Release:                d.sendTouchRelease,
+		HoldToTalk:             func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
+		DismissAlert:           d.dismissFrameworkAlerts,
+		DismissAssistant:       func() bool { return d.dismissAssistantTurn() },
+		PrimaryActive:          d.clockPrimaryActive,
+		PrimaryGesture:         d.clockPrimaryGesture,
+		MediaToggle:            d.sysMedia.Toggle,
+		MediaPrevious:          d.sysMedia.Previous,
+		MediaNext:              d.sysMedia.Next,
 	})
 	go d.sysMedia.Run(ctx)
 	d.wake = wakeword.NewManager(ctx, clock, logs, d.wakeModels())
@@ -886,12 +913,20 @@ func (d *Daemon) Run() error {
 			d.logs.Errorf("webui", "", "init failed: %v", err)
 		} else {
 			web.Apps = d.reg
+			web.InstallOfficial = func(ctx context.Context, r io.Reader, id, version string) (*frameworkv1.InstallApplicationResult, error) {
+				out, err := d.installPackageStream(ctx, r, nil, id, version)
+				if err != nil {
+					return nil, err
+				}
+				return &frameworkv1.InstallApplicationResult{Application: d.appProto(out.App), Replaced: out.Replaced, PreviousVersion: out.PreviousVersion}, nil
+			}
 			web.DataDir = d.cfg.DataDir
 			web.UserSettings = d.user
 			web.Assets = d.assets
 			web.Wifi = d.wifiMgr
 			web.Bluetooth = d.bt
 			web.Wakeword = d.wake
+			web.SaveFalseDetection = d.saveFalseDetection
 			d.web = web
 			go func() {
 				if err := web.Run(d.ctx); err != nil {

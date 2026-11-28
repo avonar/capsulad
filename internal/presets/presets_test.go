@@ -6,6 +6,39 @@ import (
 	"capsulad/internal/backend"
 )
 
+func TestAssistantEffectsAreVisibleAndGeometryAware(t *testing.T) {
+	for _, id := range []string{
+		"system.ring.assistant.ready", "system.ring.assistant.listening",
+		"system.ring.assistant.thinking", "system.ring.assistant.speaking",
+		"system.ring.assistant.error",
+	} {
+		info, ok := Lookup(id)
+		if !ok || info.Kind != KindRingEffect {
+			t.Fatalf("%s is not discoverable", id)
+		}
+		for _, n := range []int{1, 8, 12} {
+			for _, phase := range []float64{0, 0.25, 1} {
+				px, err := RingFrame(id, nil, n, phase)
+				if err != nil || len(px) != n {
+					t.Fatalf("%s: %v", id, err)
+				}
+				visible := false
+				for _, p := range px {
+					visible = visible || p != (backend.RGB{})
+				}
+				if !visible {
+					t.Fatalf("%s is dark at %v", id, phase)
+				}
+			}
+		}
+	}
+	dim, _ := RingFrame("system.ring.assistant.listening", Params{"level": 0.0}, 12, 0)
+	loud, _ := RingFrame("system.ring.assistant.listening", Params{"level": 1.0}, 12, 0)
+	if loud[0].G <= dim[0].G {
+		t.Fatal("listening level did not increase brightness")
+	}
+}
+
 func TestSpinnerRendersAndValidates(t *testing.T) {
 	px, err := RingFrame("system.ring.spinner", Params{"speed": 0.5, "tail": int64(3)}, 12, 0.25)
 	if err != nil {

@@ -58,7 +58,9 @@ func TestMiniVolumeRingAndSegmentLifecycle(t *testing.T) {
 	d.osdMu.Lock()
 	first, ringPres, segmentPres := d.osdGen, d.osdRingPres, d.osdPres
 	ringCapture, segmentCapture := d.osdRingCapture, d.osdCapture
-	if d.osdTimer != nil { d.osdTimer.Stop() }
+	if d.osdTimer != nil {
+		d.osdTimer.Stop()
+	}
 	d.osdMu.Unlock()
 	if ringPres == nil || ringCapture == "" || segmentPres == nil || segmentCapture == "" {
 		t.Fatal("missing volume captures")
@@ -69,13 +71,19 @@ func TestMiniVolumeRingAndSegmentLifecycle(t *testing.T) {
 	}
 	for i, pixel := range pixels {
 		want := backend.RGB{}
-		if i < 6 { want.G = 255 }
-		if pixel != want { t.Fatalf("pixel %d = %v, want %v", i, pixel, want) }
+		if i < 6 {
+			want.G = 255
+		}
+		if pixel != want {
+			t.Fatalf("pixel %d = %v, want %v", i, pixel, want)
+		}
 	}
 	d.showVolumeOSD(0)
 	d.osdMu.Lock()
 	ringPres, segmentPres = d.osdRingPres, d.osdPres
-	if d.osdTimer != nil { d.osdTimer.Stop() }
+	if d.osdTimer != nil {
+		d.osdTimer.Stop()
+	}
 	d.osdMu.Unlock()
 	d.expireVolumeOSD(first)
 	d.osdMu.Lock()
@@ -85,15 +93,25 @@ func TestMiniVolumeRingAndSegmentLifecycle(t *testing.T) {
 		t.Fatal("stale expiry removed new captures")
 	}
 	pixels, ok = ringPres.RenderRing(d.dev.Ring().Caps(), d.clock.NowNS())
-	if !ok { t.Fatal("zero ring not rendered") }
-	for _, p := range pixels { if p != (backend.RGB{}) { t.Fatalf("zero ring = %v", pixels) } }
+	if !ok {
+		t.Fatal("zero ring not rendered")
+	}
+	for _, p := range pixels {
+		if p != (backend.RGB{}) {
+			t.Fatalf("zero ring = %v", pixels)
+		}
+	}
 	cells, _, _, ok := segmentPres.RenderSegment(d.dev.Segment().Caps())
-	if !ok || !slices.Equal(cells, volumeCells(0)) { t.Fatalf("zero segment = %v", cells) }
+	if !ok || !slices.Equal(cells, volumeCells(0)) {
+		t.Fatalf("zero segment = %v", cells)
+	}
 	d.hideVolumeOSD()
 	d.osdMu.Lock()
 	released := d.osdRingPres == nil && d.osdRingCapture == "" && d.osdPres == nil && d.osdCapture == ""
 	d.osdMu.Unlock()
-	if !released { t.Fatal("volume captures survived cancellation") }
+	if !released {
+		t.Fatal("volume captures survived cancellation")
+	}
 	if d.router.Current(ringID).SelectedCaptureID != "" || d.router.Current(segmentID).SelectedCaptureID != "" {
 		t.Fatal("volume capture remains selected")
 	}
@@ -111,19 +129,29 @@ func TestMiniVolumePreservesMicrophoneRingCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture, err := d.router.Acquire(ringID, indicator.AppID, indicator.RunID, indicator.ID, routing.TouchNone)
-	if err != nil { t.Fatal(err) }
-	if !d.indicationActive(indicator.AppID) { t.Fatal("listening indication not visible") }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.indicationActive(indicator.AppID) {
+		t.Fatal("listening indication not visible")
+	}
 	d.showVolumeOSD(45)
 	d.osdMu.Lock()
 	ringPres, segmentPres := d.osdRingPres, d.osdPres
-	if d.osdTimer != nil { d.osdTimer.Stop() }
+	if d.osdTimer != nil {
+		d.osdTimer.Stop()
+	}
 	d.osdMu.Unlock()
-	if ringPres == nil || segmentPres == nil { t.Fatal("missing volume presentations") }
+	if ringPres == nil || segmentPres == nil {
+		t.Fatal("missing volume presentations")
+	}
 	if d.router.Current(ringID).SelectedCaptureID != capture.ID || !d.indicationActive(indicator.AppID) {
 		t.Fatal("volume displaced microphone indication")
 	}
 	cells, _, _, ok := segmentPres.RenderSegment(d.dev.Segment().Caps())
-	if !ok || !slices.Equal(cells, volumeCells(45)) { t.Fatalf("volume segment = %v", cells) }
+	if !ok || !slices.Equal(cells, volumeCells(45)) {
+		t.Fatalf("volume segment = %v", cells)
+	}
 	d.hideVolumeOSD()
 	d.router.Release(capture.ID, indicator.AppID, indicator.RunID)
 }
@@ -136,34 +164,52 @@ func TestMiniVolumeYieldsDuringBaselineMicrophoneAdmission(t *testing.T) {
 	d.dev = backend.NewSimulator(backend.SimulatorOptions{})
 	d.user = mustUserStore(t, d.logs)
 	indicator := d.pres.Open(ringID, "listening.app", "run", presentations.Ring)
-	if err := d.pres.Update(indicator, presentations.RingFrame([]backend.RGB{{R: 255}})); err != nil { t.Fatal(err) }
+	if err := d.pres.Update(indicator, presentations.RingFrame([]backend.RGB{{R: 255}})); err != nil {
+		t.Fatal(err)
+	}
 	d.router.SetDefault(ringID, indicator.AppID)
 	d.audio = audio.NewManager(d.ctx, d.clock, d.logs, d.dev.Audio(), audio.Options{
 		IndicationActive: d.indicationActive,
 		IndicationCue: func(string) error {
 			d.showVolumeOSD(65)
-			if !d.indicationActive(indicator.AppID) { t.Error("volume interrupted admission cue") }
+			if !d.indicationActive(indicator.AppID) {
+				t.Error("volume interrupted admission cue")
+			}
 			return nil
 		},
 	})
 	defer d.audio.Close()
 	d.showVolumeOSD(45)
-	if d.indicationActive(indicator.AppID) { t.Fatal("volume did not cover baseline before admission") }
+	if d.indicationActive(indicator.AppID) {
+		t.Fatal("volume did not cover baseline before admission")
+	}
 	d.beginVolumeMicAdmission()
-	if !d.indicationActive(indicator.AppID) { t.Fatal("admission did not restore baseline") }
+	if !d.indicationActive(indicator.AppID) {
+		t.Fatal("admission did not restore baseline")
+	}
 	capture, err := d.audio.StartCapture(indicator.AppID, indicator.RunID, audio.CaptureEndpoint, backend.AudioFormat{}, 0, "", "")
 	d.endVolumeMicAdmission()
-	if err != nil { t.Fatalf("baseline microphone capture denied: %v", err) }
+	if err != nil {
+		t.Fatalf("baseline microphone capture denied: %v", err)
+	}
 	defer d.audio.StopCapture(capture.ID())
 	d.showVolumeOSD(70)
-	if !d.indicationActive(indicator.AppID) { t.Fatal("volume interrupted active capture") }
+	if !d.indicationActive(indicator.AppID) {
+		t.Fatal("volume interrupted active capture")
+	}
 	d.osdMu.Lock()
 	segment := d.osdPres
-	if d.osdTimer != nil { d.osdTimer.Stop() }
+	if d.osdTimer != nil {
+		d.osdTimer.Stop()
+	}
 	d.osdMu.Unlock()
-	if segment == nil { t.Fatal("missing segment feedback during capture") }
+	if segment == nil {
+		t.Fatal("missing segment feedback during capture")
+	}
 	cells, _, _, ok := segment.RenderSegment(d.dev.Segment().Caps())
-	if !ok || !slices.Equal(cells, volumeCells(70)) { t.Fatalf("segment = %v", cells) }
+	if !ok || !slices.Equal(cells, volumeCells(70)) {
+		t.Fatalf("segment = %v", cells)
+	}
 	d.hideVolumeOSD()
 }
 
@@ -459,4 +505,73 @@ func TestRingAppStopStartRestoresBaseline(t *testing.T) {
 	if _, ok := d.pres.Get(before.SelectedPresentation); ok {
 		t.Fatal("the stopped run's baseline presentation survived")
 	}
+}
+
+func TestQuietCaptureRingSegmentClearedOnMicAdmission(t *testing.T) {
+	const ringID, segmentID = "light.ring.main", "display.segment.front"
+	d := feedbackTestDaemon(t,
+		&frameworkv1.ResourceInfo{ResourceId: ringID, Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING},
+		&frameworkv1.ResourceInfo{ResourceId: segmentID, Kind: frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY})
+	d.dev = backend.NewSimulator(backend.SimulatorOptions{})
+
+	ringPres := d.pres.Open(ringID, routing.SystemAppID, "", presentations.Ring)
+	ringPres.CaptureOnly = true
+	if err := d.pres.Update(ringPres, presentations.RingFrame([]backend.RGB{{R: 1}})); err != nil {
+		t.Fatal(err)
+	}
+	segmentPres := d.pres.Open(segmentID, routing.SystemAppID, "", presentations.Segment)
+	segmentPres.CaptureOnly = true
+	if err := d.pres.Update(segmentPres, presentations.SegmentFrame([]uint16{1}, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	ringCap, err := d.router.AcquireQuiet(ringID, routing.SystemAppID, "", ringPres.ID, routing.TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segmentCap, err := d.router.AcquireQuiet(segmentID, routing.SystemAppID, "", segmentPres.ID, routing.TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d.router.SetDefault(ringID, routing.SystemAppID)
+	d.router.SetDefault(segmentID, routing.SystemAppID)
+	if sel := d.router.Current(ringID); sel.SelectedCaptureID != ringCap.ID {
+		t.Fatal("quiet ring capture did not select its presentation")
+	}
+	if sel := d.router.Current(segmentID); sel.SelectedCaptureID != segmentCap.ID {
+		t.Fatal("quiet segment capture did not select its presentation")
+	}
+
+	d.beginVolumeMicAdmission()
+	for _, c := range []*routing.Capture{ringCap, segmentCap} {
+		for _, cap := range d.router.ActiveCaptures(c.ResourceID) {
+			if cap.ID == c.ID {
+				t.Fatalf("quiet capture %s survived microphone admission", c.ID)
+			}
+		}
+	}
+	if sel := d.router.Current(ringID); sel.SelectedPresentation == ringPres.ID {
+		t.Fatal("released quiet ring presentation reused as baseline")
+	}
+	if sel := d.router.Current(segmentID); sel.SelectedPresentation == segmentPres.ID {
+		t.Fatal("released quiet segment presentation reused as baseline")
+	}
+
+	// Reject while admission is active.
+	if _, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, ringPres.ID, routing.TouchNone, true); err == nil {
+		t.Fatal("quiet capture accepted during microphone admission")
+	}
+	d.endVolumeMicAdmission()
+
+	// Reject while a microphone indication is active.
+	d.indicatorMu.Lock()
+	d.micCaptureID = "mic"
+	d.indicatorMu.Unlock()
+	if _, err := d.acquireAppCapture(routing.SystemAppID, "", segmentID, segmentPres.ID, routing.TouchNone, true); err == nil {
+		t.Fatal("quiet capture accepted during microphone indication")
+	}
+	d.indicatorMu.Lock()
+	d.micCaptureID = ""
+	d.indicatorMu.Unlock()
 }

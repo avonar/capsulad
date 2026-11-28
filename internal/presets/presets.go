@@ -47,6 +47,28 @@ type Params map[string]any
 
 var catalog = []Info{
 	{
+		ID: "system.ring.assistant.ready", Kind: KindRingEffect, DisplayName: "Assistant ready",
+		Description: "Ready indication; stock assets are optional and platform-specific.",
+	},
+	{
+		ID: "system.ring.assistant.listening", Kind: KindRingEffect, DisplayName: "Assistant listening",
+		Description: "Teal microphone indication or optional stock listening animation.",
+		Params:      []ParamDef{{Name: "level", Description: "Normalized microphone level.", Type: "number", Default: 0.0, HasMin: true, Min: 0, HasMax: true, Max: 1}},
+	},
+	{
+		ID: "system.ring.assistant.thinking", Kind: KindRingEffect, DisplayName: "Assistant thinking",
+		Description: "Framework-generated blue clockwise chase.",
+	},
+	{
+		ID: "system.ring.assistant.speaking", Kind: KindRingEffect, DisplayName: "Assistant speaking",
+		Description: "Framework-generated green reply indication, with optional output level.",
+		Params:      []ParamDef{{Name: "level", Description: "Normalized output level.", Type: "number", Default: 0.0, HasMin: true, Min: 0, HasMax: true, Max: 1}},
+	},
+	{
+		ID: "system.ring.assistant.error", Kind: KindRingEffect, DisplayName: "Assistant error",
+		Description: "Framework-generated red error pulse.",
+	},
+	{
 		ID: "system.ring.spinner", Kind: KindRingEffect, DisplayName: "Spinner",
 		Description: "A rotating head with a soft fading tail.",
 		Params: []ParamDef{
@@ -290,6 +312,34 @@ func RingFrame(presetID string, params Params, pixels int, t float64) ([]backend
 	}
 	out := make([]backend.RGB, pixels)
 	switch presetID {
+	case "system.ring.assistant.ready", "system.ring.assistant.listening", "system.ring.assistant.speaking":
+		color, floor := (backend.RGB{G: 128, B: 128}), 0.10
+		if presetID == "system.ring.assistant.speaking" {
+			color, floor = backend.RGB{G: 192, B: 96}, 0.18
+		}
+		level := 0.0
+		if presetID != "system.ring.assistant.ready" {
+			level = paramFloat(vals, "level")
+		}
+		pixel := scale(color, floor+(1-floor)*level)
+		for i := range out {
+			out[i] = pixel
+		}
+	case "system.ring.assistant.thinking":
+		phase := math.Mod(t/1.1, 1)
+		for i := range out {
+			distance := math.Abs(float64(i)/float64(pixels) - phase)
+			if distance > 0.5 {
+				distance = 1 - distance
+			}
+			head := math.Max(0, 1-distance/0.25)
+			out[i] = scale(backend.RGB{G: 64, B: 255}, 0.14+0.86*head*head)
+		}
+	case "system.ring.assistant.error":
+		level := 0.35 + 0.65*(0.5+0.5*math.Sin(t*4))
+		for i := range out {
+			out[i] = scale(backend.RGB{R: 220, G: 32, B: 32}, level)
+		}
 	case "system.ring.spinner":
 		speed := paramFloat(vals, "speed")
 		color := paramRGB(vals, "color")

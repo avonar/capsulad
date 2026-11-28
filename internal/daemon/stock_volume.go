@@ -198,7 +198,7 @@ func (d *Daemon) showStockVolumeOSD(pct int) {
 		}
 	}
 	if d.osdCapture == "" {
-		if cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, d.osdPres.ID, routing.TouchNone); err == nil { d.osdCapture = cap.ID }
+		if cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, d.osdPres.ID, routing.TouchNone, false); err == nil { d.osdCapture = cap.ID }
 	}
 	d.stockVolumeState.set(d.stockVolume, pct, time.Now())
 }

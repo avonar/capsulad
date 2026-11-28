@@ -9,6 +9,8 @@ import {
   appStorage,
   installPackage,
   installPackageFromURL,
+  officialApps,
+  installOfficialApp,
   MAX_PACKAGE_BYTES,
   packageFileError,
   packageURLError
@@ -20,6 +22,7 @@ import {
 // component only refuses obviously unusable input before a transfer starts.
 
 const emit = defineEmits(['close', 'installed'])
+defineProps({ runs: { type: Array, default: () => [] }, selectedProviders: { type: Object, default: () => ({}) } })
 const { t } = useI18n()
 
 const storage = ref(null)
@@ -33,11 +36,15 @@ const error = ref('')
 const fileBusy = ref(false)
 const urlBusy = ref(false)
 const progress = ref(0)
+const catalog = ref([])
+const catalogLoading = ref(true)
+const catalogError = ref('')
+const catalogBusy = ref(false)
 const fileInput = useTemplateRef('fileInput')
 
 let activeController = null
 
-const busy = computed(() => fileBusy.value || urlBusy.value)
+const busy = computed(() => fileBusy.value || urlBusy.value || catalogBusy.value)
 
 const storagePercent = computed(() => {
   if (!storage.value?.available) return null
@@ -79,12 +86,52 @@ async function loadStorage() {
   }
 }
 
-onMounted(loadStorage)
+onMounted(() => { loadStorage(); loadCatalog() })
 onUnmounted(() => {
   storageController.abort()
   activeController?.abort()
 })
 
+
+async function loadCatalog() {
+  try {
+    catalog.value = await officialApps({ signal: storageController.signal })
+  } catch (err) {
+    if (err?.name !== 'AbortError') catalogError.value = err?.message || t('install.catalogFailed')
+  } finally { catalogLoading.value = false }
+}
+
+function catalogName(id) {
+  const key = ({
+    'org.capsulad.airplay': 'airplay',
+    'org.capsulad.cadence': 'cadence',
+    'org.capsulad.dumbassistant': 'dumbassistant',
+    'org.capsulad.homeassistant': 'homeassistant',
+    'org.capsulad.marusia': 'marusia',
+    'org.capsulad.opencapsula': 'opencapsula',
+    'org.capsulad.pa': 'pa',
+    'org.capsulad.radio': 'radio',
+    'org.capsulad.simon': 'simon',
+    'org.capsulad.soundboard': 'soundboard'
+  })[id]
+  return key ? t(`install.catalogNames.${key}`) : id
+}
+
+async function installCatalog(offer) {
+  if (busy.value) return
+  error.value = ''
+  catalogBusy.value = true
+  const controller = new AbortController()
+  activeController = controller
+  try {
+    const result = await installOfficialApp(offer.id, offer.version, offer.token, { signal: controller.signal })
+    emit('installed', result)
+    emit('close')
+  } catch (err) { reportFailure(err) } finally {
+    if (activeController === controller) activeController = null
+    catalogBusy.value = false
+  }
+}
 function cancelled(err) {
   return err?.name === 'AbortError' || err?.message === t('errors.installCancelled')
 }
@@ -223,6 +270,27 @@ function onDrop(event) {
 
     <p v-if="storageLoading" class="mt-1 text-xs text-base-content/60">{{ $t('install.checkingFilesystem') }}</p>
     <p v-else-if="storageError" class="mt-1 text-xs text-warning">{{ storageError }}</p>
+
+    <section class="mt-4" aria-labelledby="official-apps-title">
+      <h3 id="official-apps-title" class="font-semibold">{{ $t('install.catalogTitle') }}</h3>
+      <p v-if="catalogLoading" role="status" class="text-sm">{{ $t('install.catalogLoading') }}</p>
+      <p v-else-if="catalogError" role="alert" class="text-sm text-warning">{{ catalogError }}</p>
+      <p v-else-if="!catalog.length" class="text-sm">{{ $t('install.catalogEmpty') }}</p>
+      <div v-for="offer in catalog" :key="offer.id" class="mt-2 rounded border border-base-300 p-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <div class="font-medium">{{ catalogName(offer.id) }}</div>
+            <div class="text-xs text-base-content/60">{{ $t('install.catalogVersion', { version: offer.version }) }} · {{ $t('install.catalogState.' + offer.state) }}<span v-if="offer.installed"> · {{ $t('install.installedVersion', { version: offer.installed }) }}</span></div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="busy || offer.state === 'installed' || runs.some(run => run.appId === offer.id)" @click="installCatalog(offer)">
+            {{ $t(offer.state === 'update' ? 'install.update' : 'install.install') }}
+          </button>
+        </div>
+        <p v-if="runs.some(run => run.appId === offer.id)" class="mt-2 text-xs text-warning">{{ $t('install.stopFirst') }}</p>
+        <p v-if="selectedProviders[offer.id]" class="mt-2 text-xs text-warning">{{ $t('install.selectedProvider') }}</p>
+      </div>
+      <p v-if="catalogBusy" class="mt-2 text-sm" role="status">{{ $t('install.downloading') }}</p>
+    </section>
 
     <p class="mt-3 text-sm">
       {{ $t('install.choosePackage') }}

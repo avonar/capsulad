@@ -100,7 +100,7 @@ CI is split the same way:
 
 - `.github/workflows/ci.yml` runs on pull requests, `main` and as the release gate.
 - `.github/workflows/release-core.yml` runs on `v*` tags and publishes `release.json`
-  plus the three platform bundles as the repository's latest release.
+  plus the four platform bundles as the repository's latest stable release.
 - `.github/workflows/release-apps.yml` runs on `apps-*` tags and updates the rolling
   `apps` prerelease with `apps.json` and the libc-prefixed app archives.
 
@@ -108,6 +108,11 @@ Both release workflows build on native arm64 runners inside the pinned builder i
 `tools/release.sh` maps a platform to its libc and boot hook, assembles the bundles, and
 stages the flat GitHub assets. The app channel is marked prerelease so `latest/download/`
 continues to resolve the core release.
+Publish a compatible core before publishing assistant packages that require new
+framework presets or RPCs. The app workflow records the latest core tag in
+`apps.json`; verify it identifies that compatible release before tagging `apps-*`.
+Bump the package version whenever an installed app's behavior or binary changes,
+so the catalog can offer the update rather than treating it as already installed.
 
 The core release is titled `capsulad v<version>` and its body is the annotated tag message
 (or `TODO` for a tag without one) followed by the six installer download links. The `apps`
@@ -386,7 +391,8 @@ capsulad                    daemon binary
 capsulad-cli                CLI binary (omitted with BUNDLE_CLI=0)
 lib/                        native runtime, metadata and headers
 apps/*.tar.gz               application packages
-boot/S99btctl.sh            boot hook
+boot/S99capsulad.sh         stock service
+boot/S99sysmon.sh           stock rcS dispatcher
 ```
 
 `lib/` carries regular files only: the real runtime library (`libcapsulad.so.1.0.0` on the
@@ -402,6 +408,55 @@ bundle's regular files or from the installed layout. A runtime file whose instal
 byte-identical is skipped rather than rewritten, so redeploying an unchanged runtime needs no
 free space on the data partition and cannot fail there.
 
+### Official core updates
+
+On a supported managed board, `capsulad-cli update check` queries the official
+release channel using the running daemon's platform and version. `update apply
+VERSION` explicitly pins the currently offered upgrade; `update status` reads
+durable progress. Unknown development versions, unsupported boards, unavailable
+channels and downgrades are refused. The equivalent Settings control requires a
+browser session, CSRF proof and explicit confirmation.
+The core publisher refuses to replace a previously published version. Apply
+rechecks that the confirmed version is still offered, then downloads exactly the
+size and SHA-256 pinned by that manifest. Version pinning therefore identifies
+the immutable published release, while the digest detects changed or incomplete
+artifact bytes; neither check independently authenticates the publisher beyond
+the official GitHub channel.
+
+
+Acceptance starts a detached copy of the installed CLI on `/tmp` tmpfs; it is
+not success. One cross-process lock covers download and deployment. The release
+manifest pins the bounded archive and its digest, and staging checks available
+space for the archive, extracted bundle and rollback reserve before stopping the
+daemon. The existing `deploy -restart always` transaction applies the archive
+and performs its normal health and rollback checks. Success is recorded only
+after the running daemon reports the requested version. Status survives daemon
+restarts; an interrupted worker is reported as failed. Inspect
+`<data-dir>/update.log` and any retained staging directory before retrying a
+failed or uncertain deployment.
+
+The CLI uses the managed `<data-dir>/run/hal.sock`; a different `-socket`
+override is rejected. `update check`, `update apply VERSION`, and `update status`
+return JSON. Apply starts work asynchronously. The archive and extracted tree
+share tmpfs with the copied CLI and compressed rollback backup: free space is
+measured after copying the helper, then reserved for the download plus estimated
+extraction and backup before deployment's own preflight.
+For an official update that changes `lib/`, the deployer also snapshots the
+existing runtime tree outside the data filesystem before stopping the daemon.
+The snapshot is bounded by the deployment file, total-byte and entry limits;
+insufficient staging space or unsupported special files refuse the update.
+Rollback restores that tree, including symbolic links, before restarting the
+previous daemon. A failed restoration retains the snapshot for recovery.
+
+The session-only browser API is `GET /api/update/check` (`current`, `latest`,
+`available`), `POST /api/update/apply` with JSON `{"version":"…","confirm":true}`,
+and `GET /api/update/status`. The latter returns `state`, optional `version`
+and `error`, and `updated_at`. States are `idle`, `starting`, `downloading`,
+`deploying`, `succeeded`, and `failed`; HTTP 202 means only that a worker was
+started. Errors are JSON objects with an `error` string.
+### Manual deployment
+
+
 `capsulad-cli deploy PATH [-init-script PATH] [-restart auto|always|never] [-dry-run]
 [-staging DIR] [-timeout DURATION]` accepts that directory or the tarball. `capsulad-cli`
 itself is optional in a device bundle: the running CLI installs a daemon without
@@ -410,12 +465,12 @@ then not a build prerequisite either, a CLI-free bundle can be assembled from th
 app outputs alone. Flags:
 
 - `-dry-run` stages and validates the bundle and prints the plan; nothing durable changes.
-- `-init-script` selects the boot service (default `/etc/init.d/S99btctl.sh`).
+- `-init-script` selects the boot service (stock default `/etc/init.d/S99capsulad.sh`; Alpine uses `/etc/init.d/capsulad`).
 - `-restart auto` (default) restarts when the bundle carries a daemon, `lib/` or apps.
   `always` restarts unconditionally. `never` installs without stopping or restarting the
   daemon and without installing the boot hook; replacing the daemon binary is refused while a
   daemon still answers on the framework socket (stop it first, or use `auto`), and a daemon
-  that is already stopped stays stopped until `S99btctl.sh start` or the next boot.
+  that is already stopped stays stopped until `S99capsulad.sh start` or the next boot.
 - `-staging DIR` puts staging below `DIR`; the default is the operating system temporary
   directory (`/tmp/capsulad-deploy-*`). Staging inside `<data-dir>` is always rejected.
   Symlinks are resolved before the check, and staging on the data *filesystem* is allowed
@@ -459,11 +514,10 @@ The steps, in order:
 5. Install or update packages, then replace managed files in `<data-dir>/lib` (each file
    written beside its target and renamed) — with the daemon stopped, so a selected provider
    app is replaced without a stop-for-restart round trip.
-6. Install the boot hook when the bundle carries it and a restart is scheduled: the existing
-   `/etc/init.d/S99btctl.sh` is copied to `<init-script>.prev` and the new hook is written in
-   place. Both steps copy instead of renaming because the hook lives on the overlayfs root,
-   where renaming a lower-layer file fails with `EINVAL`. Doing this before the binaries keeps
-   the post-handback window free of everything but the daemon.
+6. On stock, preserve the exact existing vendor supervisor, then install the
+   canonical service and the pre-listed `S99sysmon.sh` dispatcher with transient
+   rollback copies. The Bluetooth hook is not replaced. Overlay files are
+   copied in place because renaming a lower-layer file can fail with `EINVAL`.
 7. Replace `capsulad-cli` when the bundle carries it, then `capsulad`. A staged file on the
    target filesystem is renamed into place, and the replaced binary is kept as `<name>.prev`.
    A staged file elsewhere (the normal case, since staging is on the temporary filesystem)
@@ -492,9 +546,11 @@ The steps, in order:
    otherwise a child can keep the installer's transport open after the hook
    exits. The CLI does not close a child's output pipe to force completion.
 
-A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or `boot/S99btctl.sh` is
-rejected as having no actionable payload. Nothing is written outside `<data-dir>` except
-the boot hook.
+A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or a boot service
+is rejected as having no actionable payload. A stock boot payload requires both
+stock boot files; old bundle shapes are refused. Legacy `/data/capsdemo` and
+`/data/local/capsulad` installations require the manual recovery procedure in
+the [installer guide](../installer/README.md#cleanup-is-retire-only).
 
 ### CLI-free bundles
 
@@ -509,7 +565,7 @@ make deploy-bundle BUNDLE_CLI=0 GOOS=linux GOARCH=arm64 \
 adb -s <device> push build/bin/capsulad-cli /tmp/capsulad-cli
 adb -s <device> push build/deploy-bundle /tmp/capsulad-bundle
 adb -s <device> shell chmod 0755 /tmp/capsulad-cli
-adb -s <device> shell /tmp/capsulad-cli -data-dir /data/capsdemo \
+adb -s <device> shell /tmp/capsulad-cli -data-dir /data/capsulad \
   deploy /tmp/capsulad-bundle -timeout 60s
 ```
 
@@ -523,7 +579,7 @@ remains the device's recovery copy but must be refreshed deliberately when the C
 A board without an installed CLI needs the `/tmp` push again after every reboot before the
 next deploy or recovery. Do not run the CLI from `/data` while the same deployment replaces
 it; run the pushed `/tmp` copy as above. An interrupted deployment is recovered exactly as
-under [Over adb](#over-adb) (`S99btctl.sh start` and the installed-binary check); a CLI-free
+under [Over adb](#over-adb) (`S99capsulad.sh start` and the installed-binary check); a CLI-free
 bundle changes where the operator runs the CLI, not the rollback path.
 
 Storage tradeoff: a CLI-free bundle removes the CLI's bytes from the tarball and from the
@@ -540,9 +596,9 @@ bundle there:
 ```sh
 # Build for the device, then assemble the bundle on the build host.
 adb -s <device> push build/linux-arm64/<build>/bundle /tmp/capsulad-bundle
-adb shell /tmp/capsulad-bundle/capsulad-cli -data-dir /data/capsdemo \
+adb shell /tmp/capsulad-bundle/capsulad-cli -data-dir /data/capsulad \
   deploy /tmp/capsulad-bundle -timeout 60s
-adb shell /data/capsdemo/capsulad -health -socket /data/capsdemo/run/hal.sock
+adb shell /data/capsulad/capsulad -health -socket /data/capsulad/run/hal.sock
 ```
 
 The bundle may be pushed as a directory or as the `.tar.gz`; a directory avoids a second
@@ -556,7 +612,7 @@ init helper:
 ```sh
 # /tmp/deploy.sh
 umask 022
-/tmp/capsulad-bundle/capsulad-cli -data-dir /data/capsdemo deploy /tmp/capsulad-bundle \
+/tmp/capsulad-bundle/capsulad-cli -data-dir /data/capsulad deploy /tmp/capsulad-bundle \
   -staging /run -timeout 180s > /tmp/deploy.log 2>&1
 echo "exit=$?" >> /tmp/deploy.log
 ```
@@ -571,10 +627,10 @@ can pass daemon health while leaving apps unable to traverse those directories.
 Verify the expected app runs reach `APP_READY` after the restart.
 
 If a deployment is cut off between `stopped the daemon` and `restarted`, start the stack with
-`/etc/init.d/S99btctl.sh start` (never by running the daemon by hand) and check the installed
+`/etc/init.d/S99capsulad.sh start` (never by running the daemon by hand) and check the installed
 binary's md5 before retrying. Staging defaults to `/tmp/capsulad-deploy-*`; the bundle itself
 can live on `/run` when vendor files consume `/tmp`. Run the CLI from the pushed bundle so
-the installed `/data/capsdemo/capsulad-cli` is not the executable being replaced. Keep a host
+the installed `/data/capsulad/capsulad-cli` is not the executable being replaced. Keep a host
 rollback copy of `capsulad` and `capsulad-cli` (`adb pull`) until the health gate and the
 app/web checks pass; a reset during the direct daemon write can leave a truncated target.
 
@@ -596,7 +652,7 @@ up to it — so the effective keepalive period is the cadence itself.
 On this kernel the timer cannot be disarmed at all: the magic close (`'V'`) is ignored and
 `WDIOC_SETOPTIONS(WDIOS_DISABLECARD)` returns `ENOTTY`. That is
 `profile.Watchdog.Nowayout: true`, and it means `Close` is not a stop button. A graceful stop
-(`SIGTERM`, `S99btctl.sh stop`) therefore hands the descriptor to a detached BusyBox `sh`
+(`SIGTERM`, `S99capsulad.sh stop`) therefore hands the descriptor to a detached BusyBox `sh`
 feeder (`run/watchdog.feeder`, `run/watchdog.handback`) instead of closing it.
 
 The release rule is deliberately conservative and does not depend on that field: a close is only
@@ -616,7 +672,7 @@ resets, into a fresh boot that the boot service owns. The feeder runs `/bin/sh`,
 image, so it pins no inode on `/data`; a feeder left by an older release is a copy of that daemon
 and pins its 40 MiB inode.
 
-`S99btctl.sh start` asks the feeder for the timer back before it launches the daemon, and the
+`S99capsulad.sh start` asks the feeder for the timer back before it launches the daemon, and the
 daemon asks again before its first `open`, so the boot service never starts into an `EBUSY`
 open. `disable` and the vendor fallback release the feeder before starting the vendor chain,
 which then owns the timer again.
@@ -644,12 +700,12 @@ after the board reboots rather than assuming the binary is complete.
 
 Operating consequences:
 
-- `S99btctl.sh stop` alone does not leave the speaker running indefinitely. The feeder covers a
+- `S99capsulad.sh stop` alone does not leave the speaker running indefinitely. The feeder covers a
   restart, an upgrade and a short inspection window (5 min); after that the board resets. To
   take the framework out of service, run `disable`, which releases the feeder and gives the
   timer back to the vendor chain.
 - Never `kill -9` a feeder: on a nowayout timer the last feeder is the only thing keeping the
-  board alive, and killing it is the reset path. `capsulad stop`, `S99btctl.sh` and the deploy
+  board alive, and killing it is the reset path. `capsulad stop`, `S99capsulad.sh` and the deploy
   tool all use the handback marker instead. `supersedeVendor` skips any process whose argv
   carries `capsulad-watchdog-feeder` (or the older `__capsulad_watchdog_feeder`) and asks it
   to release rather than signalling it.
@@ -663,23 +719,23 @@ Operating consequences:
 ## Device layout and boot hook
 
 ```text
-/data/capsdemo/capsulad
-/data/capsdemo/capsulad-cli
-/data/capsdemo/lib/               libcapsulad.so.1.0.0, capsulad-native.json, script hosts, include/
-/data/capsdemo/apps/<app_id>/
-/data/capsdemo/assets/
-/data/capsdemo/run/hal.sock
-/data/capsdemo/security/
-/data/capsdemo/capsulad.log       active daemon log (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
-/etc/init.d/S99btctl.sh
+/data/capsulad/capsulad
+/data/capsulad/capsulad-cli
+/data/capsulad/lib/               libcapsulad.so.1.0.0, capsulad-native.json, script hosts, include/
+/data/capsulad/apps/<app_id>/
+/data/capsulad/assets/
+/data/capsulad/run/hal.sock
+/data/capsulad/security/
+/data/capsulad/capsulad.log       active daemon log (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
+/etc/init.d/S99capsulad.sh
+/etc/init.d/S99sysmon.sh          pre-listed dispatcher
 ```
 
 The hook prepares state, pins the Bluetooth UART IRQ, retires/restores the vendor assistant
 scripts, starts the daemon, gates on `capsulad -health`, and falls back to the vendor chain.
-`S99btctl.sh disable` stops the daemon, restores the vendor scripts, starts the vendor
-chain and moves the hook to `/data/capsdemo/boot/S99btctl.sh.disabled`; running that copy
-with `enable` reinstates it. The stock path name is required: `rcS` expands
-`/etc/init.d/S??*` before the `/data` overlay pivot.
+`S99capsulad.sh disable` stops the daemon and starts the preserved vendor
+supervisor; `enable` resumes the framework. The dispatcher name is required:
+`rcS` expands `/etc/init.d/S??*` before the `/data` overlay pivot.
 
 ## Simulator
 

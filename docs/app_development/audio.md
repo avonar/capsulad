@@ -158,6 +158,23 @@ for ev := range mic.Chunks() {
 }
 ```
 
+## Guarded default-assistant microphone
+
+`OpenDefaultAssistantMic` opens a microphone capture for the configured default
+assistant's reply path. It uses the `CaptureDefaultAssistant` RPC, has no
+activation or pre-roll, and is subject to the normal cue, indication and mute
+gates. The framework revokes it promptly when the configured assistant or
+role changes or the microphone is muted. Older daemons do not implement the
+RPC and return `UNIMPLEMENTED`, so no audio is delivered under a version
+mismatch.
+
+In Go, a slow consumer may miss the initial started event or PCM chunks. Every
+delivered PCM event carries the negotiated format and stream ID; dropped PCM is
+reflected in the next delivered chunk's discontinuity fields. `Done` does not
+depend on draining `Chunks`. Revocation ends the guarded RPC with `CANCELLED`
+rather than an in-band notice, and the native SDK stops delivering queued
+events once it observes terminal status.
+
 ## Playback
 
 `AudioService.Playback` is bidirectional. The first message **must** be `OpenPlayback`; then the
@@ -245,10 +262,11 @@ turn; cancelling it ends the conversation.
 - The microphone indication cue is stronger than ducking: while it plays, unrelated streams are
   frozen so the cue is never masked.
 
-`BeginConversation` is not a priority API and grants no capture rights. It does not validate its
-`activation_id` argument, and the conversation ID it returns is unguessable; treat the ID as the
-only handle to the ducking exemption. Do not use a conversation to silence other apps for
-longer than the actual turn.
+`BeginConversation` is not a priority API and grants no capture rights. Without the
+`speaker_control` opt-in it does not validate `activation_id` and grants no speaker controls.
+With the opt-in it consumes a separate one-shot activation grant; see
+[AssistantService](services.md#assistantservice). Treat the ID as the ducking handle and do not
+keep a conversation open longer than the actual turn.
 
 ## Volume and mute
 
@@ -257,6 +275,7 @@ longer than the actual turn.
 | `GetAudioState` | Readable. Returns `master_volume` (0–1 control position), `microphone_muted`, `microphone_mute_is_hardware`. |
 | `SetMasterVolume` | Administrator, plus the installed AirPlay 2 receiver's authenticated READY run. Every other supervised app gets `PERMISSION_DENIED`. |
 | `SetMicrophoneMuted` | Administrator only; a supervised app gets `PERMISSION_DENIED`. |
+| `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume only. |
 
 `master_volume` is a **ceiling per app**, not a post-sum gain shared by everyone. The mixer
 starts at the `0.6` position and follows the persisted device setting; physical volume keys and the

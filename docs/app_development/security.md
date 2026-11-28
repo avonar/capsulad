@@ -118,10 +118,11 @@ channel returns `UNSUPPORTED` rather than creating anything.
 
 ### First-party network egress
 
-The daemon, the framework plane and every other first-party component stay local-only. Four
-optional packages open outbound connections, each only after the operator configured it or asked
-it to play. The AirPlay receiver is the one first-party app with inbound network surface, and
-every part of it is daemon-mediated.
+The framework's listening socket remains local. Explicit administrator release
+actions fetch metadata and verified artifacts from the official GitHub channels;
+neither packages nor browser requests choose the update destination. First-party
+apps that use outbound networking connect only for their documented functionality.
+The AirPlay receiver's incoming network surface is daemon-mediated.
 
 - `apps/marusia`, the assistant. While it is installed and selected as the assistant, a turn
   sends microphone PCM and the device identity (serial from the non-empty `serial` setting,
@@ -138,11 +139,24 @@ every part of it is daemon-mediated.
   provisioning attach, which carries the device serial and the configured `xtoken_id` (empty when
   unset) and whose refusal is logged. A turn with no recognised text and no command is reported as
   a no-answer with the terminal error indication, never as a completed turn.
-- `apps/opencapsula`, the OpenCapsula client. While it is installed and selected as the voice
-  assistant, a turn opens one outbound TLS connection to the operator's configured OpenCapsula
-  server, streams microphone PCM for the brokered Gemini Live or OpenAI Realtime session, and
-  sends the voice audio the framework routed to it. Nothing is sent while the app is stopped,
-  unselected or unconfigured, and it never opens a listening socket.
+- `apps/opencapsula`, the OpenCapsula client. A configured run keeps one WebSocket
+  link to the operator's server. `wss://` uses verified TLS; a deliberately
+  configured `ws://` link sends its token and turn audio in clear. A local
+  framework activation can stream indicated microphone PCM. Remote turns and
+  announcements are playback-only by default. With explicit `announcement_replies`
+  opt-in, the configured and currently selected voice assistant can stream one
+  bounded spoken answer after successful announcement playback and a fresh
+  indication. The daemon revokes this microphone stream if the default role
+  changes or a role capture overrides it, in addition to its normal cue,
+  visibility and mute gates. The app uses no pre-roll, idle microphone or
+  activation-backed speaker controls. A media command
+  uses the same link's configured origin and credential for `/v1/media`; the
+  requested URL or query is sent to the server, not fetched by the app.
+  Surface commands use expiring app-owned captures, not administrator output
+  settings. Sensor replies disclose ambient light, effective microphone mute,
+  output capabilities and app-local turn/override state to that configured
+  server, not touch history or identifiers from device diagnostics.
+  The app never accepts inbound connections.
 - `apps/homeassistant`, the Home Assistant integration. It is an MQTT client for the broker named
   in its `broker_host`/`broker_port` settings, or for the broker it finds by browsing `_mqtt._tcp`
   when `broker_discover` is on. It publishes its discovery payloads, its availability and one
@@ -303,6 +317,15 @@ declaration is not enough; an unknown, stale, starting, stopping or virtual run 
 host without peer credentials (the simulator) the app path fails closed. The trust that the
 receiver is the first-party package comes from the administrator installing it; the exception is
 compiled in and no other app ID can obtain it.
+
+`AssistantService.ControlSpeaker` is a separate, narrower exception, not an administrator
+grant. A framework-issued activation can be consumed once by its delivered, peer-authenticated
+READY run when opting in to a conversation. Commands require that live conversation, the same
+current run and the current selected assistant or matching wakeword binding. Closing the stream,
+changing routing or replacing the run revokes access. Pre-roll consumption is independent and
+neither an ordinary ducking conversation nor a caller-chosen activation authorizes a command.
+The only permitted effects are persisted speaker volume set, adjustment and mute; Bluetooth
+pairing, microphone and device settings remain outside this grant.
 
 `ApplicationConfigurationService.Describe` is readable because it exposes manifest metadata only.
 `Get`, `Update` and `TriggerAction` are app-scoped: an app may address itself, an administrator may

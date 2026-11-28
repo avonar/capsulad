@@ -99,6 +99,35 @@ func appSettingValue(t *testing.T, d *Daemon, appID, key string) string {
 	return string(values[key])
 }
 
+func TestOfficialInstallChecksIdentityAndMonotonicVersion(t *testing.T) {
+	d, _, _ := newTestDaemon(t)
+	const id = "test.official"
+	first := packageArchiveForTest(t, packageDirForTest(t, id, "1.0.0", "first"))
+	second := packageArchiveForTest(t, packageDirForTest(t, id, "2.0.0", "second"))
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, "test.other", "1.0.0"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("wrong ID: %v", err)
+	}
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "2.0.0"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("wrong version: %v", err)
+	}
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("same version: %v", err)
+	}
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(second), nil, id, "2.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("downgrade: %v", err)
+	}
+	app, ok := d.reg.Get(id)
+	if !ok || app.Manifest.Version != "2.0.0" {
+		t.Fatalf("installed app after refusals: %+v", app)
+	}
+}
+
 func TestInstallPackageStreamActivatesInLiveRegistry(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
 	signals, cancel := d.uiChanges.Subscribe()

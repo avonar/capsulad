@@ -1,0 +1,106 @@
+package webui
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
+	"capsulad/internal/firstparty"
+)
+
+func TestCatalogInstallRejectsUntrustedInputs(t *testing.T) {
+	for _, body := range []string{
+		`{}`,
+		`{"id":"org.capsulad.airplay","version":"1.0.0","url":"https://example.com/app"}`,
+		`{"id":"org.capsulad.airplay","version":"1.0.0"} {}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/api/apps/catalog", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			(&Server{}).installCatalogApp(w, r)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+type catalogTransport func(*http.Request) (*http.Response, error)
+
+func (f catalogTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCatalogAuthenticatedInstall(t *testing.T) {
+	env := newTestEnv(t)
+	env.srv.Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
+	archive := "official package bytes"
+	sum := sha256.Sum256([]byte(archive))
+	manifest := fmt.Sprintf(`{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
+	env.srv.catalogClient = firstparty.NewClientWithTransport(catalogTransport(func(r *http.Request) (*http.Response, error) {
+		body := archive
+		if strings.HasSuffix(r.URL.Path, "/apps.json") {
+			body = manifest
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
+	}))
+	called := false
+	env.srv.InstallOfficial = func(_ context.Context, r io.Reader, id, version string) (*frameworkv1.InstallApplicationResult, error) {
+		data, err := io.ReadAll(r)
+		if err != nil || string(data) != archive || id != "org.capsulad.airplay" || version != "1.1.0" {
+			t.Errorf("installation: %q %q %q: %v", data, id, version, err)
+		}
+		called = true
+		return &frameworkv1.InstallApplicationResult{}, nil
+	}
+	c := env.client(t)
+	body := fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":"%x"}`, sum)
+	code, _ := rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d", code)
+	}
+	loginSession(t, env, c)
+	code, _ = rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("missing CSRF status = %d", code)
+	}
+	token := csrfToken(t, c, env.ts.URL)
+	resp, err := c.Get(env.ts.URL + "/api/apps/catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offers []struct {
+		Token string `json:"token"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&offers)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || err != nil || len(offers) != 1 || offers[0].Token != fmt.Sprintf("%x", sum) {
+		t.Fatalf("catalog status = %d, offers = %+v, error = %v", resp.StatusCode, offers, err)
+	}
+	body = fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":%q}`, offers[0].Token)
+	code, result := rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", map[string]string{"X-Capsulad-CSRF": token})
+	if code != http.StatusOK || !called {
+		t.Fatalf("install status = %d, result = %v, called = %v", code, result, called)
+	}
+	called = false
+	newSum := sha256.Sum256([]byte("replacement package"))
+	manifest = strings.Replace(manifest, fmt.Sprintf("%x", sum), fmt.Sprintf("%x", newSum), 1)
+	code, result = rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", map[string]string{"X-Capsulad-CSRF": token})
+	if code != http.StatusConflict || called {
+		t.Fatalf("changed offer status = %d, result = %v, called = %v", code, result, called)
+	}
+}
+
+func TestCatalogUnsupportedDevice(t *testing.T) {
+	s := &Server{Platform: "simulator"}
+	w := httptest.NewRecorder()
+	s.appCatalog(w, httptest.NewRequest(http.MethodGet, "/api/apps/catalog", nil))
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "not available for this device") {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+}

@@ -499,17 +499,33 @@ if !authorized {
 | `OpenPresentation(ctx, resourceID)` → `*Presentation` | publish output; `Segment`, `SegmentDots`, `Ring`, `Effect`, `Face`, `Blank`, `Close`, `ID`, `Visible` |
 | `ListPresets(ctx, resourceID)` | built-in effects and faces with typed parameters |
 | `OpenCapture(ctx, resourceID, presentationID, mode)` → `*Capture` | routing capture; `Events()`, `Info()`, `Close()` |
+| `OpenCapturePresentation(ctx, resourceID)` → `*Presentation` | presentation eligible only for explicit capture; never a configured baseline or microphone indication |
+| `OpenQuietCapture(ctx, resourceID, presentationID)` → `*Capture` | opt-in quiet display/ring capture; lower priority than ordinary captures and may be granted unselected or declined while microphone capture/admission is active |
 | `WatchInput(ctx, captureID)` → `*InputStream` | touch/gesture stream; `Events()`, `Done()`, `Close()` |
 | `OpenPlayback(ctx, endpoint, format, conversationID)` → `*Playback` | `Write`, `Control`, `Close` (drain), `Abort` |
 | `OpenMic(ctx, activationID, conversationID)` → `*Mic` | `Chunks()`, `Close`; PCM arrives as bytes |
 | `OpenMicWithFormat(ctx, activationID, conversationID, format)` → `*Mic` | microphone capture with an explicit `AudioFormat` preference; `Chunks()`, `Close` |
 | `BeginConversation(ctx, activationID)` → `*Conversation` | assistant turn lifetime |
+| `BeginSpeakerControlConversation(ctx, activationID)` → `*Conversation` | consume an activation's speaker-control grant and keep its turn open |
 | `AudioState`, `ListAudioEndpoints`, `UserSettings` | read-only state helpers |
 | `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
 | `Call`, `CallJSON`, `Stream`, `OpenStream`, `OpenBidi` | routed calls and framework streams |
 | `RegisterDescriptors(set)` | enable the JSON path for your own messages |
 | `NotifyInvocationResult`, `NotifyActionResult` | acknowledgements |
+
+For an assistant speaker command, open `BeginSpeakerControlConversation` with the delivered
+activation ID, then call the generic framework method while that conversation stays open:
+
+```go
+var state capsulad.AudioState
+err := client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "ControlSpeaker",
+    map[string]any{"conversationId": conversation.ID(), "adjustVolume": 0.1}, &state, 0)
+```
+
+Use exactly one of `setVolume`, `adjustVolume` or `muted`; propagate any error rather than
+reporting a command as successful. See [AssistantService](services.md#assistantservice) for
+authorization and range rules.
 
 `OpenMic` uses `DefaultAudioFormat()`; `OpenMicWithFormat` sends the supplied
 `AudioFormat` as the capture request's `preferred_format`. The current daemon still delivers the

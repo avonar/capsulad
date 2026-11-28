@@ -25,6 +25,7 @@ import (
 	"capsulad/internal/presentations"
 	"capsulad/internal/presets"
 	"capsulad/internal/routing"
+	"capsulad/internal/settings"
 	"capsulad/internal/supervisor"
 	"capsulad/internal/uichanges"
 	"capsulad/internal/wakeword"
@@ -97,12 +98,26 @@ func (d *Daemon) requireCaller(ctx context.Context) (string, string, error) {
 
 // --- presentations ---------------------------------------------------------
 
+type presentationStream interface {
+	Context() context.Context
+	Recv() (*frameworkv1.PresentationRequest, error)
+	Send(*frameworkv1.PresentationEvent) error
+}
+
 type presentationService struct {
 	frameworkv1.UnimplementedPresentationServiceServer
 	d *Daemon
 }
 
 func (s *presentationService) Open(stream frameworkv1.PresentationService_OpenServer) error {
+	return s.open(stream, false)
+}
+
+func (s *presentationService) OpenCaptureOnly(stream frameworkv1.PresentationService_OpenCaptureOnlyServer) error {
+	return s.open(stream, true)
+}
+
+func (s *presentationService) open(stream presentationStream, captureOnly bool) error {
 	first, err := stream.Recv()
 	if err != nil {
 		return err
@@ -123,6 +138,7 @@ func (s *presentationService) Open(stream frameworkv1.PresentationService_OpenSe
 	if err != nil {
 		return status.Error(codes.PermissionDenied, err.Error())
 	}
+	p.CaptureOnly = captureOnly
 	defer s.d.closeAppPresentation(appID, runID, p)
 	sub := p.Subscribe(16)
 	defer sub.Close()
@@ -414,6 +430,14 @@ func (s *routingService) WatchRouting(req *frameworkv1.WatchRoutingRequest, stre
 }
 
 func (s *routingService) Capture(req *frameworkv1.CaptureRequest, stream frameworkv1.RoutingService_CaptureServer) error {
+	return s.capture(req, stream, false)
+}
+
+func (s *routingService) CaptureQuiet(req *frameworkv1.CaptureRequest, stream frameworkv1.RoutingService_CaptureServer) error {
+	return s.capture(req, stream, true)
+}
+
+func (s *routingService) capture(req *frameworkv1.CaptureRequest, stream frameworkv1.RoutingService_CaptureServer, quiet bool) error {
 	appID, runID, err := s.d.requireCaller(stream.Context())
 	if err != nil {
 		return err
@@ -429,6 +453,14 @@ func (s *routingService) Capture(req *frameworkv1.CaptureRequest, stream framewo
 	case frameworkv1.TouchCaptureMode_TOUCH_FULL_RAW:
 		mode = routing.TouchFull
 	}
+	if quiet {
+		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+			return status.Error(codes.InvalidArgument, "quiet captures require a display or ring resource")
+		}
+		if req.TouchMode != frameworkv1.TouchCaptureMode_TOUCH_CAPTURE_MODE_UNSPECIFIED {
+			return status.Error(codes.InvalidArgument, "touch_mode must be unset for quiet captures")
+		}
+	}
 	if info.Kind == frameworkv1.ResourceKind_RESOURCE_TOUCH {
 		caps := touchCaps(s.d.dev.Touch())
 		if mode == routing.TouchFull && !caps.FullPanel {
@@ -438,7 +470,7 @@ func (s *routingService) Capture(req *frameworkv1.CaptureRequest, stream framewo
 			return status.Error(codes.FailedPrecondition, "this touch backend provides no semantic gestures")
 		}
 	}
-	cap, err := s.d.acquireAppCapture(appID, runID, req.ResourceId, req.PresentationId, mode)
+	cap, err := s.d.acquireAppCapture(appID, runID, req.ResourceId, req.PresentationId, mode, quiet)
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -609,21 +641,32 @@ func formatFromProto(f *frameworkv1.AudioFormat) backend.AudioFormat {
 	return backend.AudioFormat{Format: sf, RateHz: int(f.SampleRateHz), Channels: int(f.Channels)}
 }
 
-func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream frameworkv1.AudioService_CaptureServer) error {
+type audioCaptureHandle interface {
+	ID() string
+	Events() <-chan audio.CaptureEvent
+	CanDeliverGuarded() bool
+}
+
+func (s *audioService) captureAudio(req *frameworkv1.CaptureAudioRequest, stream frameworkv1.AudioService_CaptureServer, defaultAssistant bool) error {
 	appID, runID, err := s.d.requireCaller(stream.Context())
 	if err != nil {
 		return err
 	}
-	activationID := req.ActivationId
-	if activationID != "" && !s.d.activationGrantAllowed(appID, activationID) {
-		// Pre-roll reaches back before this capture. An arbitrary caller-chosen
-		// ID would replay audio around someone else's turn; drop the request but
-		// let the live, indicated capture proceed.
-		s.d.logs.Warnf("audio", appID, "ignored activation %q for microphone pre-roll: not issued to this app", activationID)
-		activationID = ""
+	activationID := ""
+	if !defaultAssistant {
+		activationID = req.ActivationId
+		if activationID != "" && !s.d.activationGrantAllowed(appID, activationID) {
+			s.d.logs.Warnf("audio", appID, "ignored activation %q for microphone pre-roll: not issued to this app", activationID)
+			activationID = ""
+		}
 	}
 	s.d.beginVolumeMicAdmission()
-	cap, err := s.d.audio.StartCapture(appID, runID, req.EndpointId, formatFromProto(req.PreferredFormat), req.PacketMs, activationID, req.ConversationId)
+	var cap audioCaptureHandle
+	if defaultAssistant {
+		cap, err = s.d.audio.StartDefaultAssistantCapture(appID, runID, req.EndpointId, formatFromProto(req.PreferredFormat), req.PacketMs)
+	} else {
+		cap, err = s.d.audio.StartCapture(appID, runID, req.EndpointId, formatFromProto(req.PreferredFormat), req.PacketMs, activationID, req.ConversationId)
+	}
 	s.d.endVolumeMicAdmission()
 	if err != nil {
 		s.d.logs.Warnf("audio", appID, "capture denied endpoint=%s: %v", req.EndpointId, err)
@@ -649,6 +692,9 @@ func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream fram
 					IndicationWatchdogMs: ev.Started.WatchdogMS,
 				}}
 			case ev.Chunk != nil:
+				if defaultAssistant && !cap.CanDeliverGuarded() {
+					continue
+				}
 				out.Event = &frameworkv1.CaptureAudioEvent_Chunk{Chunk: &frameworkv1.AudioChunk{
 					Sequence: ev.Chunk.Sequence, FirstFrame: ev.Chunk.FirstFrame,
 					MonotonicTimeNs: ev.Chunk.MonotonicNS, FrameCount: ev.Chunk.Frames,
@@ -656,6 +702,11 @@ func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream fram
 					DroppedFramesBefore: ev.Chunk.DroppedFrames,
 				}}
 			case ev.Notice != nil:
+				if defaultAssistant && ev.Notice.Code != "CLIENT_TOO_SLOW" {
+					// Terminal status fences native queued PCM. Do not enqueue
+					// a revocation message behind the data it invalidates.
+					return status.Errorf(codes.Canceled, "%s: %s", ev.Notice.Code, ev.Notice.Detail)
+				}
 				out.Event = &frameworkv1.CaptureAudioEvent_Notice{Notice: &frameworkv1.AudioNotice{
 					Code: ev.Notice.Code, Detail: ev.Notice.Detail,
 				}}
@@ -667,6 +718,13 @@ func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream fram
 	}
 }
 
+func (s *audioService) Capture(req *frameworkv1.CaptureAudioRequest, stream frameworkv1.AudioService_CaptureServer) error {
+	return s.captureAudio(req, stream, false)
+}
+
+func (s *audioService) CaptureDefaultAssistant(req *frameworkv1.CaptureAudioRequest, stream frameworkv1.AudioService_CaptureServer) error {
+	return s.captureAudio(req, stream, true)
+}
 func (s *audioService) Playback(stream frameworkv1.AudioService_PlaybackServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -878,6 +936,114 @@ func (s *audioService) SetMicrophoneMuted(ctx context.Context, req *frameworkv1.
 type assistantService struct {
 	frameworkv1.UnimplementedAssistantServiceServer
 	d *Daemon
+}
+
+type speakerConversation struct {
+	appID, runID, modelID string
+	bound                 bool
+	ctx                   context.Context
+}
+
+// readySpeakerCaller requires kernel peer credentials as well as the current
+// READY supervised run and its live AppBus connection.
+func (d *Daemon) readySpeakerCaller(ctx context.Context) (string, string, bool) {
+	appID, runID, ok := d.callerIdentity(ctx)
+	if !ok || d.bus == nil {
+		return "", "", false
+	}
+	run, ok := d.sup.Get(runID)
+	creds := grpcpeer.FromContext(ctx)
+	if !ok || run.Virtual || run.State != supervisor.Ready || !creds.OK || creds.PID <= 0 || creds.PID != run.PID {
+		return "", "", false
+	}
+	current, ready := d.bus.ReadyApp(appID)
+	return appID, runID, ready && current == runID
+}
+
+func (s *assistantService) ControlSpeaker(ctx context.Context, req *frameworkv1.ControlSpeakerRequest) (*frameworkv1.AudioState, error) {
+	if req == nil || req.ConversationId == "" {
+		return nil, status.Error(codes.InvalidArgument, "conversation_id is required")
+	}
+	switch c := req.Command.(type) {
+	case *frameworkv1.ControlSpeakerRequest_SetVolume:
+		if math.IsNaN(float64(c.SetVolume)) || math.IsInf(float64(c.SetVolume), 0) || c.SetVolume < 0 || c.SetVolume > 1 {
+			return nil, status.Error(codes.InvalidArgument, "volume must be finite and in [0,1]")
+		}
+	case *frameworkv1.ControlSpeakerRequest_AdjustVolume:
+		if math.IsNaN(float64(c.AdjustVolume)) || math.IsInf(float64(c.AdjustVolume), 0) || c.AdjustVolume < -1 || c.AdjustVolume > 1 {
+			return nil, status.Error(codes.InvalidArgument, "volume adjustment must be finite and in [-1,1]")
+		}
+	case *frameworkv1.ControlSpeakerRequest_Muted:
+	default:
+		return nil, status.Error(codes.InvalidArgument, "speaker command is required")
+	}
+	d := s.d
+	d.volumeMu.Lock()
+	defer d.volumeMu.Unlock()
+	var previous float64
+	var remember bool
+	snap, volumeRevision, err := d.user.TransformMasterVolume(func(values settings.UserSettings, revision uint64) (float64, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, status.FromContextError(err).Err()
+		}
+		appID, runID, ready := d.readySpeakerCaller(ctx)
+		d.actMu.Lock()
+		conv, exists := d.speakerConversations[req.ConversationId]
+		d.actMu.Unlock()
+		if !ready || !exists || conv.appID != appID || conv.runID != runID || conv.ctx.Err() != nil {
+			return 0, status.Error(codes.PermissionDenied, "speaker control requires the owning live assistant conversation")
+		}
+		if conv.bound {
+			matched := false
+			for _, b := range values.Wakewords {
+				if b.ModelID == conv.modelID && b.Enabled && b.AppID == appID {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return 0, status.Error(codes.PermissionDenied, "assistant wakeword binding changed")
+			}
+		} else {
+			selected := d.router.Current("role.voice_assistant").SelectedAppID
+			if selected == "" {
+				selected = values.DefaultAssistantAppID
+			}
+			if selected != appID {
+				return 0, status.Error(codes.PermissionDenied, "assistant selection changed")
+			}
+		}
+		v := values.MasterVolume
+		switch c := req.Command.(type) {
+		case *frameworkv1.ControlSpeakerRequest_SetVolume:
+			v = float64(c.SetVolume)
+		case *frameworkv1.ControlSpeakerRequest_AdjustVolume:
+			v = math.Max(0, math.Min(1, v+float64(c.AdjustVolume)))
+		case *frameworkv1.ControlSpeakerRequest_Muted:
+			if c.Muted && v > 0 {
+				previous, remember, v = v, true, 0
+			} else if !c.Muted && v == 0 && revision == d.speakerMuteRevision && d.speakerMutePrevious > 0 {
+				v = d.speakerMutePrevious
+			}
+		}
+		return v, nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if remember {
+		d.speakerMutePrevious, d.speakerMuteRevision = previous, volumeRevision
+	} else if _, isMute := req.Command.(*frameworkv1.ControlSpeakerRequest_Muted); !isMute || snap.Values.MasterVolume != 0 {
+		d.speakerMutePrevious, d.speakerMuteRevision = 0, 0
+	} else if d.speakerMuteRevision != 0 && d.speakerMuteRevision+1 == volumeRevision {
+		// An idempotent mute retains its own restore point.
+		d.speakerMuteRevision = volumeRevision
+	}
+	d.applyLiveMasterVolumeLocked(snap.Values.MasterVolume)
+	return &frameworkv1.AudioState{MasterVolume: float32(snap.Values.MasterVolume), MicrophoneMuted: d.audio.Muted(), MicrophoneMuteIsHardware: d.audio.HardwareMute()}, nil
 }
 
 func (s *assistantService) ListWakewordModels(ctx context.Context, _ *frameworkv1.ListWakewordModelsRequest) (*frameworkv1.ListWakewordModelsResponse, error) {
@@ -1169,7 +1335,35 @@ func (s *assistantService) BeginConversation(req *frameworkv1.BeginConversationR
 	if !ok {
 		appID, runID = "", ""
 	}
+	if req.SpeakerControl {
+		var ready bool
+		appID, runID, ready = s.d.readySpeakerCaller(stream.Context())
+		if !ready {
+			return status.Error(codes.PermissionDenied, "speaker control requires a peer-authenticated READY assistant run")
+		}
+	}
 	conversationID := ids.New("conv")
+	if req.SpeakerControl {
+		d := s.d
+		d.actMu.Lock()
+		grant, exists := d.activations[req.ActivationId]
+		if !exists || grant.speakerConsumed || grant.appID != appID || grant.runID != runID || d.clock.NowNS() > grant.expiresNS {
+			d.actMu.Unlock()
+			return status.Error(codes.PermissionDenied, "speaker control activation is missing, expired, or already consumed")
+		}
+		grant.speakerConsumed = true
+		d.activations[req.ActivationId] = grant
+		if d.speakerConversations == nil {
+			d.speakerConversations = make(map[string]speakerConversation)
+		}
+		d.speakerConversations[conversationID] = speakerConversation{appID: appID, runID: runID, modelID: grant.modelID, bound: grant.bound, ctx: stream.Context()}
+		d.actMu.Unlock()
+		defer func() {
+			d.actMu.Lock()
+			delete(d.speakerConversations, conversationID)
+			d.actMu.Unlock()
+		}()
+	}
 	s.d.audio.BeginConversation(conversationID, appID, runID)
 	defer s.d.audio.EndConversation(conversationID)
 	if err := stream.Send(&frameworkv1.ConversationEvent{Event: &frameworkv1.ConversationEvent_Started{

@@ -188,9 +188,11 @@ and `AppReady`; identity comes from the connection plus Linux `SO_PEERCRED`, nev
 Repeated failures back off immediately, then 1/2/4/8 s; the backoff resets only after 30 s of
 continuous READY. Selected display/ring/assistant providers are recovery-managed regardless of
 `restart_on_failure`, and deselecting (including "none"), uninstalling or shutting down is the
-durable off switch. Boot ownership on the stock Rockchip image is the single hook
-`/etc/init.d/S99btctl.sh`, which prepares state, starts and health-gates the daemon, and manages
-the vendor assistant scripts.
+durable off switch. On stock images, rcS pre-lists its hooks and sources shell scripts;
+the existing `S99sysmon.sh` name therefore dispatches to the canonical
+`/etc/init.d/S99capsulad.sh` service after `S99btctl.sh`. The service prepares
+state, health-gates the daemon and manages the vendor assistant chain. The vendor
+Bluetooth hook remains unchanged, and the original supervisor is preserved for handback.
 
 Packaging and deployment are described in
 [app_development/packaging-deployment.md](app_development/packaging-deployment.md) and

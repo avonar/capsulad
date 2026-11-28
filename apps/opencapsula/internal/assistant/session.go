@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"time"
 
 	"capsulad/apps/opencapsula/internal/commands"
+	"capsulad/apps/opencapsula/internal/config"
 	"capsulad/apps/opencapsula/internal/protocol"
 	"capsulad/apps/opencapsula/internal/remote"
 	"capsulad/apps/opencapsula/internal/ring"
@@ -16,24 +18,36 @@ import (
 )
 
 const (
-	pingInterval       = 20 * time.Second
-	pongTimeout        = 10 * time.Second
-	commandResultWrite = 5 * time.Second
-	commandBudget      = 10 * time.Second
-	inboundQueue       = 64
+	pingInterval        = 20 * time.Second
+	pongTimeout         = 10 * time.Second
+	commandResultWrite  = 5 * time.Second
+	commandBudget       = 10 * time.Second
+	surfaceCommandLimit = 8
+	inboundQueue        = 64
 )
 
 // session is one established device link and the turn runner that serializes
 // conversations on it.
 type session struct {
-	a    *Assistant
-	link *remote.Link
-	log  *log.Logger
+	a               *Assistant
+	link            *remote.Link
+	log             *log.Logger
+	dialConfig      config.Config
+	media           serverPlayer
+	surfaces        surfaceOutputs
+	surfaceHardware surfaceHardware
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	turns chan activationItem
+	turns             chan activationItem
+	remoteTurns       chan *turn
+	seenRemote        map[string]struct{}
+	remoteHistory     []string
+	remoteHistoryNext int
+	wireBlocked       bool
+	dismissEpoch      uint64
+	commandSequence   uint64 // assigned by the websocket dispatcher
 
 	mu      sync.Mutex
 	active  *turn
@@ -43,14 +57,18 @@ type session struct {
 type inboundFrame struct {
 	op      websocket.Opcode
 	payload []byte
+	err     error
 }
 
-func newSession(a *Assistant, link *remote.Link) *session {
+func newSession(a *Assistant, link *remote.Link, cfg config.Config) *session {
 	return &session{
-		a:     a,
-		link:  link,
-		log:   a.log,
-		turns: make(chan activationItem, activationQueue),
+		a:           a,
+		link:        link,
+		dialConfig:  cfg,
+		log:         a.log,
+		turns:       make(chan activationItem, activationQueue),
+		remoteTurns: make(chan *turn, 1),
+		seenRemote:  make(map[string]struct{}),
 	}
 }
 
@@ -59,10 +77,17 @@ func newSession(a *Assistant, link *remote.Link) *session {
 func (s *session) run() {
 	s.ctx, s.cancel = context.WithCancel(s.a.ctx)
 	defer s.cancel()
+	s.a.mu.Lock()
+	s.a.alarmSession = s
+	s.a.mu.Unlock()
+	defer func() {
+		s.a.mu.Lock()
+		s.a.alarmSession = nil
+		s.a.mu.Unlock()
+	}()
 
 	inbound := make(chan inboundFrame, inboundQueue)
-	readErr := make(chan error, 1)
-	go s.readLoop(inbound, readErr)
+	go readInbound(s.ctx, s.link.Read, inbound)
 	go s.keepAlive()
 
 	runnerDone := make(chan struct{})
@@ -73,17 +98,18 @@ func (s *session) run() {
 		case <-s.ctx.Done():
 			s.shutdown(runnerDone)
 			return
-		case err := <-readErr:
-			if s.ctx.Err() == nil {
-				s.log.Printf("opencapsula: link read: %v", err)
-			}
-			s.shutdown(runnerDone)
-			return
 		case item := <-s.a.activations:
 			s.onActivation(item)
 		case action := <-s.a.actions:
 			s.onDismiss(action)
 		case frame := <-inbound:
+			if frame.err != nil {
+				if s.ctx.Err() == nil {
+					s.log.Printf("opencapsula: link read: %v", frame.err)
+				}
+				s.shutdown(runnerDone)
+				return
+			}
 			s.dispatch(frame)
 		}
 	}
@@ -91,8 +117,13 @@ func (s *session) run() {
 
 func (s *session) shutdown(runnerDone <-chan struct{}) {
 	s.cancel()
+	s.surfaces.resetAll()
+	s.media.stop()
 	s.mu.Lock()
 	active := s.active
+	if s.pending != nil {
+		s.a.forgetRelease(s.pending.activation.ID)
+	}
 	s.pending = nil
 	s.mu.Unlock()
 	if active != nil {
@@ -104,22 +135,21 @@ func (s *session) shutdown(runnerDone <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		s.log.Printf("opencapsula: turn runner did not stop promptly")
 	}
+	s.drainTurns()
 	s.a.ring.Release()
 }
 
-func (s *session) readLoop(inbound chan<- inboundFrame, readErr chan<- error) {
+// readInbound keeps accepted frames ordered before EOF without doing routing
+// or calling the framework SDK on the socket reader.
+func readInbound(ctx context.Context, read func(context.Context) (websocket.Opcode, []byte, error), inbound chan<- inboundFrame) {
 	for {
-		op, payload, err := s.link.Read(s.ctx)
-		if err != nil {
-			select {
-			case readErr <- err:
-			case <-s.ctx.Done():
-			}
+		op, payload, err := read(ctx)
+		select {
+		case inbound <- inboundFrame{op: op, payload: payload, err: err}:
+		case <-ctx.Done():
 			return
 		}
-		select {
-		case inbound <- inboundFrame{op: op, payload: payload}:
-		case <-s.ctx.Done():
+		if err != nil {
 			return
 		}
 	}
@@ -173,11 +203,15 @@ func (s *session) keepAlive() {
 }
 
 func (s *session) dispatch(frame inboundFrame) {
+	if s.ctx.Err() != nil {
+		return
+	}
 	if frame.op == websocket.OpBinary {
 		s.mu.Lock()
 		active := s.active
+		blocked := s.wireBlocked
 		s.mu.Unlock()
-		if active != nil {
+		if active != nil && !blocked {
 			active.PushAudio(frame.payload)
 		}
 		return
@@ -191,21 +225,31 @@ func (s *session) dispatch(frame inboundFrame) {
 		return
 	}
 	switch message.Type {
+	case protocol.TypeAlarms:
+		s.a.alarms.replace(time.Now(), message.Alarms.Rings, alarmSourceFor(s.dialConfig))
+	case protocol.TypeRemoteTurn, protocol.TypeAnnounce:
+		s.acceptRemote(message)
 	case protocol.TypeTranscript:
-		if message.Transcript != nil && message.Transcript.Final {
-			s.log.Printf("opencapsula: transcript role=%s text=%q",
-				message.Transcript.Role, message.Transcript.Text)
-		}
+		// Transcript content is private conversation data; do not persist it in logs.
 	case protocol.TypeCommand:
 		if message.Command != nil {
-			go s.handleCommand(message.TurnID, message.Command)
+			s.commandSequence++
+			s.dispatchCommand(message.TurnID, message.Command, s.commandSequence)
 		}
 	case protocol.TypeListenEnd:
 		s.pushControl(control{kind: controlListenEnd, turnID: message.TurnID})
 	case protocol.TypeInterrupted:
 		s.pushControl(control{kind: controlInterrupted, turnID: message.TurnID})
 	case protocol.TypeTurnComplete:
-		s.pushControl(control{kind: controlComplete, turnID: message.TurnID})
+		s.mu.Lock()
+		active := s.active
+		if active != nil && (message.TurnID == "" || message.TurnID == active.ID()) {
+			s.wireBlocked = true
+		}
+		s.mu.Unlock()
+		if active != nil {
+			active.PushControl(control{kind: controlComplete, turnID: message.TurnID})
+		}
 	case protocol.TypeError:
 		if message.Error != nil {
 			s.log.Printf("opencapsula: server error turn=%s code=%s message=%s",
@@ -217,6 +261,45 @@ func (s *session) dispatch(frame inboundFrame) {
 	default:
 		s.log.Printf("opencapsula: ignoring inbound %s", message.Type)
 	}
+}
+
+// rememberRemote is called with s.mu held and retains a bounded recent history.
+func (s *session) rememberRemote(id string) bool {
+	if _, seen := s.seenRemote[id]; seen {
+		return false
+	}
+	if len(s.remoteHistory) < 4096 {
+		s.remoteHistory = append(s.remoteHistory, id)
+	} else {
+		delete(s.seenRemote, s.remoteHistory[s.remoteHistoryNext])
+		s.remoteHistory[s.remoteHistoryNext] = id
+		s.remoteHistoryNext = (s.remoteHistoryNext + 1) % len(s.remoteHistory)
+	}
+	s.seenRemote[id] = struct{}{}
+	return true
+}
+
+// Binary audio has no turn ID. A duplicate or overlapping remote turn cannot be
+// safely demultiplexed, so terminate the link before accepting more PCM.
+func (s *session) acceptRemote(message *protocol.Message) {
+	s.mu.Lock()
+	if !s.rememberRemote(message.TurnID) || s.active != nil || s.pending != nil || len(s.turns) != 0 || s.a.alarms.active() {
+		s.wireBlocked = true
+		s.mu.Unlock()
+		s.cancel()
+		return
+	}
+	s.surfaces.dropPending()
+	t := newTurn(s, nil)
+	t.id = message.TurnID
+	t.started = true
+	t.remote = true
+	t.askListen = message.Announce != nil && message.Announce.Listen
+	t.setState(turnStateThinking)
+	s.active = t
+	s.wireBlocked = false
+	s.remoteTurns <- t
+	s.mu.Unlock()
 }
 
 func (s *session) pushControl(control control) {
@@ -231,16 +314,29 @@ func (s *session) pushControl(control control) {
 
 func (s *session) onActivation(item activationItem) {
 	if item.expired() {
+		s.a.forgetRelease(item.activation.ID)
 		s.log.Printf("opencapsula: activation %s expired before its turn", item.activation.ID)
 		return
 	}
 	s.mu.Lock()
+	if s.a.alarms.active() {
+		s.mu.Unlock()
+		s.a.forgetRelease(item.activation.ID)
+		return
+	}
+	item.dismissEpoch = s.dismissEpoch
 	active := s.active
 	if active == nil {
-		s.mu.Unlock()
+		queued := false
 		select {
 		case s.turns <- item:
+			s.surfaces.dropPending()
+			queued = true
 		default:
+		}
+		s.mu.Unlock()
+		if !queued {
+			s.a.forgetRelease(item.activation.ID)
 			s.log.Printf("opencapsula: activation %s dropped; turn queue is full", item.activation.ID)
 		}
 		return
@@ -248,8 +344,12 @@ func (s *session) onActivation(item activationItem) {
 	state := active.State()
 	if state == turnStateListening {
 		s.mu.Unlock()
+		s.a.forgetRelease(item.activation.ID)
 		s.log.Printf("opencapsula: activation %s ignored while listening", item.activation.ID)
 		return
+	}
+	if s.pending != nil {
+		s.a.forgetRelease(s.pending.activation.ID)
 	}
 	s.pending = &item
 	s.mu.Unlock()
@@ -259,26 +359,51 @@ func (s *session) onActivation(item activationItem) {
 }
 
 func (s *session) onDismiss(action actionItem) {
-	s.mu.Lock()
-	active := s.active
-	s.pending = nil
-	s.mu.Unlock()
-	if active != nil {
-		s.log.Printf("opencapsula: dismiss cancels turn %s", active.ID())
-		active.Cancel()
+	if s.a.alarms.dismiss() {
+		if action.invocation != nil {
+			go s.a.notifyAction(action.invocation, true, "alarm dismissed")
+		}
+		return
 	}
-	s.drainTurns()
-	s.drainActivations()
+	if s.cancelForAlarm() == nil {
+		s.surfaces.resetAll()
+	}
 	s.a.ring.Release()
 	if action.invocation != nil {
 		go s.a.notifyAction(action.invocation, true, "dismissed")
 	}
 }
 
+// cancelForAlarm cancels existing turns and invalidates queued activations.
+// It shares the same disposal path as a local dismissal.
+func (s *session) cancelForAlarm() *turn {
+	s.mu.Lock()
+	s.dismissEpoch++
+	active := s.active
+	if s.pending != nil {
+		s.a.forgetRelease(s.pending.activation.ID)
+	}
+	s.pending = nil
+	s.drainTurns()
+	// Discard staged work before canceling or releasing the active-turn lock;
+	// the turn runner may wake and try to reserve it as soon as Cancel runs.
+	s.surfaces.dropPending()
+	if active != nil {
+		active.Cancel()
+	}
+	s.mu.Unlock()
+	if active != nil {
+		s.log.Printf("opencapsula: local interrupt cancels turn %s", active.ID())
+	}
+	s.drainActivations()
+	return active
+}
+
 func (s *session) drainTurns() {
 	for {
 		select {
-		case <-s.turns:
+		case item := <-s.turns:
+			s.a.forgetRelease(item.activation.ID)
 		default:
 			return
 		}
@@ -288,17 +413,45 @@ func (s *session) drainTurns() {
 func (s *session) drainActivations() {
 	for {
 		select {
-		case <-s.a.activations:
+		case item := <-s.a.activations:
+			s.a.forgetRelease(item.activation.ID)
 		default:
 			return
 		}
 	}
 }
 
-func (s *session) handleCommand(turnID string, command *protocol.Command) {
-	ctx, cancel := context.WithTimeout(s.ctx, commandBudget)
-	defer cancel()
-	data, err := s.executeCommand(ctx, command)
+// Capture the admitted turn on the wire reader, not when a worker eventually
+// gets scheduled. Surface workers pin completion until their bounded SDK
+// discovery resolves; the reader remains free to process PCM and dismissal.
+func (s *session) dispatchCommand(turnID string, command *protocol.Command, sequence uint64) {
+	s.mu.Lock()
+	active := s.active
+	var admitted error
+	var finish func()
+	if active == nil {
+		admitted = fmt.Errorf("command does not belong to an active turn")
+	} else if admitted = active.admitCommand(turnID, command.Action); admitted == nil && isSurfaceCommand(command.Action) {
+		if s.wireBlocked || active.ctx.Err() != nil {
+			admitted = fmt.Errorf("surface command arrived after turn completion")
+		} else if finish = active.surfaceCommands.start(); finish == nil {
+			admitted = fmt.Errorf("too many pending surface commands")
+		}
+	}
+	s.mu.Unlock()
+	go s.handleCommand(turnID, command, sequence, active, admitted, finish)
+}
+
+func (s *session) handleCommand(turnID string, command *protocol.Command, sequence uint64, active *turn, err error, finish func()) {
+	var data map[string]any
+	if err == nil {
+		ctx, cancel := context.WithTimeout(active.ctx, commandBudget)
+		data, err = s.executeCommand(ctx, active, command, sequence)
+		cancel()
+	}
+	if finish != nil {
+		finish()
+	}
 	result := &protocol.CommandResult{ID: command.ID, OK: err == nil, Data: data}
 	if err != nil {
 		result.Error = err.Error()
@@ -318,7 +471,7 @@ func (s *session) handleCommand(turnID string, command *protocol.Command) {
 	}
 }
 
-func (s *session) executeCommand(ctx context.Context, command *protocol.Command) (map[string]any, error) {
+func (s *session) executeCommand(ctx context.Context, active *turn, command *protocol.Command, sequence uint64) (map[string]any, error) {
 	switch command.Action {
 	case commands.ActionVolumeGet:
 		state, err := s.a.client.AudioState(ctx)
@@ -327,7 +480,43 @@ func (s *session) executeCommand(ctx context.Context, command *protocol.Command)
 		}
 		return commands.VolumeData(state), nil
 
+	case commands.ActionVolumeSet, commands.ActionVolumeAdjust, commands.ActionVolumeMute:
+		request := map[string]any{"conversationId": active.conversationKey()}
+		switch command.Action {
+		case commands.ActionVolumeMute:
+			value, ok := command.Args["muted"].(bool)
+			if !ok {
+				return nil, fmt.Errorf("volume.mute requires muted")
+			}
+			request["muted"] = value
+		default:
+			key, field, lo := "level", "setVolume", 0.0
+			if command.Action == commands.ActionVolumeAdjust {
+				key, field, lo = "delta", "adjustVolume", -100
+			}
+			value, ok := command.Args[key].(float64)
+			if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value < lo || value > 100 {
+				return nil, fmt.Errorf("%s requires %s in %.0f..100", command.Action, key, lo)
+			}
+			request[field] = value / 100
+		}
+		var state capsulad.AudioState
+		if err := s.a.client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "ControlSpeaker", request, &state, commandBudget); err != nil {
+			return nil, err
+		}
+		return commands.VolumeData(state), nil
+
 	case commands.ActionMediaStatus:
+		if data, ok := s.media.status(); ok {
+			return data, nil
+		}
+		player, err := selectMediaPlayer(ctx, s.a.client)
+		if err != nil {
+			return nil, err
+		}
+		if player != nil {
+			return player.data(), nil
+		}
 		state, err := s.a.client.BluetoothMediaState(ctx)
 		if err != nil {
 			return nil, err
@@ -338,6 +527,16 @@ func (s *session) executeCommand(ctx context.Context, command *protocol.Command)
 		operation, ok := command.String("operation")
 		if !ok {
 			return nil, fmt.Errorf("media.control requires an operation")
+		}
+		if data, ok, err := s.media.control(operation); ok {
+			return data, err
+		}
+		player, err := selectMediaPlayer(ctx, s.a.client)
+		if err != nil {
+			return nil, err
+		}
+		if player != nil {
+			return player.command(ctx, s.a.client, operation)
 		}
 		bluetoothCommand, err := commands.BluetoothCommand(operation)
 		if err != nil {
@@ -356,15 +555,27 @@ func (s *session) executeCommand(ctx context.Context, command *protocol.Command)
 		}
 		return commands.MediaData(state), nil
 
-	case commands.ActionConversationEnd:
-		s.mu.Lock()
-		active := s.active
-		ending := active != nil
-		if active != nil {
-			active.SetEnding()
+	case commands.ActionMediaPlayURL, commands.ActionMediaPlaySearch:
+		arg, key := "url", "url"
+		if command.Action == commands.ActionMediaPlaySearch {
+			arg, key = "query", "q"
 		}
-		s.mu.Unlock()
-		return map[string]any{"ending": ending}, nil
+		value, ok := command.String(arg)
+		if !ok || value == "" {
+			return nil, fmt.Errorf("%s requires %s", command.Action, arg)
+		}
+		return s.startServerMedia(ctx, key, value)
+
+	case commands.ActionLightNight, commands.ActionRingSet, commands.ActionRingReset,
+		commands.ActionDisplayShow, commands.ActionDisplayReset, commands.ActionSensorsGet:
+		if !s.surfaceHardware.supports(command.Action) {
+			return nil, fmt.Errorf("action %q is unavailable on this device", command.Action)
+		}
+		return s.surfaceCommand(ctx, active, command, sequence)
+
+	case commands.ActionConversationEnd:
+		active.SetEnding()
+		return map[string]any{"ending": true}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported action %q", command.Action)
@@ -386,34 +597,67 @@ func (a *Assistant) notifyAction(invocation *capsulad.ActionInvoked, succeeded b
 func (s *session) turnRunner(done chan<- struct{}) {
 	defer close(done)
 	for {
-		item, ok := s.nextTurn()
-		if !ok {
-			return
-		}
-		if item.expired() {
-			s.log.Printf("opencapsula: activation %s expired before its turn", item.activation.ID)
-			continue
-		}
-		t := newTurn(s, &item)
+		var t *turn
 		s.mu.Lock()
-		s.active = t
-		s.mu.Unlock()
-
+		if s.active != nil && s.active.remote {
+			t = s.active
+			select {
+			case <-s.remoteTurns:
+			default:
+			}
+			s.mu.Unlock()
+		} else {
+			s.mu.Unlock()
+			item, remoteTurn, ok := s.nextTurn()
+			if !ok {
+				return
+			}
+			if remoteTurn != nil {
+				t = remoteTurn
+			} else {
+				if item.expired() {
+					s.a.forgetRelease(item.activation.ID)
+					continue
+				}
+				t = newTurn(s, &item)
+				s.mu.Lock()
+				if item.dismissEpoch != s.dismissEpoch || s.a.alarms.active() {
+					s.mu.Unlock()
+					t.cancel()
+					s.a.forgetRelease(item.activation.ID)
+					continue
+				}
+				if s.active != nil {
+					if s.pending != nil {
+						s.a.forgetRelease(s.pending.activation.ID)
+					}
+					s.pending = &item
+					s.mu.Unlock()
+					t.cancel()
+					continue
+				}
+				s.active = t
+				s.wireBlocked = false
+				s.mu.Unlock()
+			}
+		}
 		t.run()
+		if t.activation != nil {
+			s.a.forgetRelease(t.activation.activation.ID)
+		}
 		failed := t.Failed()
 
 		s.mu.Lock()
+		if failed {
+			s.surfaces.dropPending()
+		}
 		if s.active == t {
 			s.active = nil
 		}
-		next := s.pending
-		s.pending = nil
+		hasPending := s.pending != nil
 		s.mu.Unlock()
 
-		if next != nil {
-			s.mu.Lock()
-			s.pending = next
-			s.mu.Unlock()
+		if hasPending {
 			continue
 		}
 		if s.ctx.Err() != nil {
@@ -423,24 +667,27 @@ func (s *session) turnRunner(done chan<- struct{}) {
 			s.showError()
 		} else {
 			s.a.ring.Release()
+			s.showSurfaces()
 		}
 	}
 }
 
-func (s *session) nextTurn() (activationItem, bool) {
+func (s *session) nextTurn() (activationItem, *turn, bool) {
 	s.mu.Lock()
-	if s.pending != nil {
+	if s.pending != nil && s.active == nil {
 		item := *s.pending
 		s.pending = nil
 		s.mu.Unlock()
-		return item, true
+		return item, nil, true
 	}
 	s.mu.Unlock()
 	select {
+	case t := <-s.remoteTurns:
+		return activationItem{}, t, true
 	case item := <-s.turns:
-		return item, true
+		return item, nil, true
 	case <-s.ctx.Done():
-		return activationItem{}, false
+		return activationItem{}, nil, false
 	}
 }
 

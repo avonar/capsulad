@@ -48,6 +48,8 @@ type Capture struct {
 	RunID          string
 	PresentationID string
 	TouchMode      TouchMode
+	Quiet          bool
+	Background     bool
 	AcquiredNS     uint64
 	done           chan struct{}
 }
@@ -129,6 +131,10 @@ func (r *Router) class(resourceID string) string {
 // SetDefault sets the configured default application for a resource.
 func (r *Router) SetDefault(resourceID, appID string) {
 	r.mu.Lock()
+	if r.classes[resourceID] == "assistant" && r.defaults[resourceID] == appID {
+		r.mu.Unlock()
+		return
+	}
 	if appID == "" {
 		delete(r.defaults, resourceID)
 	} else {
@@ -146,7 +152,30 @@ func (r *Router) Default(resourceID string) string {
 
 // Acquire adds a capture. mode must be non-zero exactly for touch resources.
 func (r *Router) Acquire(resourceID, appID, runID, presentationID string, mode TouchMode) (*Capture, error) {
-	return r.acquire(resourceID, appID, runID, presentationID, mode, false)
+	return r.acquire(resourceID, appID, runID, presentationID, mode, false, false)
+}
+
+// IsUncapturedDefault checks both parts of a default-only role grant.
+func (r *Router) IsUncapturedDefault(resourceID, appID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return appID != "" && r.defaults[resourceID] == appID && len(r.captures[resourceID]) == 0
+}
+
+// AcquireQuiet adds an opt-in quiet display/ring capture. It has lower routing
+// priority than an ordinary capture acquired under the same lock, so an
+// ordinary capture always wins. It is invalid for touch or assistant resources.
+func (r *Router) AcquireQuiet(resourceID, appID, runID, presentationID string, mode TouchMode) (*Capture, error) {
+	if r.class(resourceID) != "display" && r.class(resourceID) != "ring" {
+		return nil, fmt.Errorf("quiet captures require a display or ring resource")
+	}
+	if mode != TouchNone {
+		return nil, fmt.Errorf("touch_mode must be unset for quiet captures")
+	}
+	if presentationID == "" {
+		return nil, fmt.Errorf("quiet captures require a presentation_id")
+	}
+	return r.acquire(resourceID, appID, runID, presentationID, mode, false, true)
 }
 
 // AcquireBackgroundRing adds a framework overlay below all ordinary captures
@@ -160,10 +189,10 @@ func (r *Router) AcquireBackgroundRing(resourceID, presentationID string) (*Capt
 	if !ok || p.AppID != SystemAppID || p.ResourceID != resourceID {
 		return nil, fmt.Errorf("background presentation does not belong to the ring")
 	}
-	return r.acquire(resourceID, SystemAppID, "", presentationID, TouchNone, true)
+	return r.acquire(resourceID, SystemAppID, "", presentationID, TouchNone, true, false)
 }
 
-func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode TouchMode, background bool) (*Capture, error) {
+func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode TouchMode, background, quiet bool) (*Capture, error) {
 	if resourceID == "" {
 		return nil, fmt.Errorf("resource_id is required")
 	}
@@ -205,7 +234,8 @@ func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode T
 	}
 	c := &Capture{
 		ID: ids.New("cap"), ResourceID: resourceID, AppID: appID, RunID: runID,
-		PresentationID: presentationID, TouchMode: mode, AcquiredNS: r.clock.NowNS(),
+		PresentationID: presentationID, TouchMode: mode, Quiet: quiet,
+		Background: background, AcquiredNS: r.clock.NowNS(),
 		done: make(chan struct{}),
 	}
 	r.mu.Lock()
@@ -326,28 +356,44 @@ func (r *Router) recomputeSelection(resourceID string) Selection {
 		return sel
 	}
 
-	// Display/ring: newest eligible capture wins. An unready newer capture does
-	// not blank the older selected presentation.
-	for i := len(list) - 1; i >= 0; i-- {
-		c := list[i]
-		if c.PresentationID == "" {
-			continue
+	// Display/ring: ordinary captures always win over quiet captures, which in
+	// turn win over framework background overlays. Within one class the newest
+	// eligible live capture wins. An unready newer capture does not blank an
+	// older selected presentation.
+	for _, class := range []int{0, 1, 2} {
+		for i := len(list) - 1; i >= 0; i-- {
+			c := list[i]
+			isQuiet := c.Quiet
+			isBackground := c.Background
+			captureClass := 0
+			if isQuiet {
+				captureClass = 1
+			}
+			if isBackground {
+				captureClass = 2
+			}
+			if captureClass != class {
+				continue
+			}
+			if c.PresentationID == "" {
+				continue
+			}
+			p, ok := r.pres.Get(c.PresentationID)
+			if !ok || !p.Ready() {
+				continue
+			}
+			sel.SelectedPresentation = p.ID
+			sel.SelectedAppID = c.AppID
+			sel.SelectedCaptureID = c.ID
+			sel.Reason = "capture"
+			return sel
 		}
-		p, ok := r.pres.Get(c.PresentationID)
-		if !ok || !p.Ready() {
-			continue
-		}
-		sel.SelectedPresentation = p.ID
-		sel.SelectedAppID = c.AppID
-		sel.SelectedCaptureID = c.ID
-		sel.Reason = "capture"
-		return sel
 	}
 
 	// Configured default app's baseline presentation.
 	if appID := r.defaults[resourceID]; appID != "" {
 		for _, p := range r.pres.ListResource(resourceID) {
-			if p.AppID == appID && p.Ready() {
+			if p.AppID == appID && p.Ready() && !p.CaptureOnly {
 				sel.SelectedPresentation = p.ID
 				sel.SelectedAppID = p.AppID
 				sel.Reason = "default_baseline"
@@ -358,7 +404,7 @@ func (r *Router) recomputeSelection(resourceID string) Selection {
 
 	// Framework fallback presentation owned by SystemAppID.
 	for _, p := range r.pres.ListResource(resourceID) {
-		if p.AppID == SystemAppID && p.Ready() {
+		if p.AppID == SystemAppID && p.Ready() && !p.CaptureOnly {
 			sel.SelectedPresentation = p.ID
 			sel.SelectedAppID = p.AppID
 			sel.Reason = "system_fallback"
@@ -486,7 +532,6 @@ func (r *Router) SubscribeCapture(c *Capture) (*CaptureView, <-chan CaptureEvent
 	ch := make(chan CaptureEvent, 16)
 	r.watchers[c.ID][id] = ch
 	sel := r.selected[c.ResourceID]
-	r.mu.Unlock()
 
 	ready := true
 	if c.PresentationID != "" {
@@ -496,10 +541,14 @@ func (r *Router) SubscribeCapture(c *Capture) (*CaptureView, <-chan CaptureEvent
 		}
 	}
 	view := &CaptureView{Capture: *c, Ready: ready, Selected: c.ID == sel.SelectedCaptureID}
+	// Queue the grant before the watcher is observable by Recompute, so a
+	// selection change can never be delivered ahead of the grant.
 	ch <- CaptureEvent{Granted: view}
 	if view.Selected {
 		ch <- CaptureEvent{Change: &SelectionChange{Selected: true, Reason: "granted"}}
 	}
+	r.mu.Unlock()
+
 	closeFn := func() {
 		r.mu.Lock()
 		// The channel is deliberately not closed: Recompute may already hold a

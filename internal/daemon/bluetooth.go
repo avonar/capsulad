@@ -811,7 +811,7 @@ func (n *bluetoothNotice) show(d *Daemon, resourceID string, content presentatio
 		d.closeAppPresentation(routing.SystemAppID, "", p)
 		return
 	}
-	cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, p.ID, routing.TouchNone)
+	cap, err := d.acquireAppCapture(routing.SystemAppID, "", resourceID, p.ID, routing.TouchNone, false)
 	if err != nil {
 		d.logs.Warnf("bluetooth", "", "notification capture: %v", err)
 		d.closeAppPresentation(routing.SystemAppID, "", p)

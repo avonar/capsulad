@@ -112,14 +112,9 @@ var AmlogicA113XStock = Profile{
 	// Wi-Fi from the live manager instead of adopting a guessed file.
 	Wifi: Wifi{},
 	Deploy: Deploy{
-		// rcS expands /etc/init.d/S??* before the /data overlay is mounted
-		// (S02datamount, S04overlaymount). A hook that exists only in the overlay
-		// is therefore not started at boot; see docs/HARDWARE.md.
-		// rcS expands S??* before the overlay, so a new overlay-only name never
-		// runs. S99sysmon.sh is the vendor supervisor this framework replaces and
-		// is already in the expanded list; S99btctl.sh stays untouched.
-		InitScript:          "/etc/init.d/S99sysmon.sh",
-		BootHookName:        "S99sysmon.sh",
+		// The pre-listed vendor sysmon dispatcher starts the canonical service.
+		InitScript:          "/etc/init.d/S99capsulad.sh",
+		BootHookName:        "S99capsulad.sh",
 		StagingReserveBytes: 26 << 20,
 		DataReserveBytes:    8 << 20,
 		ExtractionRatio:     2,

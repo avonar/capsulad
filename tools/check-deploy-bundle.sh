@@ -30,7 +30,7 @@ chmod 0755 "$work/bin/capsulad" "$work/bin/capsulad-cli"
 # Paths contain no spaces (mktemp under TMPDIR), so unquoted expansion is the
 # intended word split.
 # shellcheck disable=SC2086
-MAKE_ARGS="BUNDLE_NATIVE=0 BINDIR=$work/bin DEPLOYDIR=$work/bundle DEPLOY_TARBALL=$work/bundle.tar.gz LIBDIR=$work/lib INCLUDEDIR=$work/include APPDIR=$work/apps"
+MAKE_ARGS="BUNDLE_NATIVE=0 DEPLOY_PLATFORM=rockchip-stock BINDIR=$work/bin DEPLOYDIR=$work/bundle DEPLOY_TARBALL=$work/bundle.tar.gz LIBDIR=$work/lib INCLUDEDIR=$work/include APPDIR=$work/apps"
 
 assemble() {
 	make -o capsulad -o capsulad-cli deploy-bundle $MAKE_ARGS "$@"
@@ -57,6 +57,8 @@ assemble > "$work/default.log" 2>&1
 [ -f "$work/bundle/capsulad" ] || fail "default bundle has no daemon"
 in_tar capsulad-cli || fail "default tarball has no CLI"
 in_tar capsulad || fail "default tarball has no daemon"
+in_tar boot/S99capsulad.sh || fail "default tarball has no service"
+in_tar boot/S99sysmon.sh || fail "default tarball has no dispatcher"
 
 # Ambiguous values are rejected up front: the old mixed predicate built the CLI
 # and then omitted it.
@@ -86,7 +88,8 @@ if in_tar capsulad-cli; then
 	fail "BUNDLE_CLI=0 tarball contains a CLI"
 fi
 in_tar capsulad || fail "BUNDLE_CLI=0 tarball has no daemon"
-in_tar boot/S99btctl.sh || fail "BUNDLE_CLI=0 tarball has no boot hook"
+in_tar boot/S99capsulad.sh || fail "BUNDLE_CLI=0 tarball has no service"
+in_tar boot/S99sysmon.sh || fail "BUNDLE_CLI=0 tarball has no dispatcher"
 grep -qF 'no CLI (BUNDLE_CLI=0)' "$work/omit.log" ||
 	fail "BUNDLE_CLI=0 did not report the omission"
 

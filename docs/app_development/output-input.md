@@ -56,6 +56,29 @@ this alignment is operator-reported, not a new electrical or optical test.
 `PresetValue` is a oneof of `text`, `integer`, `number`, `boolean` or `color`. Unknown effects,
 faces or parameters are `INVALID_ARGUMENT` and end the stream.
 
+The reusable `system.ring.assistant.ready`, `.listening`, `.thinking`,
+`.speaking` and `.error` effects are available through `ListPresets`. Listening
+and speaking accept a normalized `level` number (0–1, default 0). The Fat stock
+profile optionally reads installed `ready.json`, `listening.json`,
+`thinking_loop.json`, `speaking.json` and `speaking_error.json`, respectively.
+These assets are not distributed. They contain 13-color frames timed by
+absolute `seconds` or per-frame `duration`; entry 8 is omitted (the separate
+indicator) and entries 0–7 and 9–12 map to logical pixels 1–8 and 10, 11, 0, 9.
+The last entry's red/green channels are swapped to match the recovered physical
+table. A fully dark listening frame is replaced by a dim teal safety frame;
+other stock states retain dark frames. For `seconds` tables the framework
+extrapolates the final interval; it loops all these files. Stock loop and
+optical parity are not established. Stock listening and speaking do not react
+to `level`; missing, malformed, or incompatible assets fall back independently
+to framework-generated effects, including level-reactive teal listening.
+Other profiles use framework-generated effects: a blue thinking chase, green
+speaking, and a red error pulse. These are not vendor animations.
+Animations adapt to the advertised pixel count; stock replay requires 12.
+Updating arguments on the same effect preserves animation phase; changing the
+effect starts its phase anew. Publish the effect before taking the normal ring
+capture, and close it on completion or cancellation so the selected baseline
+returns. These presets do not bypass microphone visibility or routing checks.
+
 ### Readiness and lifetime
 
 - A presentation becomes **eligible** for routing when it receives its first valid content,
@@ -126,6 +149,13 @@ Selection rules for display and ring, in priority order:
 
 For touch and the assistant role the **newest capture** wins; with no capture, the framework
 keeps the panel (`selected_capture_id` empty).
+
+Quiet captures are a lower-priority class for display/ring resources: ordinary captures
+always win, then quiet captures, then framework background overlays. A quiet capture may
+be granted unselected when a higher-priority capture is selected; callers should exit in
+that case. Quiet captures are rejected while a microphone capture or admission is active,
+and are released before microphone indication validation so they never cover the selected
+ring or display baseline. Touch and assistant-role captures cannot be quiet.
 
 `RoutingState` reports `resource_id`, `configured_default_app_id`, `selected_presentation_id`,
 `selected_app_id`, `captures` in acquisition order and a `revision`. It has no reason field;

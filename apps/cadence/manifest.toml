@@ -1,6 +1,6 @@
 id = "org.capsulad.cadence"
 name = "Cadence Client"
-version = "0.1.0"
+version = "0.2.0"
 description = "Voice-assistant client for a self-hosted Cadence server: streams the microphone as Opus over the cadence.v2 device link, plays streamed replies and announcements, and shows the ring as the capture indication."
 background = false
 start_on_boot = false

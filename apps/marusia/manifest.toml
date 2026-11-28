@@ -1,6 +1,6 @@
 id = "org.capsulad.marusia"
 name = "Marusia"
-version = "0.1.0"
+version = "0.2.0"
 description = "VK Marusia voice assistant: streams microphone PCM to the recovered vendor gRPC service and plays the returned TTS URL."
 background = false
 start_on_boot = false

@@ -11,24 +11,42 @@ import (
 	"capsulad/sdk/capsulad"
 )
 
-// Action names announced to the server. Keep this list identical to
-// Hello.capabilities: an action that is not announced must not be executed,
-// and an announced action has a handler.
+// Action names permitted by OpenCapsula on compatible hardware.
 const (
 	ActionVolumeGet       = "volume.get"
+	ActionVolumeSet       = "volume.set"
+	ActionVolumeAdjust    = "volume.adjust"
+	ActionVolumeMute      = "volume.mute"
 	ActionMediaControl    = "media.control"
 	ActionMediaStatus     = "media.status"
+	ActionMediaPlayURL    = "media.play_url"
+	ActionMediaPlaySearch = "media.play_search"
 	ActionConversationEnd = "conversation.end"
+	ActionLightNight      = "light.night"
+	ActionRingSet         = "ring.set"
+	ActionRingReset       = "ring.reset"
+	ActionDisplayShow     = "display.show"
+	ActionDisplayReset    = "display.reset"
+	ActionSensorsGet      = "sensors.get"
 )
 
-// Capabilities is the exact Hello.capabilities list. Master-volume writes and
-// Bluetooth discoverability are administrator-only framework operations, so
-// they are not announced to a supervised assistant.
+// Capabilities is the inventory filtered by device resources for Hello.
 var Capabilities = []string{
 	ActionVolumeGet,
+	ActionVolumeSet,
+	ActionVolumeAdjust,
+	ActionVolumeMute,
 	ActionMediaControl,
 	ActionMediaStatus,
+	ActionMediaPlayURL,
+	ActionMediaPlaySearch,
 	ActionConversationEnd,
+	ActionLightNight,
+	ActionRingSet,
+	ActionRingReset,
+	ActionDisplayShow,
+	ActionDisplayReset,
+	ActionSensorsGet,
 }
 
 // Media operations accepted by media.control.
@@ -77,13 +95,12 @@ func BluetoothCommand(operation string) (capsulad.BluetoothMediaCommand, error) 
 	}
 }
 
-// VolumeData is the result payload for volume.get. The framework has no output
-// mute, so muted is always false; microphone mute is a capture property and is
-// reported elsewhere.
+// VolumeData is the result payload for volume commands. Zero master volume
+// represents output mute; it is independent of microphone mute.
 func VolumeData(state capsulad.AudioState) map[string]any {
 	return map[string]any{
 		"level": VolumePercent(state.MasterVolume),
-		"muted": false,
+		"muted": state.MasterVolume == 0,
 	}
 }
 

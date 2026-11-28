@@ -50,12 +50,8 @@ func CheckProduct(selected Product, detected Platform) error {
 // DataDir is the framework data directory for this platform.
 func (p Platform) DataDir() string {
 	switch p {
-	case PlatformRockchipStock:
-		return "/data/capsdemo"
-	case PlatformFatCapsulaStock:
-		return "/data/capsdemo"
-	case PlatformAmlogicStock:
-		return "/data/local/capsulad"
+	case PlatformRockchipStock, PlatformFatCapsulaStock, PlatformAmlogicStock:
+		return "/data/capsulad"
 	case PlatformAmlogicAlpine:
 		return "/var/lib/capsulad"
 	}
@@ -94,12 +90,12 @@ func (p Platform) Label() string {
 // InitScript is the boot hook the deployer installs.
 func (p Platform) InitScript() string {
 	switch p {
-	case PlatformAmlogicStock:
-		return "/etc/init.d/S99sysmon.sh"
+	case PlatformRockchipStock, PlatformFatCapsulaStock, PlatformAmlogicStock:
+		return "/etc/init.d/S99capsulad.sh"
 	case PlatformAmlogicAlpine:
 		return "/etc/init.d/capsulad"
 	default:
-		return "/etc/init.d/S99btctl.sh"
+		return ""
 	}
 }
 
@@ -107,12 +103,12 @@ func (p Platform) InitScript() string {
 // Retiring the hook is the rollback: no vendor file is deleted.
 func (p Platform) Rollback() string {
 	switch p {
-	case PlatformAmlogicStock:
-		return "/etc/init.d/S99sysmon.sh disable"
+	case PlatformRockchipStock, PlatformFatCapsulaStock, PlatformAmlogicStock:
+		return "/etc/init.d/S99capsulad.sh disable"
 	case PlatformAmlogicAlpine:
 		return "rc-service capsulad stop && rc-update del capsulad"
 	default:
-		return "/etc/init.d/S99btctl.sh disable"
+		return ""
 	}
 }
 

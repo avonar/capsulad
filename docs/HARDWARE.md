@@ -260,25 +260,19 @@ installed clock or ring packages.
 
 ## Boot service
 
-**`/etc/init.d/S99btctl.sh` is the only capsulad-specific boot file** (repo:
-`deploy/rockchip-stock/S99btctl.sh`). `rcS` expands `/etc/init.d/S??*` once, before
-`S23overlayfs.sh` pivots into the `/data` overlay, so the hook keeps the stock S99 path name. The
-hook caps the boot log at 64 KiB, prepares `/data` and `/data/capsdemo/run`,
-moves the Bluetooth UART IRQ, retires `S97voice-agent.sh`/`S99sysmon.sh` (pristine copies in
-`/data/capsdemo/vendor-init/stock`), starts the daemon after `S02mount-data`, `S50mic-enable` and
-`S50pulseaudio`, gates on `capsulad -health` (0 = framework API answers, 1 = no daemon, 2 = binary
-predates `-health`, trust the process), and otherwise restores and starts the preserved vendor chain
-(`/data/capsdemo/vendor-init/S97voice-agent.sh`).
+Stock uses `/data/capsulad` and the canonical `/etc/init.d/S99capsulad.sh`
+service. `rcS` expands `/etc/init.d/S??*` before the overlay pivot, so the
+already-listed vendor `S99sysmon.sh` is a small dispatcher to that service.
+`S99btctl.sh` remains untouched and runs before the dispatcher. The exact
+vendor supervisor is preserved in `/data/capsulad/vendor-init/S99sysmon.sh`;
+health failure or `S99capsulad.sh disable` hands the watchdog back and starts
+that preserved script. `S99capsulad.sh enable` resumes the framework.
 
-`/etc/init.d/S99btctl.sh disable` stops the daemon, restores the vendor init scripts, starts the vendor
-assistant, writes `/data/capsdemo/boot/disabled` and moves the hook to
-`/data/capsdemo/boot/S99btctl.sh.disabled`; running that copy with `enable` clears the marker and
-reinstates the hook. Removing the file alone is safe only after `disable` restored the vendor scripts,
-and a firmware-provided pristine `S99btctl.sh` can be copied back.
-
-Deployment is one bundle applied by `capsulad-cli deploy <dir-or-tar.gz>` holding `capsulad`,
-`capsulad-cli`, `lib/`, `apps/*.tar.gz` and `boot/S99btctl.sh`; unknown top-level entries are reported
-and ignored, and the restart goes through the hook so the watchdog keeps one owner. The app archives
+The stock bundle contains both `boot/S99capsulad.sh` and `boot/S99sysmon.sh`.
+Legacy roots are not automatically migrated; see the
+[installer recovery instructions](../installer/README.md#cleanup-is-retire-only).
+Deployment is applied by `capsulad-cli deploy <dir-or-tar.gz>`; the restart
+goes through the canonical service so the watchdog keeps one owner. The app archives
 are compiled and packaged on the build host (`make dumbassistant` and the other app targets, then
 `make deploy-bundle`, which only copies them); the device installs archives and never packages. A
 factory reset wipes the overlay, so the device boots the stock assistant and the deployment must be
@@ -556,7 +550,7 @@ liveness contract:
   inherited descriptor (fd 3) and writes a keepalive every 2 s **for at most 5 minutes**, so planned
   restarts and upgrades do not reset the board while a speaker whose framework never comes back
   still resets instead of running unmanaged. The next `capsulad` reclaims it through
-  `run/watchdog.handback`; `S99btctl.sh start` and the deploy tool do the same, and `disable`
+  `run/watchdog.handback`; `S99capsulad.sh start` and the deploy tool do the same, and `disable`
   releases it before the vendor chain takes over. The feeder is a shell on purpose: a process
   running a copy of the daemon would keep the old binary's inode alive on `/data` after the daemon
   exits, which leaves no room to stage a 40 MiB replacement on the 78.5 MiB partition. Its pid file
@@ -748,17 +742,12 @@ reports a missing node, so `-watchdog auto` arms when the module loads.
 
 ### Deployment and boot
 
-- **Stock.** `deploy/amlogic-stock/S99sysmon.sh`, installed as `/etc/init.d/S99sysmon.sh`. The
-  stock list is BusyBox `rcS`, which expands `/etc/init.d/S??*` **before** `/data` is mounted and
-  before the overlay pivots, so a new overlay-only name never runs. Replacing an already-expanded
-  name does, because the name is in the list and the file resolved at run time comes from the
-  overlay. `S99sysmon.sh` is the vendor supervisor (`sysmon` → `voice-agent`) that this framework
-  replaces, so it is the name the hook wraps; `S99btctl.sh` keeps `btctl` untouched. `disable`
-  writes the stock `S99sysmon.sh` back verbatim and starts `sysmon` again; `enable` restores the
-  saved wrapper (`boot/S99sysmon.sh.wrapper`); the embedded rollback copy matches the extracted
-  vendor script byte-for-byte. Both are idempotent, and the daemon's
-  `-supersede auto` still stops `voice-agent`/`sysmon` at runtime and reaps a respawned copy.
-  Data directory: `/data/local/capsulad`.
+- **Stock.** `deploy/amlogic-stock/S99capsulad.sh` is the canonical service;
+  `S99sysmon.sh` is the pre-listed dispatcher needed because rcS expands its
+  boot list before the overlay pivot. The vendor Bluetooth script is untouched.
+  The exact vendor supervisor is saved before takeover and invoked on disable
+  or health failure. The data directory is `/data/capsulad`; legacy roots are
+  refused rather than renamed while their watchdog feeder may be active.
 - **Alpine.** `deploy/amlogic-alpine/capsulad` is an OpenRC service installed as
   `/etc/init.d/capsulad`; enable it with `rc-update add capsulad default`. Data directory:
   `/var/lib/capsulad`.

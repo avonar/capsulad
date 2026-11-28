@@ -17,13 +17,8 @@ import (
 const ringResource = "light.ring.main"
 
 const (
-	ringPixels = 12
-	// ringPeriod is one rendered frame. The daemon treats content not updated
-	// for two seconds as stale, so a live render is the indication.
+	// Level updates are smoothed at this cadence.
 	ringPeriod = 33 * time.Millisecond
-	// chasePeriod is how long the head takes to travel once around the ring.
-	chasePeriod = 1100 * time.Millisecond
-	chaseHead   = 3.0
 )
 
 type ringMode int
@@ -49,7 +44,7 @@ type ringClient interface {
 
 type ringPresentation interface {
 	ID() string
-	Ring(pixels []capsulad.RGB) error
+	Effect(effectID string, params map[string]any) error
 	Close() error
 }
 
@@ -82,12 +77,10 @@ type ringIndicator struct {
 	shown float64 // smoothed level actually rendered
 	stop  chan struct{}
 	done  chan struct{}
-	// pixels is reused by the render goroutine; nothing else reads it.
-	pixels []capsulad.RGB
 }
 
 func newRingIndicator(client ringClient, logger *log.Logger) *ringIndicator {
-	return &ringIndicator{client: client, log: logger, pixels: make([]capsulad.RGB, ringPixels)}
+	return &ringIndicator{client: client, log: logger}
 }
 
 // Open publishes the first frame and then acquires the ring capture. Both steps
@@ -109,7 +102,7 @@ func (r *ringIndicator) Open(ctx context.Context) error {
 	}
 	// Content before capture: a capture over a blank presentation is not a
 	// valid indication.
-	if err := pres.Ring(r.buildFrame(0)); err != nil {
+	if err := pres.Effect("system.ring.assistant.listening", map[string]any{"level": 0.0}); err != nil {
 		_ = pres.Close()
 		return err
 	}
@@ -212,14 +205,33 @@ func (r *ringIndicator) render(pres ringPresentation, stop, done chan struct{}) 
 	defer close(done)
 	tick := time.NewTicker(ringPeriod)
 	defer tick.Stop()
-	start := time.Now()
+	var lastMode ringMode = -1
 	for {
 		select {
 		case <-stop:
 			return
 		case <-tick.C:
 			r.advance()
-			if err := pres.Ring(r.buildFrame(time.Since(start).Seconds())); err != nil {
+			r.mu.Lock()
+			mode, level := r.mode, r.shown
+			r.mu.Unlock()
+			effect := "system.ring.assistant.listening"
+			var params map[string]any
+			switch mode {
+			case ringThinking:
+				effect = "system.ring.assistant.thinking"
+			case ringSpeaking:
+				effect = "system.ring.assistant.speaking"
+			case ringFailed:
+				effect = "system.ring.assistant.error"
+			default:
+				params = map[string]any{"level": clamp01(level)}
+			}
+			if mode == lastMode && mode != ringListen {
+				continue
+			}
+			lastMode = mode
+			if err := pres.Effect(effect, params); err != nil {
 				// The stream can end under us (daemon shutdown, mute, app stop);
 				// the turn's own teardown reports the reason.
 				return
@@ -239,66 +251,6 @@ func (r *ringIndicator) advance() {
 	} else {
 		r.shown += (r.level - r.shown) * release
 	}
-}
-
-// buildFrame renders one frame into the reused pixel buffer.
-func (r *ringIndicator) buildFrame(elapsed float64) []capsulad.RGB {
-	r.mu.Lock()
-	mode := r.mode
-	shown := r.shown
-	pixels := r.pixels
-	r.mu.Unlock()
-
-	for i := range pixels {
-		pixels[i] = capsulad.RGB{}
-	}
-	switch mode {
-	case ringThinking:
-		chase(pixels, elapsed/chasePeriodless(), rgb{0x20, 0x40, 0xFF}, 0.55)
-	case ringSpeaking:
-		chase(pixels, elapsed/chasePeriodless(), rgb{0x00, 0xC0, 0x30}, 0.8)
-	case ringFailed:
-		solid(pixels, rgb{0xC0, 0x10, 0x10}, 0.85)
-	default:
-		// Teal listening state; a fully dark ring is not a valid indication, so
-		// the floor keeps the ring visibly lit even in silence.
-		solid(pixels, rgb{0x00, 0x80, 0x80}, 0.10+0.90*clamp01(shown))
-	}
-	return pixels
-}
-
-func chasePeriodless() float64 { return chasePeriod.Seconds() }
-
-type rgb struct{ r, g, b uint8 }
-
-func solid(pixels []capsulad.RGB, c rgb, level float64) {
-	level = clamp01(level)
-	p := capsulad.RGB{R: scale(c.r, level), G: scale(c.g, level), B: scale(c.b, level)}
-	for i := range pixels {
-		pixels[i] = p
-	}
-}
-
-// chase lights a moving head with a short tail; intensity is the peak
-// brightness of the head.
-func chase(pixels []capsulad.RGB, phase float64, c rgb, intensity float64) {
-	head := math.Mod(phase, 1) * float64(len(pixels))
-	for i := range pixels {
-		d := math.Abs(float64(i) - head)
-		if d > float64(len(pixels))/2 {
-			d = float64(len(pixels)) - d
-		}
-		if d > chaseHead {
-			continue
-		}
-		fade := (1 - d/chaseHead) * intensity
-		pixels[i] = capsulad.RGB{R: scale(c.r, fade), G: scale(c.g, fade), B: scale(c.b, fade)}
-	}
-}
-
-func scale(v uint8, f float64) uint8 {
-	f = clamp01(f)
-	return uint8(float64(v) * f)
 }
 
 func clamp01(v float64) float64 {

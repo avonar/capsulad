@@ -1,33 +1,12 @@
 #!/bin/sh
-# Framework boot service for the Rockchip stock image.
-#
-# This is the ONLY capsulad-specific boot file. It is deployed over the stock
-# /etc/init.d/S99btctl.sh, which rcS already executes after mount, microphone
-# enable, network and PulseAudio init. The name is inherited from the vendor
-# boot list: rcS expands /etc/init.d/S??* before S23overlayfs.sh pivots into
-# /data, so a script that exists only in the overlay is never executed.
-#
-# Everything this deployment needs is in this file: data/run preparation,
-# Bluetooth UART IRQ affinity, retirement and restoration of the vendor
-# assistant init scripts, daemon start/stop, health gating and vendor fallback.
-# There is no separate S60capsulad service and no hidden init hook.
-#
-# Disable temporarily:   /etc/init.d/S99btctl.sh disable
-# Enable again:          /data/capsdemo/boot/S99btctl.sh.disabled enable
-#   disable stops the daemon, restores the vendor init scripts, starts the
-#   vendor assistant chain and moves this hook to $DIR/boot/. With the hook
-#   absent and the vendor scripts restored, the next boot behaves like stock.
-# Restore manually:      run `disable`, then restore the firmware's original
-#   S99btctl.sh (vendor no-op) from the device backup if a pristine hook is
-#   required. Deleting this file alone is safe only when the vendor scripts
-#   have already been restored.
+# Stock service reached through the pre-listed S99sysmon dispatcher.
 #
 # `capsulad -health` exit codes:
 #   0  framework API answers
 #   1  no daemon / not serving
 #   2  this binary predates -health (the first upgrade); trust the process
 
-DIR=/data/capsdemo
+DIR=/data/capsulad
 CAPSULAD=$DIR/capsulad
 SOCKET=$DIR/run/hal.sock
 PIDFILE=$DIR/run/capsulad.pid
@@ -35,13 +14,13 @@ FEEDER_PID=$DIR/run/watchdog.feeder
 FEEDER_HANDBACK=$DIR/run/watchdog.handback
 BOOTLOG=$DIR/boot.log
 INITDIR=/etc/init.d
-SELF=$INITDIR/S99btctl.sh
-DISABLED_SELF=$DIR/boot/S99btctl.sh.disabled
+LOWER_INITDIR=/rom/etc/init.d
+SELF=$INITDIR/S99capsulad.sh
 MARKER=$DIR/boot/disabled
 VENDOR_BACKUP=$DIR/vendor-init
 VENDOR_STOCK=$VENDOR_BACKUP/stock
 VENDOR=$VENDOR_BACKUP/S97voice-agent.sh
-VENDOR_SCRIPTS="S97voice-agent.sh S99sysmon.sh"
+VENDOR_SCRIPTS="S97voice-agent.sh"
 
 log() { echo "$(date '+%Y-%m-%dT%H:%M:%S') capsulad: $*" >>"$BOOTLOG"; }
 
@@ -189,6 +168,17 @@ wait_up() {
     return 1
 }
 
+# Publish a backup only after the full copy succeeds; a failed copy must never
+# look like a recoverable vendor script on the next boot.
+preserve_vendor() {
+    tmp="$2.tmp.$$"
+    rm -f "$tmp" || return 1
+    if ! cp -p "$1" "$tmp" 2>/dev/null || ! mv -f "$tmp" "$2"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
 # The stock assistant init scripts are moved aside while the daemon owns the
 # hardware, so they cannot start a second owner of the input key/watchdog in
 # the same boot. Copies are kept in $VENDOR_STOCK for exact restoration.
@@ -200,10 +190,10 @@ retire_vendor() {
     for script in $VENDOR_SCRIPTS; do
         [ -f "$INITDIR/$script" ] || continue
         if [ ! -f "$VENDOR_STOCK/$script" ]; then
-            cp -p "$INITDIR/$script" "$VENDOR_STOCK/$script" 2>/dev/null || return 1
+            preserve_vendor "$INITDIR/$script" "$VENDOR_STOCK/$script" || return 1
         fi
         if [ ! -f "$VENDOR_BACKUP/$script" ]; then
-            cp -p "$INITDIR/$script" "$VENDOR_BACKUP/$script" 2>/dev/null || return 1
+            preserve_vendor "$INITDIR/$script" "$VENDOR_BACKUP/$script" || return 1
         fi
     done
     for script in $VENDOR_SCRIPTS; do
@@ -214,8 +204,8 @@ retire_vendor() {
     return 0
 }
 
-# restore_vendor puts the stock assistant scripts back. It prefers the pristine
-# copy and falls back to the preserved chain in $VENDOR_BACKUP.
+# Prefer saved copies; when neither they nor the live hook exist, the verified
+# Fat stock lower image supplies the exact original voice-agent hook.
 restore_vendor() {
     for script in $VENDOR_SCRIPTS; do
         source="$VENDOR_STOCK/$script"
@@ -223,6 +213,11 @@ restore_vendor() {
         if [ -f "$source" ]; then
             cp -p "$source" "$INITDIR/$script" 2>/dev/null || {
                 log "could not restore $INITDIR/$script"
+                return 1
+            }
+        elif [ ! -f "$INITDIR/$script" ] && [ -f "$LOWER_INITDIR/$script" ] && [ ! -L "$LOWER_INITDIR/$script" ]; then
+            cp -p "$LOWER_INITDIR/$script" "$INITDIR/$script" 2>/dev/null || {
+                log "could not restore $INITDIR/$script from the stock image"
                 return 1
             }
         fi
@@ -237,20 +232,29 @@ restore_vendor() {
 vendor_start() {
     release_feeder || return 1
     restore_vendor || return 1
-    if [ -x "$VENDOR" ]; then
-        "$VENDOR" start >>"$BOOTLOG" 2>&1 || return 1
-        log "started the vendor assistant fallback"
+    # Match stock rcS order: start the voice-agent hook before its supervisor.
+    vendor_result=0
+    if [ ! -f "$INITDIR/S97voice-agent.sh" ]; then
+        log "vendor voice-agent hook is missing"
+        vendor_result=1
+    elif ! sh "$INITDIR/S97voice-agent.sh" start >>"$BOOTLOG" 2>&1; then
+        log "vendor voice-agent hook failed"
+        vendor_result=1
+    fi
+    if [ -f "$VENDOR_BACKUP/S99sysmon.sh" ]; then
+        sh "$VENDOR_BACKUP/S99sysmon.sh" start >>"$BOOTLOG" 2>&1 || return 1
     else
-        log "vendor fallback $VENDOR is missing"
+        log "vendor supervisor backup is missing"
         return 1
     fi
+    return "$vendor_result"
 }
 
 start() {
     if [ -f "$MARKER" ]; then
         log "disabled by $MARKER; leaving the vendor chain in control"
         restore_vendor
-        if ! running && [ -x "$VENDOR" ]; then
+        if ! running; then
             vendor_start
         fi
         return 0
@@ -276,9 +280,9 @@ start() {
     retire_vendor || { restore_vendor; return 1; }
     # The previous daemon may have left the armed timer with a feeder. Release
     # it first so the new supervisor owns /dev/watchdog on its first open.
-    release_feeder
+    release_feeder || return 1
     log "starting $CAPSULAD"
-    nohup "$CAPSULAD" -platform fat-capsula-stock -data-dir "$DIR" \
+    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform fat-capsula-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &
     if wait_up; then
         log "daemon healthy"
@@ -293,7 +297,7 @@ start() {
 # Restore the vendor owner after a successful first takeover without creating
 # a disabled marker or moving the hook that deployment is about to restore.
 handback() {
-    [ -x "$VENDOR" ] || { echo "capsulad: vendor fallback $VENDOR is missing" >&2; return 1; }
+    [ -f "$VENDOR_BACKUP/S99sysmon.sh" ] || { echo "capsulad: vendor supervisor backup is missing" >&2; return 1; }
     stop
     vendor_start
 }
@@ -304,23 +308,9 @@ disable() {
     mkdir -p "$DIR/boot"
     : >"$MARKER"
     vendor_start
-    if [ -f "$SELF" ]; then
-        mv "$SELF" "$DISABLED_SELF"
-        log "disabled; hook moved to $DISABLED_SELF"
-    else
-        log "disabled; hook already absent"
-    fi
-    return 0
 }
 
 enable() {
-    if [ -f "$DISABLED_SELF" ] && [ ! -f "$SELF" ]; then
-        cp -p "$DISABLED_SELF" "$SELF" || {
-            log "could not restore the hook to $SELF"
-            return 1
-        }
-        rm -f "$DISABLED_SELF"
-    fi
     rm -f "$MARKER"
     start
 }

@@ -27,15 +27,15 @@ const (
 // flow's individual steps; the TUI drives them in order and tests drive the
 // same sequence with a fake device.
 type Installer struct {
-	Dev      device.Device
-	Provider release.Provider
-	Platform device.Platform
-	DataDir  string
-	Plan     device.DeployPlan
-	CLI      string // remote pushed CLI
-	ConfigDir string
-	WebURL    string
-	TLSName   string // certificate DNS identity for USB-forwarded health checks
+	Dev              device.Device
+	Provider         release.Provider
+	Platform         device.Platform
+	DataDir          string
+	Plan             device.DeployPlan
+	CLI              string // remote pushed CLI
+	ConfigDir        string
+	WebURL           string
+	TLSName          string   // certificate DNS identity for USB-forwarded health checks
 	CertificateNames []string // network-relevant SANs from the pinned leaf
 
 	Log   func(string, ...any)
@@ -232,7 +232,7 @@ func (i *Installer) PreflightStock(ctx context.Context) (SpaceCheck, error) {
 	}
 	var installed int64
 	installed = i.installedDaemonSize(ctx, path.Join(i.DataDir, "capsulad"))
-	info, err := i.df(ctx, i.DataDir)
+	info, err := i.df(ctx, "/data")
 	if err != nil {
 		return SpaceCheck{}, err
 	}
@@ -385,6 +385,22 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	}
 	if !hasCLI {
 		return DeployResult{}, fmt.Errorf("the deployment bundle does not contain capsulad-cli; rebuild it with BUNDLE_CLI=1 (or use a release that carries the CLI), because every deployment step needs the pushed CLI")
+	}
+	if i.Platform.Stock() {
+		ok, err := stockBundleHasBootPair(bundle.Path)
+		if err != nil {
+			return DeployResult{}, fmt.Errorf("inspect stock boot files: %w", err)
+		}
+		if !ok {
+			return DeployResult{}, errors.New("legacy stock bundle refused: use a release containing both boot/S99capsulad.sh and boot/S99sysmon.sh")
+		}
+		// Refuse legacy roots before the startup marker or credentials can
+		// create a second, partially populated root. The old watchdog feeder
+		// watches its original path and cannot safely follow a blind rename.
+		_, err = i.run(ctx, device.Command{Args: []string{"sh", "-c", "test ! -e /data/capsdemo && test ! -L /data/capsdemo && test ! -e /data/local/capsulad && test ! -L /data/local/capsulad"}})
+		if err != nil {
+			return DeployResult{}, fmt.Errorf("legacy stock data root detected or inaccessible; deployment refused without changing it: back up the device, restore the original vendor boot scripts, and perform a documented manual recovery before installing: %w", err)
+		}
 	}
 	tmp, err := os.MkdirTemp("", "capsulad-installer-*")
 	if err != nil {

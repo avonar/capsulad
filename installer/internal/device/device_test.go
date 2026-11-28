@@ -216,9 +216,9 @@ func TestFirmwareMismatch(t *testing.T) {
 
 func TestCheckProduct(t *testing.T) {
 	tests := []struct {
-		product Product
+		product  Product
 		platform Platform
-		wantErr bool
+		wantErr  bool
 	}{
 		{ProductMini, PlatformRockchipStock, false},
 		{ProductMini, PlatformAmlogicStock, false},
@@ -252,7 +252,7 @@ func TestBackupPathAndCommand(t *testing.T) {
 		"tar -cf -",
 		BackupSentinel,
 		"--exclude=data/lost+found",
-		"--exclude=data/capsdemo",
+		"--exclude=data/capsulad",
 		"etc/init.d/S99btctl.sh",
 		"etc/wpa_supplicant.conf",
 		"set -e",
@@ -271,9 +271,9 @@ func TestBackupPathAndCommand(t *testing.T) {
 		t.Fatalf("backup script must not carry secrets or delete: %s", script)
 	}
 
-	// A reinstall on Amlogic stock excludes the active data directory too.
+	// Legacy roots are included so the backup preserves their state.
 	amlogic := strings.Join(BackupCommand(PlatformAmlogicStock.DataDir()).Args, " ")
-	if !strings.Contains(amlogic, "--exclude=data/local/capsulad") || !strings.Contains(amlogic, "--exclude=data/capsdemo") {
+	if !strings.Contains(amlogic, "--exclude=data/capsulad") || strings.Contains(amlogic, "--exclude=data/local/capsulad") || strings.Contains(amlogic, "--exclude=data/capsdemo") {
 		t.Fatalf("Amlogic exclusions = %s", amlogic)
 	}
 }
@@ -480,9 +480,10 @@ func TestDeployScriptAndMarker(t *testing.T) {
 
 func TestPlatformContract(t *testing.T) {
 	for p, dir := range map[Platform]string{
-		PlatformRockchipStock: "/data/capsdemo",
-		PlatformAmlogicStock:  "/data/local/capsulad",
-		PlatformAmlogicAlpine: "/var/lib/capsulad",
+		PlatformRockchipStock:   "/data/capsulad",
+		PlatformFatCapsulaStock: "/data/capsulad",
+		PlatformAmlogicStock:    "/data/capsulad",
+		PlatformAmlogicAlpine:   "/var/lib/capsulad",
 	} {
 		if got := p.DataDir(); got != dir {
 			t.Fatalf("%s data dir = %q", p, got)
@@ -491,7 +492,7 @@ func TestPlatformContract(t *testing.T) {
 	if !PlatformRockchipStock.Stock() || PlatformAmlogicAlpine.Stock() {
 		t.Fatal("Stock() is wrong")
 	}
-	if PlatformRockchipStock.Rollback() != "/etc/init.d/S99btctl.sh disable" {
+	if PlatformRockchipStock.Rollback() != "/etc/init.d/S99capsulad.sh disable" {
 		t.Fatalf("rockchip rollback = %q", PlatformRockchipStock.Rollback())
 	}
 	if PlatformAmlogicAlpine.SessionFile() != "" {
@@ -575,7 +576,6 @@ func TestADBCheckedExitMarker(t *testing.T) {
 		t.Fatalf("crlf split = %q, %d, %v", body, code, ok)
 	}
 }
-
 
 func TestMapPlatformFatExact(t *testing.T) {
 	cases := []struct {

@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/audio"
 	"capsulad/internal/backend"
 	"capsulad/internal/grpcpeer"
@@ -96,12 +97,27 @@ func (d *Daemon) openAppPresentation(appID, runID, resourceID string) (*presenta
 // acquireAppCapture is the single capture path. A named presentation must
 // belong to the calling app/run on the same resource; the router still owns
 // priority and release semantics.
-func (d *Daemon) acquireAppCapture(appID, runID, resourceID, presentationID string, mode routing.TouchMode) (*routing.Capture, error) {
+func (d *Daemon) acquireAppCapture(appID, runID, resourceID, presentationID string, mode routing.TouchMode, quiet bool) (*routing.Capture, error) {
 	if appID != routing.SystemAppID && !d.appRunOwns(appID, runID) {
 		return nil, fmt.Errorf("run %s does not belong to application %s", runID, appID)
 	}
 	if appID == routing.SystemAppID && runID != "" {
 		return nil, fmt.Errorf("run %s cannot use the framework identity", runID)
+	}
+	if quiet {
+		info, ok := d.resources[resourceID]
+		if !ok {
+			return nil, fmt.Errorf("unknown resource %s", resourceID)
+		}
+		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+			return nil, fmt.Errorf("quiet captures require a display or ring resource")
+		}
+		if mode != routing.TouchNone {
+			return nil, fmt.Errorf("touch_mode must be unset for quiet captures")
+		}
+		if presentationID == "" {
+			return nil, fmt.Errorf("quiet captures require a presentation_id")
+		}
 	}
 	if _, ok := d.resources[resourceID]; !ok {
 		return nil, fmt.Errorf("unknown resource %s", resourceID)
@@ -114,6 +130,36 @@ func (d *Daemon) acquireAppCapture(appID, runID, resourceID, presentationID stri
 		if appID != routing.SystemAppID && p.RunID != runID {
 			return nil, fmt.Errorf("presentation %s does not belong to run %s", presentationID, runID)
 		}
+		if quiet && !p.CaptureOnly {
+			return nil, fmt.Errorf("quiet captures require a capture-only presentation")
+		}
+	}
+	if quiet {
+		// Serialize the busy check and the actual router insertion against
+		// microphone admission and muted-indicator publication. Lock order is
+		// osdMu -> indicatorMu, matching startMicIndicator.
+		d.osdMu.Lock()
+		busy := d.osdMicAdmissions > 0
+		if !busy && d.audio != nil {
+			for _, stream := range d.audio.ActiveStreams() {
+				if stream.Input {
+					busy = true
+					break
+				}
+			}
+		}
+		if !busy {
+			d.indicatorMu.Lock()
+			busy = d.micCaptureID != ""
+			d.indicatorMu.Unlock()
+		}
+		if busy {
+			d.osdMu.Unlock()
+			return nil, fmt.Errorf("microphone capture is active")
+		}
+		cap, err := d.router.AcquireQuiet(resourceID, appID, runID, presentationID, mode)
+		d.osdMu.Unlock()
+		return cap, err
 	}
 	return d.router.Acquire(resourceID, appID, runID, presentationID, mode)
 }

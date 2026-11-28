@@ -405,11 +405,25 @@ impl OutboundCall {
         Ok(())
     }
 
+    fn recv_terminal_error(&self) -> Option<SdkError> {
+        self.final_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|status| {
+                // Guarded capture loses authorization at stream termination;
+                // its queued responses must not drain like ordinary calls.
+                status.status == CANCELLED
+                    || (!self.routed
+                        && self.service == "capsulad.framework.v1.AudioService"
+                        && self.method == "CaptureDefaultAssistant")
+            })
+            .map(FinalStatus::to_error)
+    }
+
     pub fn recv(&self, timeout_ms: u32, as_json: bool) -> SdkResult<Vec<u8>> {
-        if let Some(status) = self.final_status() {
-            if status.status == CANCELLED {
-                return Err(status.to_error());
-            }
+        if let Some(error) = self.recv_terminal_error() {
+            return Err(error);
         }
         let timeout = if timeout_ms == u32::MAX {
             None
@@ -428,10 +442,8 @@ impl OutboundCall {
                 // The message left the backlog: return its reservation before
                 // any conversion can fail.
                 self.backlog.release(bytes.len());
-                if let Some(status) = self.final_status() {
-                    if status.status == CANCELLED {
-                        return Err(status.to_error());
-                    }
+                if let Some(error) = self.recv_terminal_error() {
+                    return Err(error);
                 }
                 if as_json {
                     let desc = self.response_desc.as_ref().ok_or_else(|| {
@@ -1155,5 +1167,34 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(budget.reserve(EVENT_QUEUE_BYTES));
         assert!(!budget.reserve(1));
+    }
+
+    #[test]
+    fn guarded_capture_does_not_drain_queued_messages_after_terminal_status() {
+        let _guard = crate::runtime::runtime().enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        for (status, code, expected) in [(OK, 0, ffi::END_OF_STREAM), (GRPC, 7, GRPC)] {
+            for (method, guarded) in [("CaptureDefaultAssistant", true), ("Capture", false)] {
+                let (call, _commands, events) = OutboundCall::new(
+                    client.clone(),
+                    "capsulad.framework.v1.AudioService".into(),
+                    method.into(),
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                );
+                assert!(emit(&call, &events, OutEvent::Message(vec![1])));
+                finish_task(&call, &events, status, code, "");
+                if !guarded {
+                    assert_eq!(call.recv(0, false).unwrap(), vec![1]);
+                }
+                assert_eq!(call.recv(0, false).unwrap_err().status, expected);
+            }
+        }
     }
 }

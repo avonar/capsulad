@@ -102,6 +102,10 @@ command:
 		exit(runPlatform(args, jsonOut))
 	case "deploy":
 		exit(runDeploy(args, dataDir, socket))
+	case "update":
+		exit(runUpdate(args, dataDir, socket, jsonOut))
+	case "update-worker":
+		exit(runUpdateWorker(args, dataDir, socket))
 	case "restart":
 		exit(runRestart(args, dataDir, socket))
 	case "dev":
@@ -138,6 +142,7 @@ Commands:
   app runs [ID]                  list supervised runs
   app provenance ID              computed native-binary provenance status
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
+  update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
   settings app APPID [k=v ... | KEY@-]  show or update one application's settings (KEY@- reads the value from stdin)
   logs [-app ID] [-n N]          recent structured logs

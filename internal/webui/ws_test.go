@@ -1167,6 +1167,12 @@ func TestDismissFalseDetection(t *testing.T) {
 		{ID: "det_keep", ModelID: "m1", DisplayName: "Marusia", UnixMS: 200},
 		{ID: "det_drop", ModelID: "m1", DisplayName: "Marusia", UnixMS: 100},
 	}}
+	env.srv.SaveFalseDetection = func(id string) error {
+		if !env.srv.Wakeword.DismissDetection(id) {
+			return fmt.Errorf("detection not found")
+		}
+		return nil
+	}
 	conn, _, _ := connectSession(t, env)
 
 	detections := func(requestID uint64) []*webv1.WakewordDetectionView {

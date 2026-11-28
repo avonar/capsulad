@@ -229,16 +229,19 @@ watch(wakewordError, (message) => {
 }, { immediate: true })
 
 function labelFor(sample) {
+  if (sample.sampleId?.startsWith('false_')) return t('wakeword.labelFalse')
   if (sample.label === 'word') return t('wakeword.labelWord')
   return t('wakeword.labelOther')
 }
 
 async function reportFalseDetection(detection) {
   if (!detection.detectionId || detectionBusy.value) return
+  if (!window.confirm(t('wakeword.falseDetectionConfirm'))) return
   detectionBusy.value = detection.detectionId
   try {
     await socket.request({ falseDetection: { detectionId: detection.detectionId } }, { timeout: 10000 })
     await refresh()
+    notify.success(t('wakeword.falseDetectionSaved'))
   } catch (err) {
     notify.error(t('wakeword.falseDetectionFailed', { error: err.message }))
   } finally {
@@ -265,7 +268,7 @@ function toggleEnabled(next) {
 }
 
 function openTraining(model = null) {
-  trainingTarget.value = model ? { modelId: model.modelId, displayName: model.displayName } : null
+  trainingTarget.value = model ? { modelId: model.modelId, displayName: model.displayName, language: model.language } : null
   trainingOpen.value = true
 }
 

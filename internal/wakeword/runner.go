@@ -96,12 +96,16 @@ type Runner struct {
 	streaks []int
 	peaks   []float64
 
-	pending      []int16
-	lastFireNS   uint64
-	lastSequence uint64
-	lastLogNS    uint64
-	lastBeatNS   uint64
-	frames       uint64
+	pending        []int16
+	lastFireNS     uint64
+	lastSequence   uint64
+	lastLogNS      uint64
+	lastBeatNS     uint64
+	frames         uint64
+	history        [37120]int16
+	historyPos     int
+	historyLen     int
+	muteGeneration uint64
 }
 
 // NewRunner pairs a single-model engine with the manager. modelID must be
@@ -139,6 +143,11 @@ func newRunner(m *Manager, engine ScoreEngine, specs []DetectionSpec, opts Runne
 // HandleFrame consumes one capture chunk. It is called from the subscriber
 // goroutine, so it must stay cheap and never block on the audio path.
 func (r *Runner) HandleFrame(f audio.Frame) {
+	generation := r.manager.currentMuteGeneration()
+	if generation != r.muteGeneration {
+		r.resetStream()
+		r.muteGeneration = generation
+	}
 	if r.opts.Trace {
 		if now := r.manager.clock.NowNS(); now-r.lastBeatNS >= 5_000_000_000 {
 			enabled, muted, gated, _ := r.manager.State()
@@ -166,7 +175,13 @@ func (r *Runner) HandleFrame(f audio.Frame) {
 		return
 	}
 	for i := 0; i < len(f.PCM); i += 2 {
-		r.pending = append(r.pending, int16(binary.LittleEndian.Uint16(f.PCM[i:])))
+		sample := int16(binary.LittleEndian.Uint16(f.PCM[i:]))
+		r.history[r.historyPos] = sample
+		r.historyPos = (r.historyPos + 1) % len(r.history)
+		if r.historyLen < len(r.history) {
+			r.historyLen++
+		}
+		r.pending = append(r.pending, sample)
 		if len(r.pending) < r.opts.WindowSamples {
 			continue
 		}
@@ -186,6 +201,9 @@ func (r *Runner) HandleFrame(f audio.Frame) {
 // completing one feature window or one consecutive-score run.
 func (r *Runner) resetStream() {
 	r.pending = r.pending[:0]
+	// The valid length gates snapshots; stale samples are overwritten before
+	// the ring becomes full again, so clearing the backing array is unnecessary.
+	r.historyPos, r.historyLen = 0, 0
 	clear(r.streaks)
 	clear(r.peaks)
 	r.engine.Reset()
@@ -254,7 +272,7 @@ func (r *Runner) step(scores []float64) {
 	// the user to mute. Do not publish a score computed before that change, and
 	// do not keep embeddings from one side of the break: without this reset the
 	// context after unmute would contain pre-mute audio.
-	if !r.manager.detecting() {
+	if r.manager.currentMuteGeneration() != r.muteGeneration || !r.manager.detecting() {
 		r.resetStream()
 		return
 	}
@@ -267,9 +285,16 @@ func (r *Runner) step(scores []float64) {
 	clear(r.streaks)
 	r.engine.Reset()
 	winner := r.specs[best].ModelID
-	if _, ok := r.manager.Trigger("wakeword", winner); !ok {
+	var context []int16
+	if r.historyLen == len(r.history) {
+		context = make([]int16, len(r.history))
+		n := copy(context, r.history[r.historyPos:])
+		copy(context[n:], r.history[:r.historyPos])
+	}
+	if _, ok := r.manager.triggerWithGeneration("wakeword", winner, context, &r.muteGeneration); !ok {
 		return
 	}
+	r.historyPos, r.historyLen = 0, 0
 	r.lastFireNS = now
 	r.manager.logs.Infof("wakeword", "", "detected word=%s score=%.3f", winner, bestScore)
 	if r.opts.Trace && len(r.specs) > 1 {

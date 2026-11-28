@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"capsulad/internal/artifact"
+	"capsulad/internal/firstparty"
 	"capsulad/internal/manifest"
 	"capsulad/internal/registry"
 	"capsulad/internal/sandbox"
@@ -134,13 +135,13 @@ func (c *installCommit) committing() bool {
 // cannot stack staging trees on the partition, and a cancelled upload releases
 // its tree as soon as its reads fail.
 func (d *Daemon) InstallPackageStream(ctx context.Context, r io.Reader) (PackageInstall, error) {
-	return d.installPackageStream(ctx, r, nil)
+	return d.installPackageStream(ctx, r, nil, "", "")
 }
 
 // installPackageStream is InstallPackageStream with the supervisor handshake.
 // The RPC handler passes the guard it also holds, so a timeout and the swap
 // decision cannot disagree; a direct caller passes nil and always commits.
-func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *installCommit) (PackageInstall, error) {
+func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *installCommit, expectedID, expectedVersion string) (PackageInstall, error) {
 	release, err := d.admitInstall(ctx, installWaitBudget)
 	if err != nil {
 		return PackageInstall{}, err
@@ -167,12 +168,31 @@ func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *
 	if err := d.checkNativeSDKRequirement(m); err != nil {
 		return PackageInstall{}, status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
+	if expectedID != "" {
+		if err := d.compatible(m); err != nil {
+			return PackageInstall{}, status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
 
 	// From here on the installed set changes: the running-app check, the swap
 	// and the rescan must not interleave with starting a process from the tree
 	// being replaced.
 	d.pkgMu.Lock()
 	defer d.pkgMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return PackageInstall{}, status.Error(codes.Canceled, err.Error())
+	}
+	if expectedID != "" {
+		if m.ID != expectedID || m.Version != expectedVersion {
+			return PackageInstall{}, status.Error(codes.InvalidArgument, "package identity does not match the confirmed catalog offer")
+		}
+		if previous, ok := d.reg.Get(m.ID); ok {
+			cmp, err := firstparty.CompareVersions(m.Version, previous.Manifest.Version)
+			if err != nil || cmp <= 0 {
+				return PackageInstall{}, status.Error(codes.FailedPrecondition, "the catalog version is not newer than the installed version")
+			}
+		}
+	}
 	// The commit decision is taken under the same lock that performs the swap,
 	// and it is a compare-and-swap against the supervisor's abandon decision:
 	// from here a timeout can no longer claim nothing was installed, and the

@@ -178,6 +178,20 @@ the ring instead of the separate indicator, which the framework does not
 drive. The global hardware map is unchanged. The corrected effect still
 needs a device check; this is not literal stock channel parity.
 
+The assistant effects optionally read `ready.json`, `listening.json`,
+`thinking_loop.json`, `speaking.json` and `speaking_error.json` from the stock
+filesystem, never packaging them. Capsule-14 44.90 contains respectively 141,
+100, 75, 101 and 101 frames; `speaking.json` uses per-frame `duration`, while
+`ready`, `listening` and `thinking_loop` use absolute `seconds`. The recovered
+channel table above applies (including the final red/green reversal), omitting
+entry 8 because the separate indicator has no framework output. The runtime
+accepts bounded 13-color tables; a fully dark listening frame is replaced with
+a dim teal safety frame, while other states retain their dark frames. The writer
+samples each effect and loops it; for timestamped files its final hold is
+extrapolated from the preceding interval. Stock looping, physical output,
+gamma and optical parity are not established. Unsupported or missing assets
+fall back independently to framework-generated effects.
+
 The stock default volume-in, still and fade-out settings are 330, 270 and
 730 ms respectively; the animated path, night-mode selection and overlap
 behavior have not been measured on hardware. The framework loads the installed

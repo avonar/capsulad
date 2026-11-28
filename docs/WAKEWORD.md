@@ -160,9 +160,10 @@ microphone unmuted.
    The six word prompts ask for normal speech, louder speech, a clear whisper, speaking from about two
    metres away, calling someone by name, and soft speech with the head slightly turned. Say the
    complete word once, half a second after the final cue, and never inside negative phrases.
-2. Review the selected take counts; re-record or remove individual selected takes. Only IDs from this
-   setup are submitted — saved recordings from other setups are never mixed in. The selection
-   survives a reload in the tab; a new setup clears the selection, not the saved WAV files.
+2. Review the selected take counts; re-record or remove individual selected takes. Normal word,
+   room and phrase IDs come only from this setup. On retraining, confirmed false detections belonging
+   to the target word are offered separately and can be excluded. The selection survives a reload
+   in the tab; a new setup clears the selection, not the saved WAV files.
 3. The browser starts training with the typed `train` command on the authenticated, same-origin
    `capsulad.web.v1` binary WebSocket and displays streamed stage/fraction/log frames, the terminal
    refusal or the installed certificate. Audio,
@@ -213,16 +214,25 @@ byte-identical, its gate is not re-run and its enablement and binding are untouc
 clears the take selection; switching the dialog between a new word and a retrain starts a fresh
 selection too.
 
-The Wakeword section lists every installed word with its effective state (listening, paused,
-detection off, or needing attention with the reason), its own enable switch, the app it starts
-("Selected assistant" or an installed app) and its measured certificate. It also lists the saved
-takes on the device and recent hands-free detections newest first, capped at 20, engine-origin only
-(manual talk-key activations are not detections). Each detection carries an opaque runtime ID:
-marking one a false detection removes it from that list and changes nothing else — no audio, sample
-or classifier state is affected, and the entry is gone from the next snapshot. Deleting a word
-removes its artifact and its settings entry in one confirmed action; the saved takes are shared
-training data and are kept. Training is serialized (one run at a time, also blocking deletion),
-cancellable and bounded to 30 minutes by the Web UI.
+The Wakeword section lists every installed word with its effective state, binding and certificate.
+Recent hands-free detections are engine-origin only; manual and API activations never produce a
+false-trigger take. On **False detection**, an administrator must confirm saving the detector's
+last 37,120 contiguous processed samples (2.32 seconds ending at the scoring hop). That window may
+contain private speech. Until confirmation it is memory-only, bounded to 20 detections and two
+minutes; an incomplete, expired, already saved or unknown detection is refused. Mute, capture gaps,
+tap mismatch and detection pauses reset the live window. The saved WAV and processing sidecar remain
+on the device until explicitly deleted in Settings. Saving does not start training. On explicit
+retraining of that same model, its saved false takes are selected in Review and may be individually
+excluded; other models' false takes are refused. Normal whole-take splitting and quality gates still
+apply. Deleting a word keeps recordings. Training is serialized, cancellable and bounded to 30
+minutes by the Web UI.
+
+The upstream [README](https://github.com/tangenx/station-wakeword/blob/main/README.md),
+[hit capture](https://github.com/tangenx/station-wakeword/blob/main/internal/daemon/daemon.go),
+[save endpoint](https://github.com/tangenx/station-wakeword/blob/main/internal/daemon/api.go) and
+[retraining](https://github.com/tangenx/station-wakeword/blob/main/internal/daemon/enroll.go) informed
+the interaction, not the implementation. Upstream retains a longer live ring and uses its own per-word
+storage; this implementation uses only the framework processed tap and does not open another microphone.
 
 A warm `CNEG0002` corpus must already exist at `<data-dir>/wakeword/negatives.bin` (or at
 `-wakeword-negatives`); it is not an inference dependency, and a cold corpus is refused rather than

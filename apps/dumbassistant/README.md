@@ -158,9 +158,9 @@ deselecting, uninstalling or shutting the daemon down is the off switch.
   at a time; expired queued activations are dropped.
 - A turn claims a ring presentation and capture, opens a conversation (so other
   playback is ducked), and opens the processed microphone stream.
-- While listening, all 12 ring pixels glow teal `#008080`; brightness follows the
-  real captured RMS over −60…0 dBFS with fast attack and slower release. There is
-  no synthetic level.
+- Framework-generated listening glows teal with brightness following the real
+  captured RMS over −60…0 dBFS with fast attack and slower release. On Fat, an
+  available stock listening animation replaces that level feedback.
 - Speech is detected in the 300–3400 Hz band by modulation against a room floor
   learned from the pre-activation audio. Onset needs 60 ms of sample time above
   the floor; an utterance ends after 700 ms in which the band level has fallen

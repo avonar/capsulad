@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"capsulad/internal/assets"
 	"capsulad/internal/bluetooth"
 	"capsulad/internal/discovery"
+	"capsulad/internal/firstparty"
 	"capsulad/internal/logbus"
 	"capsulad/internal/registry"
 	"capsulad/internal/settings"
@@ -73,6 +75,10 @@ type Server struct {
 	// Apps resolves application package assets. Optional: without it the
 	// settings-UI endpoint and declaration are unavailable.
 	Apps *registry.Registry
+	// InstallOfficial performs the daemon-owned identity-checked installation.
+	InstallOfficial  func(context.Context, io.Reader, string, string) (*frameworkv1.InstallApplicationResult, error)
+	catalogClient    *firstparty.Client
+	catalogInstallMu sync.Mutex
 	// UserSettings stores administrator boot preferences.
 	UserSettings *settings.UserStore
 	// Assets is the shared read-only asset store. Optional: without it the
@@ -89,7 +95,9 @@ type Server struct {
 	// Wakeword reads the daemon-owned bounded detection history. Optional so
 	// focused tests render an empty recent-detections list.
 	Wakeword wakewordSource
-	limiter  *loginLimiter
+	// SaveFalseDetection is called only by authenticated administration.
+	SaveFalseDetection func(string) error
+	limiter            *loginLimiter
 
 	// paGate serializes the one PA HTTP relay. The PA app serves one Play call
 	// at a time and its script host has a small inbound frame budget, so a
@@ -154,6 +162,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/logout", s.sessionOnly(s.logout))
 	mux.HandleFunc("POST /api/password", s.sessionOnly(s.changePassword))
 	mux.HandleFunc("POST /api/restart", s.sessionOnly(s.restartDaemon))
+	mux.HandleFunc("GET /api/update/check", s.sessionOnly(s.updateCheck))
+	mux.HandleFunc("GET /api/update/status", s.sessionOnly(s.updateStatus))
+	mux.HandleFunc("POST /api/update/apply", s.sessionOnly(s.updateApply))
 	mux.HandleFunc("GET /api/status", s.anyAuth(s.apiStatus))
 	mux.HandleFunc("GET /api/cert.pem", s.anyAuth(s.certPEM))
 	mux.HandleFunc("GET /api/ca.pem", s.anyAuth(s.caPEM))
@@ -182,6 +193,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/apps/{appID}/storage", s.sessionOnly(s.appPackageStorage))
 	mux.HandleFunc("POST /api/apps", s.sessionOnly(s.installApp))
 	mux.HandleFunc("POST /api/apps/url", s.sessionOnly(s.installAppFromURL))
+	mux.HandleFunc("GET /api/apps/catalog", s.sessionOnly(s.appCatalog))
+	mux.HandleFunc("POST /api/apps/catalog", s.sessionOnly(s.installCatalogApp))
 	mux.HandleFunc("DELETE /api/apps/{appID}", s.sessionOnly(s.removeApp))
 	mux.HandleFunc("GET /api/assets", s.sessionOnly(s.apiAssets))
 	mux.HandleFunc("POST /api/assets", s.sessionOnly(s.uploadAsset))

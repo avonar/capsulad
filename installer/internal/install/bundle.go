@@ -21,6 +21,41 @@ func BundleHasCLI(bundlePath string) (bool, error) {
 	return bundleHasFile(bundlePath, "capsulad-cli")
 }
 
+// stockBundleHasBootPair distinguishes the new stock bundle from published
+// bundles whose CLI installs a different hook and data directory.
+func stockBundleHasBootPair(bundlePath string) (bool, error) {
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return false, err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	service, dispatcher := false, false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return service && dispatcher, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		switch strings.TrimPrefix(hdr.Name, "./") {
+		case "boot/S99capsulad.sh":
+			service = true
+		case "boot/S99sysmon.sh":
+			dispatcher = true
+		}
+	}
+}
+
 func bundleHasFile(bundlePath, want string) (bool, error) {
 	f, err := os.Open(bundlePath)
 	if err != nil {

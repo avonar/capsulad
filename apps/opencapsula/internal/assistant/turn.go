@@ -88,28 +88,34 @@ type turn struct {
 	session    *session
 	activation *activationItem
 	ready      protocol.Ready
+	remote     bool
+	askListen  bool
+	replyTo    string
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	state  atomic.Int32
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopped chan struct{}
+	state   atomic.Int32
 
-	controls chan control
-	audio    chan []byte
+	controls        chan control
+	audio           chan []byte
+	surfaceCommands surfaceCommandJobs
 
-	mu             sync.Mutex
-	id             string
-	conversation   *capsulad.Conversation
-	conversationID string
-	started        bool
-	ended          bool
-	completed      bool
-	cancelSent     bool
-	failed         bool
-	replied        bool
-	interrupted    bool
-	ending         bool
-	sink           *playbackSink
-	lastDrop       time.Time
+	mu              sync.Mutex
+	id              string
+	conversation    *capsulad.Conversation
+	conversationID  string
+	started         bool
+	ended           bool
+	completed       bool
+	cancelSent      bool
+	failed          bool
+	playbackDropped bool
+	replied         bool
+	interrupted     bool
+	ending          bool
+	sink            *playbackSink
+	lastDrop        time.Time
 }
 
 func newTurn(s *session, activation *activationItem) *turn {
@@ -120,6 +126,7 @@ func newTurn(s *session, activation *activationItem) *turn {
 		ready:      s.link.Ready(),
 		ctx:        ctx,
 		cancel:     cancel,
+		stopped:    make(chan struct{}),
 		controls:   make(chan control, 32),
 		audio:      make(chan []byte, 256),
 	}
@@ -160,7 +167,22 @@ func (t *turn) Failed() bool {
 // PushControl routes one server message, filtering a frame that belongs to a
 // turn the client already abandoned.
 func (t *turn) PushControl(message control) {
-	if message.turnID != "" && message.turnID != t.ID() {
+	t.mu.Lock()
+	current := t.id
+	// Drain does not consume controls. Invalidate the question here, even
+	// after turn_complete or if we have just moved to the answer's new ID.
+	question := t.replyTo
+	if question == "" {
+		question = current
+	}
+	interruptQuestion := t.remote && t.askListen && message.kind == controlInterrupted &&
+		(message.turnID == "" || message.turnID == question)
+	t.mu.Unlock()
+	if interruptQuestion {
+		t.cancel()
+		return
+	}
+	if !message.belongsTo(current) {
 		return
 	}
 	select {
@@ -177,11 +199,16 @@ func (t *turn) PushControl(message control) {
 	}
 }
 
+// A tagged control can outlive the turn it was queued for during drain.
+func (c control) belongsTo(turnID string) bool {
+	return c.turnID == "" || c.turnID == turnID
+}
+
 // PushAudio queues one server PCM frame for the reply. The session never
 // blocks on a slow playback sink; the queue is bounded and drops are logged.
 func (t *turn) PushAudio(pcm []byte) {
 	state := t.State()
-	if state == turnStateEnded {
+	if state == turnStateEnded || len(pcm) == 0 {
 		return
 	}
 	if state == turnStateListening && !t.hasStarted() {
@@ -190,6 +217,9 @@ func (t *turn) PushAudio(pcm []byte) {
 	select {
 	case t.audio <- pcm:
 	default:
+		t.mu.Lock()
+		t.playbackDropped = true
+		t.mu.Unlock()
 		t.session.log.Printf("opencapsula: turn %s audio queue full; dropping %d bytes", t.ID(), len(pcm))
 	}
 }
@@ -197,6 +227,7 @@ func (t *turn) PushAudio(pcm []byte) {
 func (t *turn) setState(state turnState) { t.state.Store(int32(state)) }
 
 func (t *turn) run() {
+	defer close(t.stopped)
 	defer t.cancel()
 	defer t.cleanup()
 	defer func() {
@@ -205,12 +236,18 @@ func (t *turn) run() {
 		}
 	}()
 	cfg := t.session.a.Config()
+	if t.remote {
+		t.runRemote()
+		return
+	}
 
 	if err := t.session.a.ring.Show(t.ctx, ring.StateListening); err != nil {
 		t.fail("ring unavailable: %v", err)
 		return
 	}
-	t.beginConversation()
+	if !t.beginConversation() {
+		return
+	}
 	activationID := t.activation.activation.ID
 	noSpeech := listenTimeout
 	for {
@@ -230,17 +267,51 @@ func (t *turn) run() {
 	}
 }
 
-func (t *turn) beginConversation() {
-	conv, err := t.session.a.client.BeginConversation(t.ctx, t.activation.activation.ID)
-	if err != nil {
-		t.session.log.Printf("opencapsula: conversation for activation=%s: %v",
-			t.activation.activation.ID, err)
+// runRemote only considers the microphone after the question has played.
+func (t *turn) runRemote() {
+	if t.askListen {
+		t.mu.Lock()
+		t.replyTo = t.id
+		t.mu.Unlock()
+	}
+	if err := t.session.a.ring.Show(t.ctx, ring.StateThinking); err != nil {
+		t.fail("ring unavailable: %v", err)
 		return
+	}
+	if !t.awaitReply() || !t.askListen || !t.announcementPlayed() {
+		return
+	}
+	if !t.prepareAnnouncementReply() {
+		return
+	}
+	defer t.clearAnnouncementConsent()
+	if !t.announcementPlayed() {
+		return
+	}
+	t.beginFollowUp()
+	if t.listenOnce("", listenTimeout) {
+		t.awaitReply()
+	}
+}
+
+func (t *turn) announcementPlayed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ctx.Err() == nil && t.completed && t.replied && !t.interrupted &&
+		!t.failed && !t.ending && !t.playbackDropped
+}
+
+func (t *turn) beginConversation() bool {
+	conv, err := t.session.a.client.BeginSpeakerControlConversation(t.ctx, t.activation.activation.ID)
+	if err != nil {
+		t.fail("conversation for activation=%s: %v", t.activation.activation.ID, err)
+		return false
 	}
 	t.mu.Lock()
 	t.conversation = conv
 	t.conversationID = conv.ID()
 	t.mu.Unlock()
+	return true
 }
 
 func (t *turn) conversationKey() string {
@@ -260,7 +331,7 @@ func (t *turn) beginFollowUp() {
 	cfg := t.session.a.Config()
 	t.id = t.session.a.nextTurnID(cfg)
 	t.started, t.ended, t.completed = false, false, false
-	t.cancelSent, t.failed, t.replied, t.interrupted = false, false, false, false
+	t.cancelSent, t.failed, t.replied, t.interrupted, t.playbackDropped = false, false, false, false, false
 	t.mu.Unlock()
 	t.setState(turnStateListening)
 	t.session.a.ring.Set(ring.StateListening)
@@ -271,14 +342,35 @@ func (t *turn) beginFollowUp() {
 // a server turn was sent, false when the turn must be abandoned.
 func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 	cfg := t.session.a.Config()
-	if cfg.Earcons {
+	if cfg.Earcons && !t.remote {
 		t.playCue(earcon.Listen())
 	}
 	t.session.a.ring.Set(ring.StateListening)
 	t.setState(turnStateListening)
 
-	micCtx, micCancel := context.WithCancel(t.ctx)
-	mic, err := t.session.a.client.OpenMicWithFormat(micCtx, activationID, t.conversationKey(), inputFormat)
+	var micCtx context.Context
+	var micCancel context.CancelFunc
+	if t.remote {
+		micCtx, micCancel = context.WithTimeout(t.ctx, noSpeech+vad.DefaultConfig().MaxUtterance)
+	} else {
+		micCtx, micCancel = context.WithCancel(t.ctx)
+	}
+	if micCtx.Err() != nil || (t.remote && !t.session.a.ring.Visible()) {
+		micCancel()
+		return false
+	}
+	var mic *capsulad.Mic
+	var err error
+	if t.remote {
+		mic, err = t.session.a.client.OpenDefaultAssistantMic(micCtx, inputFormat)
+	} else {
+		mic, err = t.session.a.client.OpenMicWithFormat(micCtx, activationID, t.conversationKey(), inputFormat)
+	}
+	if err == nil && micCtx.Err() != nil {
+		_ = mic.Close()
+		micCancel()
+		return false
+	}
 	if err != nil {
 		micCancel()
 		if t.ctx.Err() != nil {
@@ -296,23 +388,84 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 		}
 	}()
 
+	var revoked <-chan struct{}
+	if t.remote {
+		revoked = mic.Done()
+		go func() {
+			select {
+			case <-revoked:
+				micCancel()
+			case <-micCtx.Done():
+			}
+		}()
+	}
+	captureActive := func() bool {
+		return captureStillActive(micCtx, revoked) && (!t.remote || t.session.a.ring.Visible())
+	}
+	sendCaptured := func(pcm []byte) bool {
+		return captureActive() && t.sendAudio(micCtx, pcm)
+	}
+
 	vadConfig := vad.DefaultConfig()
+	if activationID != "" && t.activation.release != nil {
+		// A held manual turn ends on release, not on an ordinary pause.
+		// The existing maximum utterance remains a safety bound.
+		vadConfig.SilenceEnd = vadConfig.MaxUtterance
+	}
 	endpointer := vad.New(vadConfig)
 	endpointer.Reset(noSpeech)
-	pre := newPreroll(preRollMS)
+	preRoll := preRollMS
+	if t.replyTo != "" {
+		preRoll = 0
+	}
+	pre := newPreroll(preRoll)
 	var lastGap time.Time
+	var release <-chan struct{}
+	if activationID != "" {
+		release = t.activation.release
+	}
+
+	finishHeld := func() bool {
+		if !t.hasStarted() {
+			t.fail("no speech before hold-to-talk release")
+			return false
+		}
+		if !t.hasEnded() {
+			if !t.send(micCtx, protocol.TypeTurnEnd) {
+				return false
+			}
+			t.markEnded()
+		}
+		t.setState(turnStateThinking)
+		t.session.a.ring.Set(ring.StateThinking)
+		return true
+	}
 
 	for {
 		select {
-		case <-t.ctx.Done():
+		case <-micCtx.Done():
+			return false
+		case <-revoked:
 			return false
 
+		case <-release:
+			return finishHeld()
+
 		case control := <-t.controls:
+			if !control.belongsTo(t.ID()) {
+				continue
+			}
+			if !captureActive() {
+				return false
+			}
 			switch control.kind {
 			case controlListenEnd:
+				if release != nil {
+					continue
+				}
 				if t.hasStarted() {
 					if !t.hasEnded() {
-						if !t.send(protocol.TypeTurnEnd) {
+						if !t.send(micCtx, protocol.TypeTurnEnd) {
 							return false
 						}
 						t.markEnded()
@@ -323,17 +476,28 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 				}
 				return false
 			case controlComplete:
+				if t.remote && !t.hasStarted() {
+					return false
+				}
 				t.markCompleted()
 				t.markEnded()
 				return t.hasStarted()
 			case controlInterrupted:
-				// Nothing is playing yet.
+				if t.remote {
+					return false
+				}
 			case controlError:
 				t.session.log.Printf("opencapsula: server error during listening: %v", control.serverErr)
 			}
 
 		case chunk, ok := <-mic.Chunks():
+			if !captureActive() {
+				return false
+			}
 			if !ok {
+				if release != nil {
+					return finishHeld()
+				}
 				if t.ctx.Err() == nil {
 					t.fail("microphone stream ended")
 				}
@@ -381,24 +545,24 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 			case vad.Waiting:
 				pre.add(pcm)
 			case vad.SpeechStarted:
-				if !t.startServerTurn() {
+				if !captureActive() || !t.startServerTurn(micCtx) {
 					return false
 				}
 				if !pre.flush(t) {
 					return false
 				}
-				if !t.sendAudio(pcm) {
+				if !sendCaptured(pcm) {
 					return false
 				}
 			case vad.Speaking:
-				if !t.sendAudio(pcm) {
+				if !sendCaptured(pcm) {
 					return false
 				}
 			case vad.EndOfUtterance:
-				if !t.sendAudio(pcm) {
+				if !sendCaptured(pcm) {
 					return false
 				}
-				if !t.send(protocol.TypeTurnEnd) {
+				if !captureActive() || !t.send(micCtx, protocol.TypeTurnEnd) {
 					return false
 				}
 				t.markEnded()
@@ -408,18 +572,28 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 			case vad.NoSpeech:
 				t.session.log.Printf("opencapsula: no speech before the listening window ended (floor %.0f dBFS)",
 					endpointer.NoiseFloor())
+				if activationID != "" {
+					t.fail("no speech in the initial listening window")
+				}
 				return false
 			}
 		}
 	}
 }
 
-func (t *turn) startServerTurn() bool {
+func (t *turn) startServerTurn(ctx context.Context) bool {
 	t.mu.Lock()
 	id := t.id
+	if ctx.Err() != nil {
+		t.mu.Unlock()
+		return false
+	}
 	t.started = true
 	t.mu.Unlock()
-	if !t.send(protocol.TypeTurnStart) {
+	t.session.mu.Lock()
+	t.session.wireBlocked = false
+	t.session.mu.Unlock()
+	if !t.send(ctx, protocol.TypeTurnStart) {
 		return false
 	}
 	t.session.log.Printf("opencapsula: turn %s speech started", id)
@@ -433,7 +607,7 @@ func (t *turn) awaitReply() bool {
 	if completed {
 		t.flushAudio()
 		t.drainPlayback()
-		return true
+		return t.surfaceCommands.wait(t.ctx)
 	}
 	t.setState(turnStateThinking)
 	t.session.a.ring.Set(ring.StateThinking)
@@ -454,13 +628,16 @@ func (t *turn) awaitReply() bool {
 			}
 
 		case control := <-t.controls:
+			if !control.belongsTo(t.ID()) {
+				continue
+			}
 			last = time.Now()
 			switch control.kind {
 			case controlComplete:
 				t.markCompleted()
 				t.flushAudio()
 				t.drainPlayback()
-				return true
+				return t.surfaceCommands.wait(t.ctx)
 			case controlInterrupted:
 				t.interrupt()
 				t.dropAudio()
@@ -515,6 +692,7 @@ func (t *turn) writeAudio(pcm []byte) bool {
 		switch {
 		case errors.Is(err, errPlaybackBackpressure):
 			t.mu.Lock()
+			t.playbackDropped = true
 			logNow := time.Since(t.lastDrop) > 500*time.Millisecond
 			if logNow {
 				t.lastDrop = time.Now()
@@ -524,7 +702,9 @@ func (t *turn) writeAudio(pcm []byte) bool {
 				t.session.log.Printf("opencapsula: playback is behind; dropping %d bytes", len(pcm))
 			}
 		case errors.Is(err, errPlaybackClosed):
-			// A concurrent interrupt/abort already stopped this stream.
+			t.mu.Lock()
+			t.playbackDropped = true
+			t.mu.Unlock()
 		default:
 			t.fail("playback: %v", err)
 			return false
@@ -568,6 +748,9 @@ func (t *turn) drainPlayback() {
 	defer cancel()
 	if err := sink.Drain(ctx); err != nil {
 		t.session.log.Printf("opencapsula: playback drain: %v", err)
+		t.mu.Lock()
+		t.playbackDropped = true
+		t.mu.Unlock()
 	}
 	t.mu.Lock()
 	if t.sink == sink {
@@ -587,13 +770,12 @@ func (t *turn) interrupt() {
 	}
 }
 
-func (t *turn) send(kind protocol.Type) bool {
-	t.mu.Lock()
-	id := t.id
-	t.mu.Unlock()
-	err := t.session.link.SendMessage(t.ctx, &protocol.Message{Type: kind, TurnID: id})
-	if err != nil {
-		if t.ctx.Err() == nil {
+func (t *turn) send(ctx context.Context, kind protocol.Type) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if err := t.session.link.SendMessage(ctx, t.turnMessage(kind)); err != nil {
+		if ctx.Err() == nil {
 			t.fail("send %s: %v", kind, err)
 		}
 		return false
@@ -601,9 +783,22 @@ func (t *turn) send(kind protocol.Type) bool {
 	return true
 }
 
-func (t *turn) sendAudio(pcm []byte) bool {
-	if err := t.session.link.SendAudio(t.ctx, pcm); err != nil {
-		if t.ctx.Err() == nil {
+func (t *turn) turnMessage(kind protocol.Type) *protocol.Message {
+	t.mu.Lock()
+	id, replyTo := t.id, t.replyTo
+	t.mu.Unlock()
+	if kind != protocol.TypeTurnStart {
+		replyTo = ""
+	}
+	return &protocol.Message{Type: kind, TurnID: id, ReplyTo: replyTo}
+}
+
+func (t *turn) sendAudio(ctx context.Context, pcm []byte) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if err := t.session.link.SendAudio(ctx, pcm); err != nil {
+		if ctx.Err() == nil {
 			t.fail("send audio: %v", err)
 		}
 		return false
@@ -612,17 +807,30 @@ func (t *turn) sendAudio(pcm []byte) bool {
 }
 
 func (t *turn) sendCancel() {
-	t.mu.Lock()
-	if !t.started || t.completed || t.cancelSent {
-		t.mu.Unlock()
+	message := t.takeCancel()
+	if message == nil {
 		return
 	}
-	t.cancelSent = true
-	id := t.id
-	t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = t.session.link.SendMessage(ctx, &protocol.Message{Type: protocol.TypeTurnCancel, TurnID: id})
+	_ = t.session.link.SendMessage(ctx, message)
+}
+
+func (t *turn) takeCancel() *protocol.Message {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancelSent || (t.completed && (t.replyTo == "" || t.id != t.replyTo)) ||
+		(!t.started && t.replyTo == "") {
+		return nil
+	}
+	t.cancelSent = true
+	id, replyTo := t.id, t.replyTo
+	// Upstream treats cancelling the announcement's own turn ID as busy
+	// (retry), not as a declined answer. Declines correlate via ReplyTo.
+	if !t.started || id == replyTo {
+		id = ""
+	}
+	return &protocol.Message{Type: protocol.TypeTurnCancel, TurnID: id, ReplyTo: replyTo}
 }
 
 func (t *turn) playCue(cue earcon.Cue) {
@@ -726,7 +934,7 @@ func (p *preroll) add(pcm []byte) {
 
 func (p *preroll) flush(t *turn) bool {
 	for _, frame := range p.frames {
-		if !t.sendAudio(frame) {
+		if !t.sendAudio(t.ctx, frame) {
 			return false
 		}
 	}

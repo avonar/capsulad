@@ -56,10 +56,6 @@ func (s State) String() string {
 }
 
 var (
-	teal  = capsulad.RGB{G: 128, B: 128}
-	blue  = capsulad.RGB{G: 64, B: 255}
-	green = capsulad.RGB{G: 192, B: 96}
-	red   = capsulad.RGB{R: 220, G: 32, B: 32}
 	amber = capsulad.RGB{R: 200, G: 120, B: 0}
 )
 
@@ -121,24 +117,35 @@ func (v *View) Show(ctx context.Context, state State) error {
 	v.last = time.Now()
 	v.mu.Unlock()
 
-	pres, err := v.client.OpenPresentation(ctx, ResourceID)
+	var (
+		pres *capsulad.Presentation
+		err  error
+	)
+	if state == StateDisconnected {
+		pres, err = v.client.OpenCapturePresentation(ctx, ResourceID)
+	} else {
+		pres, err = v.client.OpenPresentation(ctx, ResourceID)
+	}
 	if err != nil {
 		return fmt.Errorf("ring presentation: %w", err)
 	}
-	// Write a lit frame before asking for capture: a blank or unselected
-	// presentation is not an indication.
+	// Publish visible content before asking for capture.
 	v.mu.Lock()
 	v.pres = pres
-	frame := v.frameLocked(time.Now())
 	v.mu.Unlock()
-	if err := pres.Ring(frame); err != nil {
+	if err := v.writeFrame(pres, time.Now()); err != nil {
 		_ = pres.Close()
 		v.mu.Lock()
 		v.pres = nil
 		v.mu.Unlock()
 		return fmt.Errorf("ring frame: %w", err)
 	}
-	capture, err := v.client.OpenCapture(ctx, ResourceID, pres.ID(), capsulad.CaptureModeUnspecified)
+	var capture *capsulad.Capture
+	if state == StateDisconnected {
+		capture, err = v.client.OpenQuietCapture(ctx, ResourceID, pres.ID())
+	} else {
+		capture, err = v.client.OpenCapture(ctx, ResourceID, pres.ID(), capsulad.CaptureModeUnspecified)
+	}
 	if err != nil {
 		_ = pres.Close()
 		v.mu.Lock()
@@ -153,8 +160,23 @@ func (v *View) Show(ctx context.Context, state State) error {
 	v.done = make(chan struct{})
 	stop, done := v.stop, v.done
 	v.mu.Unlock()
-	go v.render(stop, done)
+	go v.render(pres, stop, done)
 	return nil
+}
+
+// Visible reports whether the current presentation is live and selected.
+func (v *View) Visible() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.pres == nil {
+		return false
+	}
+	select {
+	case <-v.pres.Done():
+		return false
+	default:
+		return v.pres.Visible()
+	}
 }
 
 // Set changes the state of an open ring. It is a no-op when the ring is closed.
@@ -174,10 +196,18 @@ func (v *View) Observe(level float64) {
 // Release stops the renderer and releases the presentation and capture. A
 // later Show opens a fresh one. Releasing an already closed ring is a no-op.
 func (v *View) Release() {
+	v.release(nil)
+}
+
+func (v *View) release(expected *capsulad.Presentation) {
 	v.opMu.Lock()
 	defer v.opMu.Unlock()
 
 	v.mu.Lock()
+	if expected != nil && v.pres != expected {
+		v.mu.Unlock()
+		return
+	}
 	stop, done := v.stop, v.done
 	pres, capture := v.pres, v.capture
 	v.stop, v.done, v.pres, v.capture = nil, nil, nil, nil
@@ -203,7 +233,7 @@ func (v *View) Release() {
 	}
 }
 
-func (v *View) render(stop, done chan struct{}) {
+func (v *View) render(pres *capsulad.Presentation, stop, done chan struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(frameRate)
 	defer ticker.Stop()
@@ -212,26 +242,19 @@ func (v *View) render(stop, done chan struct{}) {
 		case <-stop:
 			return
 		case <-ticker.C:
-			v.mu.Lock()
-			pres := v.pres
-			frame := v.frameLocked(time.Now())
-			v.mu.Unlock()
-			if pres == nil {
-				return
-			}
-			if err := pres.Ring(frame); err != nil {
+			if err := v.writeFrame(pres, time.Now()); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					v.log.Printf("opencapsula: ring frame: %v", err)
 				}
-				go v.Release()
+				go v.release(pres)
 				return
 			}
 		}
 	}
 }
 
-// frameLocked returns the reused pixel buffer. v.mu must be held.
-func (v *View) frameLocked(now time.Time) []capsulad.RGB {
+func (v *View) writeFrame(pres *capsulad.Presentation, now time.Time) error {
+	v.mu.Lock()
 	dt := now.Sub(v.last)
 	if dt <= 0 || dt > time.Second {
 		dt = frameRate
@@ -243,52 +266,28 @@ func (v *View) frameLocked(now time.Time) []capsulad.RGB {
 	}
 	alpha := 1 - math.Exp(-dt.Seconds()/tau.Seconds())
 	v.level = clamp01(v.level + (v.target-v.level)*alpha)
-	level := v.level
+	state, level := v.state, v.level
+	v.mu.Unlock()
 
-	switch v.state {
+	switch state {
 	case StateListening:
-		brightness := 0.08 + 0.92*level
-		pixel := scale(teal, brightness)
-		for i := range v.buf {
-			v.buf[i] = pixel
-		}
-	case StateSpeaking:
-		brightness := 0.18 + 0.82*level
-		pixel := scale(green, brightness)
-		for i := range v.buf {
-			v.buf[i] = pixel
-		}
+		return pres.Effect("system.ring.assistant.listening", map[string]any{"level": level})
 	case StateThinking:
-		phase := math.Mod(float64(now.UnixNano())/1e9/1.1, 1)
-		for i := range v.buf {
-			distance := math.Abs(float64(i)/pixels - phase)
-			if distance > 0.5 {
-				distance = 1 - distance
-			}
-			head := 0.0
-			if limit := 3.0 / pixels; distance < limit {
-				head = 1 - distance/limit
-			}
-			v.buf[i] = scale(blue, 0.14+0.86*head*head)
-		}
+		return pres.Effect("system.ring.assistant.thinking", nil)
+	case StateSpeaking:
+		return pres.Effect("system.ring.assistant.speaking", map[string]any{"level": level})
 	case StateError:
-		brightness := 0.35 + 0.65*(0.5+0.5*math.Sin(float64(now.UnixNano())/1e9*4))
-		pixel := scale(red, brightness)
-		for i := range v.buf {
-			v.buf[i] = pixel
-		}
+		return pres.Effect("system.ring.assistant.error", nil)
 	case StateDisconnected:
 		brightness := 0.18 + 0.42*(0.5+0.5*math.Sin(float64(now.UnixNano())/1e9*1.6))
 		pixel := scale(amber, brightness)
 		for i := range v.buf {
 			v.buf[i] = pixel
 		}
+		return pres.Ring(v.buf)
 	default:
-		for i := range v.buf {
-			v.buf[i] = capsulad.RGB{}
-		}
+		return pres.Blank()
 	}
-	return v.buf
 }
 
 func scale(color capsulad.RGB, brightness float64) capsulad.RGB {

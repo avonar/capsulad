@@ -83,8 +83,14 @@ type LED struct {
 	RingChannelPrefix string
 	// StockVolumeAnimation is the vendor-provided volume frame table, when
 	// present on the stock image. It is not distributed with capsulad.
-	StockVolumeAnimation string
+	StockVolumeAnimation     string
 	StockVolumeMuteAnimation string
+	// Optional vendor animation files already present on the stock image.
+	StockAssistantListening string
+	StockAssistantReady     string
+	StockAssistantThinking  string
+	StockAssistantSpeaking  string
+	StockAssistantError     string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -330,8 +336,8 @@ var RK3308Rev4Stock = Profile{
 		AdoptStock:        true,
 	},
 	Deploy: Deploy{
-		InitScript:          "/etc/init.d/S99btctl.sh",
-		BootHookName:        "S99btctl.sh",
+		InitScript:          "/etc/init.d/S99capsulad.sh",
+		BootHookName:        "S99capsulad.sh",
 		StagingReserveBytes: 26 << 20,
 		DataReserveBytes:    8 << 20,
 		ExtractionRatio:     2,
@@ -401,26 +407,31 @@ var RK3308FatStock = Profile{
 		CaptureChannels:  1,
 	},
 	LED: LED{
-		TopLEDsPath:       "",
-		MultiCtrlPath:     "",
-		SysfsClassDir:     "/sys/class/leds",
-		DefaultPath:       "",
-		RingChannelPrefix: "led",
-		StockVolumeAnimation: "/usr/share/voice-agent/led/volume.json",
+		TopLEDsPath:              "",
+		MultiCtrlPath:            "",
+		SysfsClassDir:            "/sys/class/leds",
+		DefaultPath:              "",
+		RingChannelPrefix:        "led",
+		StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
 		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
-		WS2812Channels:    36,
-		WS2812Pixels:      12,
-		MultiCtrlChannels: 0,
-		SegmentDigits:     0,
-		SegmentsPerDigit:  0,
-		Gamma:             2.2,
+		StockAssistantListening:  "/usr/share/voice-agent/led/listening.json",
+		StockAssistantReady:      "/usr/share/voice-agent/led/ready.json",
+		StockAssistantThinking:   "/usr/share/voice-agent/led/thinking_loop.json",
+		StockAssistantSpeaking:   "/usr/share/voice-agent/led/speaking.json",
+		StockAssistantError:      "/usr/share/voice-agent/led/speaking_error.json",
+		WS2812Channels:           36,
+		WS2812Pixels:             12,
+		MultiCtrlChannels:        0,
+		SegmentDigits:            0,
+		SegmentsPerDigit:         0,
+		Gamma:                    2.2,
 	},
 	Input: Input{
-		EventDir:          "/dev/input",
-		EventPrefix:       "event",
-		KeymapCompatible:  "gpio-keys",
-		RotateTouch:       true,
-		PhysicalMicSwitch: true,
+		EventDir:               "/dev/input",
+		EventPrefix:            "event",
+		KeymapCompatible:       "gpio-keys",
+		RotateTouch:            true,
+		PhysicalMicSwitch:      true,
 		CoordinateCenterRadius: 0.22,
 	},
 	Watchdog: Watchdog{
@@ -439,8 +450,8 @@ var RK3308FatStock = Profile{
 		AdoptStock:        true,
 	},
 	Deploy: Deploy{
-		InitScript:          "/etc/init.d/S99btctl.sh",
-		BootHookName:        "S99btctl.sh",
+		InitScript:          "/etc/init.d/S99capsulad.sh",
+		BootHookName:        "S99capsulad.sh",
 		StagingReserveBytes: 26 << 20,
 		DataReserveBytes:    8 << 20,
 		ExtractionRatio:     2,
@@ -461,8 +472,8 @@ var RK3308FatStock = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
-	Brightness: RK3308Rev4Stock.Brightness,
-	MuteIndicator: MuteIndicator{Start: 4, Count: 4, NoFade: true},
+	Brightness:      RK3308Rev4Stock.Brightness,
+	MuteIndicator:   MuteIndicator{Start: 4, Count: 4, NoFade: true},
 	VendorProcesses: []string{"sysmon", "voice-agent"},
 }
 

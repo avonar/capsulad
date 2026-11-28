@@ -107,8 +107,8 @@ core `release.json` for compatibility with older combined releases.
    `rockchip,rk3308`; it is jailbroken stock firmware only (no Alpine path).
    * Stock: the vendor userspace is streamed to the host as tar before any
      change and gzipped on the host, so the stored backup is `.tar.gz`. The
-     archive holds `/data` (excluding `/data/lost+found`, `/data/capsdemo`, and
-     the active platform data directory) plus `/etc/init.d/S97voice-agent.sh`,
+     archive holds `/data` (excluding `/data/lost+found` and the active
+     `/data/capsulad` directory, but including legacy roots) plus `/etc/init.d/S97voice-agent.sh`,
      `/etc/init.d/S99sysmon.sh`, `/etc/init.d/S99btctl.sh`,
      `/etc/wpa_supplicant.conf` and `/etc/network` when present. It is written to
      `<config-dir>/backups/<host>-<UTC timestamp>.tar.gz`, validated, hashed and
@@ -223,15 +223,13 @@ date -u
 adb -s <serial> shell date -u
 adb -s <serial> shell date -u -s @"$(date -u +%s)"
 adb -s <serial> shell date -u
-adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert status
-adb -s <serial> shell /data/capsdemo/capsulad-cli -data-dir /data/capsdemo cert renew -hostname <hostname>
-adb -s <serial> shell /etc/init.d/S99btctl.sh restart
+adb -s <serial> shell /data/capsulad/capsulad-cli -data-dir /data/capsulad cert status
+adb -s <serial> shell /data/capsulad/capsulad-cli -data-dir /data/capsulad cert renew -hostname <hostname>
+adb -s <serial> shell /etc/init.d/S99capsulad.sh restart
 ```
 
-For Amlogic stock use `/data/local/capsulad/capsulad-cli -data-dir
-/data/local/capsulad` in both certificate commands instead, and restart with
-`adb -s <serial> shell /etc/init.d/S99sysmon.sh restart`. Confirm the detected
-platform before choosing a path; these commands are not for Alpine.
+These commands apply to current Rockchip, Fat and Amlogic stock installations,
+not Alpine or installations still using a legacy data directory.
 
 If the installed CLI is absent but the failed install's staging directory still
 exists, use `/tmp/capsulad-installer/capsulad-cli` with the same `-data-dir`
@@ -257,11 +255,21 @@ deployment still leaves the device-side script running, as described above.
 
 ## Cleanup is retire-only
 
-Nothing is deleted by the installer. The boot hook takes over the stock
-assistant chain by retiring `S97voice-agent.sh` / `S99sysmon.sh` (pristine copies
-are preserved by the hook) and the vendor files stay on disk. `S99btctl.sh
-disable` (Rockchip), `S99sysmon.sh disable` (Amlogic stock) or stopping and
-disabling the OpenRC service (Alpine) returns boot ownership to the image.
+Stock installations retain the vendor Bluetooth hook unchanged. The pre-listed
+`S99sysmon.sh` dispatches to `/etc/init.d/S99capsulad.sh`; the exact original
+supervisor is saved under `/data/capsulad/vendor-init/`. Run
+`/etc/init.d/S99capsulad.sh disable` to hand control back, or use `enable` to
+resume. Alpine instead uses its OpenRC service.
+
+Automatic upgrade from `/data/capsdemo` or `/data/local/capsulad` is refused:
+the old watchdog feeder monitors its original path. Do not rename or delete
+either directory while the old software is active. Back up `/data` and the
+original init scripts off-device, use the old service's `disable` command,
+and restore the exact original `/etc/init.d/S99btctl.sh` and `S99sysmon.sh`
+from the device backup (or verified lower image). Confirm the stock assistant
+boots and the old feeder has exited before moving the backed-up legacy tree
+off the device; preserve it for manual state recovery. If an original script
+is unavailable, do not proceed or substitute a guessed script.
 
 ## Release channels
 
@@ -445,19 +453,17 @@ trimmed BusyBox is known not to ship `id`, which the staging check now handles.
 
 | Platform | Command |
 |---|---|
-| Rockchip stock | `/etc/init.d/S99btctl.sh disable` |
-| Amlogic stock | `/etc/init.d/S99sysmon.sh disable` |
+| Rockchip stock, Fat Capsula stock, Amlogic stock | `/etc/init.d/S99capsulad.sh disable` |
 | Amlogic Alpine | `rc-service capsulad stop && rc-update del capsulad` |
 
-On stock, `disable` stops the daemon, restores the vendor init scripts, starts
-the vendor assistant chain and moves the hook aside. The pre-change backup is a
-host-side copy for inspection; rollback does not need it and nothing on the
-device is deleted by the installer.
+On stock, `disable` stops the daemon and starts the preserved vendor supervisor;
+the dispatcher remains installed and delegates back while disabled. The
+pre-change host backup is essential for recovery if the preserved script or
+boot files are damaged; the installer does not delete the data directory.
 
 For USB rollback, reconnect the same cable and use the exact serial chosen by
-the installer, for example `adb -s <serial> shell /etc/init.d/S99btctl.sh disable`
-(or the Amlogic stock command above). Do not use an unqualified `adb shell`
-when multiple devices are attached.
+the installer, for example `adb -s <serial> shell /etc/init.d/S99capsulad.sh disable`.
+Do not use an unqualified `adb shell` when multiple devices are attached.
 
 ## Known limits
 

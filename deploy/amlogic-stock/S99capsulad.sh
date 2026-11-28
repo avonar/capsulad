@@ -1,37 +1,20 @@
 #!/bin/sh
-# Framework boot service for the Amlogic A113X stock image (VK Capsula Mini).
-#
-# Install as /etc/init.d/S99sysmon.sh, replacing the vendor supervisor's script.
-# BusyBox rcS expands /etc/init.d/S??* before /data is mounted (S02datamount) and
-# before the overlay pivots (S04overlaymount), so a NEW overlay-only name never
-# runs. Replacing an already-expanded name does: the name is in the list and the
-# file resolved at run time comes from the overlay. S99sysmon.sh is the vendor
-# supervisor (sysmon -> voice-agent) this framework replaces, so it is the safe
-# name to wrap; S99btctl.sh keeps btctl untouched. `disable` writes the stock
-# script back verbatim.
-#
-# The stock vendor assistant is stopped at runtime by `capsulad -supersede auto`
-# (profile VendorProcesses: voice-agent), which also reaps a respawned copy. The
-# Amlogic stock init script names for the vendor chain are not published, so this
-# hook does not retire or restore them the way the Rockchip hook does.
-#
-# Disable temporarily:   /etc/init.d/S99sysmon.sh disable
-# Enable again:          /etc/init.d/S99sysmon.sh enable
+# Stock service reached through the pre-listed S99sysmon dispatcher.
+# Vendor recovery runs the exact supervisor saved before takeover.
 # `capsulad -health` exit codes:
 #   0  framework API answers
 #   1  no daemon / not serving
 #   2  this binary predates -health; trust the running process
 
-DIR=/data/local/capsulad
+DIR=/data/capsulad
 CAPSULAD=$DIR/capsulad
 SOCKET=$DIR/run/hal.sock
 PIDFILE=$DIR/run/capsulad.pid
 FEEDER_PID=$DIR/run/watchdog.feeder
 FEEDER_HANDBACK=$DIR/run/watchdog.handback
 BOOTLOG=$DIR/boot.log
-SELF=/etc/init.d/S99sysmon.sh
-DISABLED_SELF=$DIR/boot/S99sysmon.sh.disabled
-WRAPPER_COPY=$DIR/boot/S99sysmon.sh.wrapper
+SELF=/etc/init.d/S99capsulad.sh
+VENDOR=$DIR/vendor-init/S99sysmon.sh
 MARKER=$DIR/boot/disabled
 
 log() { echo "$(date '+%Y-%m-%dT%H:%M:%S') capsulad: $*" >>"$BOOTLOG"; }
@@ -125,6 +108,7 @@ release_feeder() {
     rm -f "$FEEDER_HANDBACK"
     if [ -f "$FEEDER_PID" ]; then
         log "the watchdog feeder pid=$1 still holds the timer"
+        return 1
     fi
 }
 
@@ -142,8 +126,7 @@ wait_up() {
     return 1
 }
 
-# vendor_start mirrors the stock S99sysmon.sh body (non-secret), used when the
-# framework is disabled or fails its health gate.
+# Set up the interactive CLI environment.
 install_cli_env() {
     if [ -d /etc/profile.d ]; then
         cat > /etc/profile.d/capsulad.sh <<EOF
@@ -164,8 +147,8 @@ EOF
 }
 
 vendor_start() {
-    start-stop-daemon -S -x sysmon -b -- -logtosyslog >>"$BOOTLOG" 2>&1 && \
-        log "started the vendor sysmon supervisor"
+    [ -f "$VENDOR" ] || { log "vendor supervisor backup is missing"; return 1; }
+    sh "$VENDOR" start >>"$BOOTLOG" 2>&1
 }
 
 vendor_stop() {
@@ -181,9 +164,6 @@ start() {
     mkdir -p "$DIR/run" "$DIR/boot"
     install_cli_env
     : > "$DIR/run/capsulad.service"
-    if [ ! -f "$WRAPPER_COPY" ] && [ -f "$SELF" ]; then
-        cp -p "$SELF" "$WRAPPER_COPY" 2>/dev/null || log "could not save the wrapper copy"
-    fi
     probe
     case $? in
     0)
@@ -198,7 +178,7 @@ start() {
         stop
     fi
     mkdir -p "$DIR/run" "$DIR/boot"
-    release_feeder
+    release_feeder || return 1
     log "starting $CAPSULAD"
     CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform amlogic-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &
@@ -208,7 +188,7 @@ start() {
     fi
     log "daemon did not become healthy; leaving the stock supervisor in control"
     stop
-    release_feeder
+    release_feeder || return 1
     vendor_stop
     vendor_start
     return 1
@@ -216,54 +196,23 @@ start() {
 
 disable() {
     stop
-    release_feeder
+    release_feeder || return 1
     mkdir -p "$DIR/boot"
     : >"$MARKER"
-    if [ -f "$SELF" ]; then
-        cp -p "$SELF" "$DISABLED_SELF" 2>/dev/null || true
-        cat >"$SELF" <<'VENDOR'
-#!/bin/sh
-#
-# Start/stop sysmon
-#
-
-
-case "$1" in
-  start)
-    echo "Starting sysmon..."
-    start-stop-daemon -S -x sysmon -b -- -logtosyslog
-    ;;
-  stop)
-    echo "Stopping sysmon..."
-    start-stop-daemon -K -x sysmon -o
-    ;;
-  restart)
-    "$0" stop
-    sleep 1
-    "$0" start
-    ;;
-  *)
-    echo "Usage: $0 {start|stop|restart}"
-    exit 1
-esac
-VENDOR
-        chmod 755 "$SELF"
-        log "disabled; stock S99sysmon.sh restored"
-    fi
     vendor_stop
     vendor_start
-    return 0
 }
 
 enable() {
-    if [ -f "$WRAPPER_COPY" ]; then
-        cp -p "$WRAPPER_COPY" "$SELF" || {
-            log "could not restore the wrapper to $SELF"
-            return 1
-        }
-    fi
     rm -f "$MARKER"
     start
+}
+
+handback() {
+    stop
+    release_feeder || return 1
+    vendor_stop
+    vendor_start
 }
 
 case "$1" in
@@ -276,6 +225,7 @@ restart)
 status) probe ;;
 disable) disable ;;
 enable) enable ;;
+handback) handback ;;
 *)
     echo "usage: $0 {start|stop|restart|status|disable|enable}"
     exit 1

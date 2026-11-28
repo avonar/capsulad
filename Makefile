@@ -113,13 +113,13 @@ endif
 # -platform <target>` must be given the matching value.
 DEPLOY_PLATFORM ?= rockchip-stock
 ifeq ($(DEPLOY_PLATFORM),fat-capsula-stock)
-BOOT_HOOK_SRC := deploy/fat-capsula-stock/S99btctl.sh
+BOOT_HOOK_SRC := deploy/fat-capsula-stock/S99capsulad.sh
 else ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
-BOOT_HOOK_SRC := deploy/amlogic-stock/S99sysmon.sh
+BOOT_HOOK_SRC := deploy/amlogic-stock/S99capsulad.sh
 else ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
 BOOT_HOOK_SRC := deploy/amlogic-alpine/capsulad
 else
-BOOT_HOOK_SRC := deploy/rockchip-stock/S99btctl.sh
+BOOT_HOOK_SRC := deploy/rockchip-stock/S99capsulad.sh
 endif
 BOOT_HOOK_NAME := $(notdir $(BOOT_HOOK_SRC))
 
@@ -311,6 +311,7 @@ endif
 	done
 	@if [ -d $(INCLUDEDIR)/capsulad ]; then cp -R $(INCLUDEDIR)/capsulad $(DEPLOYDIR)/lib/include/; fi
 	cp $(BOOT_HOOK_SRC) $(DEPLOYDIR)/boot/$(BOOT_HOOK_NAME)
+	$(if $(filter-out amlogic-alpine,$(DEPLOY_PLATFORM)),cp deploy/S99sysmon.sh $(DEPLOYDIR)/boot/S99sysmon.sh,true)
 	@if [ "$(BUNDLE_NATIVE)" = "0" ]; then \
 		echo "bundle: no native runtime (BUNDLE_NATIVE=0); native app packages are unsupported on this target"; \
 	elif [ -n "$(NATIVE_LIBC)" ]; then \

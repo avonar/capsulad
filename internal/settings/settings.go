@@ -130,6 +130,7 @@ type UserStore struct {
 
 	mu     sync.Mutex
 	rev    uint64
+	volumeRev uint64
 	values UserSettings
 	subs   map[int]chan UserSnapshot
 	nextID int
@@ -299,7 +300,20 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 			}
 		}
 	}
-	return s.commitLocked(next)
+	snap, err := s.commitLocked(next)
+	if err == nil && (len(fields) == 0 || containsUserField(fields, "master_volume")) {
+		s.volumeRev++
+	}
+	return snap, err
+}
+
+func containsUserField(fields []string, field string) bool {
+	for _, f := range fields {
+		if f == field {
+			return true
+		}
+	}
+	return false
 }
 
 // SetMasterVolume replaces only the device master volume. check runs after the
@@ -319,7 +333,30 @@ func (s *UserStore) SetMasterVolume(v float64, check func() error) (UserSnapshot
 	}
 	next := cloneUser(s.values)
 	next.MasterVolume = v
-	return s.commitLocked(next)
+	snap, err := s.commitLocked(next)
+	if err == nil {
+		s.volumeRev++
+	}
+	return snap, err
+}
+
+// TransformMasterVolume computes a volume from the current snapshot under the
+// settings lock. The callback must not call back into this store.
+func (s *UserStore) TransformMasterVolume(transform func(UserSettings, uint64) (float64, error)) (UserSnapshot, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := transform(s.values, s.volumeRev)
+	if err != nil {
+		return UserSnapshot{}, 0, err
+	}
+	next := cloneUser(s.values)
+	next.MasterVolume = v
+	snap, err := s.commitLocked(next)
+	if err == nil {
+		s.volumeRev++
+		return snap, s.volumeRev, nil
+	}
+	return snap, 0, err
 }
 
 // commitLocked validates, persists and publishes next. The caller holds s.mu.

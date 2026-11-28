@@ -386,6 +386,7 @@ const (
 	RoutingService_GetRouting_FullMethodName     = "/capsulad.framework.v1.RoutingService/GetRouting"
 	RoutingService_WatchRouting_FullMethodName   = "/capsulad.framework.v1.RoutingService/WatchRouting"
 	RoutingService_Capture_FullMethodName        = "/capsulad.framework.v1.RoutingService/Capture"
+	RoutingService_CaptureQuiet_FullMethodName   = "/capsulad.framework.v1.RoutingService/CaptureQuiet"
 	RoutingService_ReleaseCapture_FullMethodName = "/capsulad.framework.v1.RoutingService/ReleaseCapture"
 	RoutingService_ForceRelease_FullMethodName   = "/capsulad.framework.v1.RoutingService/ForceRelease"
 )
@@ -397,6 +398,7 @@ type RoutingServiceClient interface {
 	GetRouting(ctx context.Context, in *GetRoutingRequest, opts ...grpc.CallOption) (*RoutingState, error)
 	WatchRouting(ctx context.Context, in *WatchRoutingRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[RoutingState], error)
 	Capture(ctx context.Context, in *CaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureEvent], error)
+	CaptureQuiet(ctx context.Context, in *CaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureEvent], error)
 	ReleaseCapture(ctx context.Context, in *ReleaseCaptureRequest, opts ...grpc.CallOption) (*ReleaseCaptureResponse, error)
 	ForceRelease(ctx context.Context, in *ForceReleaseRequest, opts ...grpc.CallOption) (*ForceReleaseResponse, error)
 }
@@ -457,6 +459,25 @@ func (c *routingServiceClient) Capture(ctx context.Context, in *CaptureRequest, 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RoutingService_CaptureClient = grpc.ServerStreamingClient[CaptureEvent]
 
+func (c *routingServiceClient) CaptureQuiet(ctx context.Context, in *CaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RoutingService_ServiceDesc.Streams[2], RoutingService_CaptureQuiet_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[CaptureRequest, CaptureEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RoutingService_CaptureQuietClient = grpc.ServerStreamingClient[CaptureEvent]
+
 func (c *routingServiceClient) ReleaseCapture(ctx context.Context, in *ReleaseCaptureRequest, opts ...grpc.CallOption) (*ReleaseCaptureResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReleaseCaptureResponse)
@@ -484,6 +505,7 @@ type RoutingServiceServer interface {
 	GetRouting(context.Context, *GetRoutingRequest) (*RoutingState, error)
 	WatchRouting(*WatchRoutingRequest, grpc.ServerStreamingServer[RoutingState]) error
 	Capture(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error
+	CaptureQuiet(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error
 	ReleaseCapture(context.Context, *ReleaseCaptureRequest) (*ReleaseCaptureResponse, error)
 	ForceRelease(context.Context, *ForceReleaseRequest) (*ForceReleaseResponse, error)
 	mustEmbedUnimplementedRoutingServiceServer()
@@ -504,6 +526,9 @@ func (UnimplementedRoutingServiceServer) WatchRouting(*WatchRoutingRequest, grpc
 }
 func (UnimplementedRoutingServiceServer) Capture(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method Capture not implemented")
+}
+func (UnimplementedRoutingServiceServer) CaptureQuiet(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error {
+	return status.Errorf(codes.Unimplemented, "method CaptureQuiet not implemented")
 }
 func (UnimplementedRoutingServiceServer) ReleaseCapture(context.Context, *ReleaseCaptureRequest) (*ReleaseCaptureResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ReleaseCapture not implemented")
@@ -572,6 +597,17 @@ func _RoutingService_Capture_Handler(srv interface{}, stream grpc.ServerStream) 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RoutingService_CaptureServer = grpc.ServerStreamingServer[CaptureEvent]
 
+func _RoutingService_CaptureQuiet_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(CaptureRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(RoutingServiceServer).CaptureQuiet(m, &grpc.GenericServerStream[CaptureRequest, CaptureEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RoutingService_CaptureQuietServer = grpc.ServerStreamingServer[CaptureEvent]
+
 func _RoutingService_ReleaseCapture_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReleaseCaptureRequest)
 	if err := dec(in); err != nil {
@@ -639,13 +675,19 @@ var RoutingService_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _RoutingService_Capture_Handler,
 			ServerStreams: true,
 		},
+		{
+			StreamName:    "CaptureQuiet",
+			Handler:       _RoutingService_CaptureQuiet_Handler,
+			ServerStreams: true,
+		},
 	},
 	Metadata: "capsulad/framework/v1/framework.proto",
 }
 
 const (
-	PresentationService_Open_FullMethodName        = "/capsulad.framework.v1.PresentationService/Open"
-	PresentationService_ListPresets_FullMethodName = "/capsulad.framework.v1.PresentationService/ListPresets"
+	PresentationService_Open_FullMethodName            = "/capsulad.framework.v1.PresentationService/Open"
+	PresentationService_OpenCaptureOnly_FullMethodName = "/capsulad.framework.v1.PresentationService/OpenCaptureOnly"
+	PresentationService_ListPresets_FullMethodName     = "/capsulad.framework.v1.PresentationService/ListPresets"
 )
 
 // PresentationServiceClient is the client API for PresentationService service.
@@ -653,6 +695,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type PresentationServiceClient interface {
 	Open(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PresentationRequest, PresentationEvent], error)
+	OpenCaptureOnly(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PresentationRequest, PresentationEvent], error)
 	ListPresets(ctx context.Context, in *ListPresentationPresetsRequest, opts ...grpc.CallOption) (*ListPresentationPresetsResponse, error)
 }
 
@@ -677,6 +720,19 @@ func (c *presentationServiceClient) Open(ctx context.Context, opts ...grpc.CallO
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type PresentationService_OpenClient = grpc.BidiStreamingClient[PresentationRequest, PresentationEvent]
 
+func (c *presentationServiceClient) OpenCaptureOnly(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PresentationRequest, PresentationEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &PresentationService_ServiceDesc.Streams[1], PresentationService_OpenCaptureOnly_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PresentationRequest, PresentationEvent]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type PresentationService_OpenCaptureOnlyClient = grpc.BidiStreamingClient[PresentationRequest, PresentationEvent]
+
 func (c *presentationServiceClient) ListPresets(ctx context.Context, in *ListPresentationPresetsRequest, opts ...grpc.CallOption) (*ListPresentationPresetsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListPresentationPresetsResponse)
@@ -692,6 +748,7 @@ func (c *presentationServiceClient) ListPresets(ctx context.Context, in *ListPre
 // for forward compatibility.
 type PresentationServiceServer interface {
 	Open(grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]) error
+	OpenCaptureOnly(grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]) error
 	ListPresets(context.Context, *ListPresentationPresetsRequest) (*ListPresentationPresetsResponse, error)
 	mustEmbedUnimplementedPresentationServiceServer()
 }
@@ -705,6 +762,9 @@ type UnimplementedPresentationServiceServer struct{}
 
 func (UnimplementedPresentationServiceServer) Open(grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method Open not implemented")
+}
+func (UnimplementedPresentationServiceServer) OpenCaptureOnly(grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]) error {
+	return status.Errorf(codes.Unimplemented, "method OpenCaptureOnly not implemented")
 }
 func (UnimplementedPresentationServiceServer) ListPresets(context.Context, *ListPresentationPresetsRequest) (*ListPresentationPresetsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListPresets not implemented")
@@ -736,6 +796,13 @@ func _PresentationService_Open_Handler(srv interface{}, stream grpc.ServerStream
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type PresentationService_OpenServer = grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]
+
+func _PresentationService_OpenCaptureOnly_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(PresentationServiceServer).OpenCaptureOnly(&grpc.GenericServerStream[PresentationRequest, PresentationEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type PresentationService_OpenCaptureOnlyServer = grpc.BidiStreamingServer[PresentationRequest, PresentationEvent]
 
 func _PresentationService_ListPresets_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListPresentationPresetsRequest)
@@ -774,17 +841,24 @@ var PresentationService_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 			ClientStreams: true,
 		},
+		{
+			StreamName:    "OpenCaptureOnly",
+			Handler:       _PresentationService_OpenCaptureOnly_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
 	},
 	Metadata: "capsulad/framework/v1/framework.proto",
 }
 
 const (
-	AudioService_ListEndpoints_FullMethodName      = "/capsulad.framework.v1.AudioService/ListEndpoints"
-	AudioService_Capture_FullMethodName            = "/capsulad.framework.v1.AudioService/Capture"
-	AudioService_Playback_FullMethodName           = "/capsulad.framework.v1.AudioService/Playback"
-	AudioService_GetAudioState_FullMethodName      = "/capsulad.framework.v1.AudioService/GetAudioState"
-	AudioService_SetMasterVolume_FullMethodName    = "/capsulad.framework.v1.AudioService/SetMasterVolume"
-	AudioService_SetMicrophoneMuted_FullMethodName = "/capsulad.framework.v1.AudioService/SetMicrophoneMuted"
+	AudioService_ListEndpoints_FullMethodName           = "/capsulad.framework.v1.AudioService/ListEndpoints"
+	AudioService_Capture_FullMethodName                 = "/capsulad.framework.v1.AudioService/Capture"
+	AudioService_CaptureDefaultAssistant_FullMethodName = "/capsulad.framework.v1.AudioService/CaptureDefaultAssistant"
+	AudioService_Playback_FullMethodName                = "/capsulad.framework.v1.AudioService/Playback"
+	AudioService_GetAudioState_FullMethodName           = "/capsulad.framework.v1.AudioService/GetAudioState"
+	AudioService_SetMasterVolume_FullMethodName         = "/capsulad.framework.v1.AudioService/SetMasterVolume"
+	AudioService_SetMicrophoneMuted_FullMethodName      = "/capsulad.framework.v1.AudioService/SetMicrophoneMuted"
 )
 
 // AudioServiceClient is the client API for AudioService service.
@@ -793,6 +867,7 @@ const (
 type AudioServiceClient interface {
 	ListEndpoints(ctx context.Context, in *ListAudioEndpointsRequest, opts ...grpc.CallOption) (*ListAudioEndpointsResponse, error)
 	Capture(ctx context.Context, in *CaptureAudioRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureAudioEvent], error)
+	CaptureDefaultAssistant(ctx context.Context, in *CaptureAudioRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureAudioEvent], error)
 	// First request MUST be `open`. Closing request side ends playback after
 	// already queued data drains or according to the backend's drain policy.
 	Playback(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PlaybackRequest, PlaybackEvent], error)
@@ -838,9 +913,28 @@ func (c *audioServiceClient) Capture(ctx context.Context, in *CaptureAudioReques
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AudioService_CaptureClient = grpc.ServerStreamingClient[CaptureAudioEvent]
 
+func (c *audioServiceClient) CaptureDefaultAssistant(ctx context.Context, in *CaptureAudioRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureAudioEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AudioService_ServiceDesc.Streams[1], AudioService_CaptureDefaultAssistant_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[CaptureAudioRequest, CaptureAudioEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AudioService_CaptureDefaultAssistantClient = grpc.ServerStreamingClient[CaptureAudioEvent]
+
 func (c *audioServiceClient) Playback(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PlaybackRequest, PlaybackEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &AudioService_ServiceDesc.Streams[1], AudioService_Playback_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &AudioService_ServiceDesc.Streams[2], AudioService_Playback_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -887,6 +981,7 @@ func (c *audioServiceClient) SetMicrophoneMuted(ctx context.Context, in *SetMicr
 type AudioServiceServer interface {
 	ListEndpoints(context.Context, *ListAudioEndpointsRequest) (*ListAudioEndpointsResponse, error)
 	Capture(*CaptureAudioRequest, grpc.ServerStreamingServer[CaptureAudioEvent]) error
+	CaptureDefaultAssistant(*CaptureAudioRequest, grpc.ServerStreamingServer[CaptureAudioEvent]) error
 	// First request MUST be `open`. Closing request side ends playback after
 	// already queued data drains or according to the backend's drain policy.
 	Playback(grpc.BidiStreamingServer[PlaybackRequest, PlaybackEvent]) error
@@ -908,6 +1003,9 @@ func (UnimplementedAudioServiceServer) ListEndpoints(context.Context, *ListAudio
 }
 func (UnimplementedAudioServiceServer) Capture(*CaptureAudioRequest, grpc.ServerStreamingServer[CaptureAudioEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method Capture not implemented")
+}
+func (UnimplementedAudioServiceServer) CaptureDefaultAssistant(*CaptureAudioRequest, grpc.ServerStreamingServer[CaptureAudioEvent]) error {
+	return status.Errorf(codes.Unimplemented, "method CaptureDefaultAssistant not implemented")
 }
 func (UnimplementedAudioServiceServer) Playback(grpc.BidiStreamingServer[PlaybackRequest, PlaybackEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method Playback not implemented")
@@ -970,6 +1068,17 @@ func _AudioService_Capture_Handler(srv interface{}, stream grpc.ServerStream) er
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AudioService_CaptureServer = grpc.ServerStreamingServer[CaptureAudioEvent]
+
+func _AudioService_CaptureDefaultAssistant_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(CaptureAudioRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AudioServiceServer).CaptureDefaultAssistant(m, &grpc.GenericServerStream[CaptureAudioRequest, CaptureAudioEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AudioService_CaptureDefaultAssistantServer = grpc.ServerStreamingServer[CaptureAudioEvent]
 
 func _AudioService_Playback_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(AudioServiceServer).Playback(&grpc.GenericServerStream[PlaybackRequest, PlaybackEvent]{ServerStream: stream})
@@ -1060,6 +1169,11 @@ var AudioService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Capture",
 			Handler:       _AudioService_Capture_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "CaptureDefaultAssistant",
+			Handler:       _AudioService_CaptureDefaultAssistant_Handler,
 			ServerStreams: true,
 		},
 		{
@@ -1180,6 +1294,7 @@ var InputService_ServiceDesc = grpc.ServiceDesc{
 const (
 	AssistantService_ListWakewordModels_FullMethodName       = "/capsulad.framework.v1.AssistantService/ListWakewordModels"
 	AssistantService_BeginConversation_FullMethodName        = "/capsulad.framework.v1.AssistantService/BeginConversation"
+	AssistantService_ControlSpeaker_FullMethodName           = "/capsulad.framework.v1.AssistantService/ControlSpeaker"
 	AssistantService_RecordWakewordSample_FullMethodName     = "/capsulad.framework.v1.AssistantService/RecordWakewordSample"
 	AssistantService_ListWakewordSamples_FullMethodName      = "/capsulad.framework.v1.AssistantService/ListWakewordSamples"
 	AssistantService_DeleteWakewordSample_FullMethodName     = "/capsulad.framework.v1.AssistantService/DeleteWakewordSample"
@@ -1194,6 +1309,8 @@ type AssistantServiceClient interface {
 	ListWakewordModels(ctx context.Context, in *ListWakewordModelsRequest, opts ...grpc.CallOption) (*ListWakewordModelsResponse, error)
 	// Optional lifetime marker for automatic audio ducking; NOT a priority API.
 	BeginConversation(ctx context.Context, in *BeginConversationRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ConversationEvent], error)
+	// Limited speaker controls for an explicitly granted live conversation.
+	ControlSpeaker(ctx context.Context, in *ControlSpeakerRequest, opts ...grpc.CallOption) (*AudioState, error)
 	// Keyword training workflow: the device records takes, trains the embedding
 	// classifier on-device, and installs it only when every quality gate passes.
 	// No audio or feature data leaves the unit. The browser only supplies the
@@ -1247,6 +1364,16 @@ func (c *assistantServiceClient) BeginConversation(ctx context.Context, in *Begi
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AssistantService_BeginConversationClient = grpc.ServerStreamingClient[ConversationEvent]
+
+func (c *assistantServiceClient) ControlSpeaker(ctx context.Context, in *ControlSpeakerRequest, opts ...grpc.CallOption) (*AudioState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AudioState)
+	err := c.cc.Invoke(ctx, AssistantService_ControlSpeaker_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (c *assistantServiceClient) RecordWakewordSample(ctx context.Context, in *RecordWakewordSampleRequest, opts ...grpc.CallOption) (*RecordWakewordSampleResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -1314,6 +1441,8 @@ type AssistantServiceServer interface {
 	ListWakewordModels(context.Context, *ListWakewordModelsRequest) (*ListWakewordModelsResponse, error)
 	// Optional lifetime marker for automatic audio ducking; NOT a priority API.
 	BeginConversation(*BeginConversationRequest, grpc.ServerStreamingServer[ConversationEvent]) error
+	// Limited speaker controls for an explicitly granted live conversation.
+	ControlSpeaker(context.Context, *ControlSpeakerRequest) (*AudioState, error)
 	// Keyword training workflow: the device records takes, trains the embedding
 	// classifier on-device, and installs it only when every quality gate passes.
 	// No audio or feature data leaves the unit. The browser only supplies the
@@ -1344,6 +1473,9 @@ func (UnimplementedAssistantServiceServer) ListWakewordModels(context.Context, *
 }
 func (UnimplementedAssistantServiceServer) BeginConversation(*BeginConversationRequest, grpc.ServerStreamingServer[ConversationEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method BeginConversation not implemented")
+}
+func (UnimplementedAssistantServiceServer) ControlSpeaker(context.Context, *ControlSpeakerRequest) (*AudioState, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ControlSpeaker not implemented")
 }
 func (UnimplementedAssistantServiceServer) RecordWakewordSample(context.Context, *RecordWakewordSampleRequest) (*RecordWakewordSampleResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RecordWakewordSample not implemented")
@@ -1409,6 +1541,24 @@ func _AssistantService_BeginConversation_Handler(srv interface{}, stream grpc.Se
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AssistantService_BeginConversationServer = grpc.ServerStreamingServer[ConversationEvent]
+
+func _AssistantService_ControlSpeaker_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ControlSpeakerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AssistantServiceServer).ControlSpeaker(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AssistantService_ControlSpeaker_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AssistantServiceServer).ControlSpeaker(ctx, req.(*ControlSpeakerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
 
 func _AssistantService_RecordWakewordSample_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RecordWakewordSampleRequest)
@@ -1503,6 +1653,10 @@ var AssistantService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListWakewordModels",
 			Handler:    _AssistantService_ListWakewordModels_Handler,
+		},
+		{
+			MethodName: "ControlSpeaker",
+			Handler:    _AssistantService_ControlSpeaker_Handler,
 		},
 		{
 			MethodName: "RecordWakewordSample",

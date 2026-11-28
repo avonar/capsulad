@@ -11,7 +11,8 @@ const props = defineProps({
   samples: { type: Array, default: () => [] },
   samplesLoaded: { type: Boolean, default: false },
   micLive: { type: Boolean, default: false },
-  micReason: { type: String, default: '' }
+  micReason: { type: String, default: '' },
+  target: { type: Object, default: null }
 })
 
 const emit = defineEmits(['close', 'refresh'])
@@ -136,10 +137,11 @@ function emptySetup() {
   return {
     version: 5,
     word: '',
-    language: 'ru',
+    language: props.target?.language === 'en' ? 'en' : 'ru',
     placement: false,
     step: 'setup',
     completed: false,
+    excludedFalse: [],
     finalTestConsumed: false,
     ids: { room: [], speech: [], word: [] }
   }
@@ -149,7 +151,7 @@ function loadSetup() {
   const base = emptySetup()
   try {
     const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null')
-    if (!saved || typeof saved !== 'object') return base
+    if (!saved || typeof saved !== 'object' || saved.targetId !== (props.target?.modelId || '')) return base
     const word = typeof saved.word === 'string' ? saved.word.slice(0, 100) : ''
     const language = saved.language === 'en' ? 'en' : 'ru'
     const step = STEPS.some((s) => s.key === saved.step) ? saved.step : 'setup'
@@ -166,6 +168,7 @@ function loadSetup() {
       language,
       step,
       placement: Boolean(saved.placement),
+      excludedFalse: Array.isArray(saved.excludedFalse) ? saved.excludedFalse.filter((id) => typeof id === 'string') : [],
       completed: Boolean(saved.completed),
       finalTestConsumed: Boolean(saved.finalTestConsumed),
       ids
@@ -178,6 +181,7 @@ function loadSetup() {
 const dialogEl = ref(null)
 const headingEl = ref(null)
 const setup = reactive(loadSetup())
+if (!setup.word && props.target?.displayName) setup.word = props.target.displayName
 const stepIndex = ref(Math.max(0, STEPS.findIndex((s) => s.key === setup.step)))
 const wordDraft = ref(setup.word)
 const languageDraft = ref(setup.language)
@@ -230,10 +234,12 @@ function saveSetup() {
   try {
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify({
       version: 5,
+      targetId: props.target?.modelId || '',
       word: setup.word,
       language: setup.language,
       step: STEPS[stepIndex.value]?.key || 'setup',
       completed: setup.completed,
+      excludedFalse: setup.excludedFalse,
       finalTestConsumed: setup.finalTestConsumed,
       ids: setup.ids
     }))
@@ -294,6 +300,23 @@ const missingForTraining = computed(() => {
   }
   return missing
 })
+
+const falseSamples = computed(() => {
+  if (!props.target?.modelId) return []
+  const prefix = 'false_' + Array.from(new TextEncoder().encode(props.target.modelId), (b) => b.toString(16).padStart(2, '0')).join('') + '_'
+  return props.samples.filter((sample) => sample.sampleId?.startsWith(prefix))
+})
+const falseSlots = computed(() => Math.max(0, 64 - setup.ids.room.length - setup.ids.speech.length - setup.ids.word.length))
+const selectedFalse = computed(() => falseSamples.value.filter((sample) => !setup.excludedFalse.includes(sample.sampleId)).slice(0, falseSlots.value))
+function toggleFalse(id, include) {
+  const selected = new Set(selectedFalse.value.map((sample) => sample.sampleId))
+  if (include) selected.add(id)
+  else selected.delete(id)
+  setup.excludedFalse = falseSamples.value
+    .filter((sample) => !selected.has(sample.sampleId))
+    .map((sample) => sample.sampleId)
+  saveSetup()
+}
 
 function sampleFor(id) {
   return props.samples.find((sample) => sample.sampleId === id) || null
@@ -565,13 +588,14 @@ async function startTraining() {
   try {
     const result = await socket.request({
       train: {
+        modelId: props.target?.modelId || '',
         displayName: setup.word,
         language: setup.language,
         seed: randomSeed(),
         wordSampleIds: [...setup.ids.word],
         roomSampleIds: [...setup.ids.room],
         speechSampleIds: [...setup.ids.speech],
-        falseSampleIds: []
+        falseSampleIds: selectedFalse.value.map((sample) => sample.sampleId)
       }
     }, { timeout: 20000 })
     const id = result?.training?.trainingId
@@ -954,7 +978,7 @@ onBeforeUnmount(() => {
               <li v-for="(id, index) in groupIds(stepKey)" :key="id" class="flex items-center gap-3 px-4 py-2 text-sm">
                 <span class="badge badge-ghost badge-sm">{{ index + 1 }}</span>
                 <span class="opacity-75 flex-grow">{{ describeSample(id) }}</span>
-                <button class="btn btn-outline btn-error btn-xs">
+                <button type="button" class="btn btn-outline btn-error btn-xs" :disabled="busy" @click="setup.ids[stepKey] = setup.ids[stepKey].filter((item) => item !== id); saveSelection()">
                   {{ $t('common.delete') }}
                 </button>
               </li>
@@ -988,6 +1012,16 @@ onBeforeUnmount(() => {
               </span>
             </div>
           </div>
+
+          <fieldset v-if="falseSamples.length" class="rounded-box border border-base-300 p-4">
+            <legend class="px-1 text-sm font-medium">{{ $t('training.falseSamples') }}</legend>
+            <p class="mb-2 text-xs opacity-70">{{ $t('training.falseSamplesHint') }}</p>
+            <p class="mb-2 text-xs opacity-70">{{ $t('training.falseSlots', { selected: selectedFalse.length, slots: falseSlots }) }}</p>
+            <label v-for="sample in falseSamples" :key="sample.sampleId" class="flex items-center gap-2 py-1 text-sm">
+              <input type="checkbox" class="checkbox checkbox-sm" :checked="selectedFalse.some((item) => item.sampleId === sample.sampleId)" :disabled="busy || (!selectedFalse.some((item) => item.sampleId === sample.sampleId) && selectedFalse.length >= falseSlots)" @change="toggleFalse(sample.sampleId, $event.target.checked)">
+              <span>{{ describeSample(sample.sampleId) }}</span>
+            </label>
+          </fieldset>
 
           <div v-if="recording" class="rounded-box border border-primary/30 bg-primary/5 p-4" aria-live="polite">
             <div class="flex items-center gap-2">

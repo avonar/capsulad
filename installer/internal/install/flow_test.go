@@ -30,30 +30,31 @@ type recordedPush struct {
 }
 
 type fakeDevice struct {
-	t              *testing.T
-	calls          []recordedCall
-	pushes         []recordedPush
-	connects       int
-	certPEM        []byte
-	deployLog      string
-	authInitExit   int
-	authSetExit    int
-	sessionPresent bool
-	sessionJSON    string
-	wifiConnect    bool
-	connectSSID    string
-	authStatus     string
-	installed      []string
-	installFail    map[string]bool
-	settingsFail   map[string]bool
-	serial         string
-	addr           string
-	clock          int64
-	clockSetExit   int
-	clockReadExit  int
-	clockReads     int
+	t               *testing.T
+	calls           []recordedCall
+	pushes          []recordedPush
+	connects        int
+	certPEM         []byte
+	deployLog       string
+	authInitExit    int
+	authSetExit     int
+	sessionPresent  bool
+	sessionJSON     string
+	wifiConnect     bool
+	connectSSID     string
+	authStatus      string
+	installed       []string
+	installFail     map[string]bool
+	settingsFail    map[string]bool
+	serial          string
+	addr            string
+	clock           int64
+	clockSetExit    int
+	clockReadExit   int
+	clockReads      int
 	clockReadFailAt int
-	clockNoSet     bool
+	clockNoSet      bool
+	legacyRoot      bool
 }
 
 func newFakeDevice(t *testing.T, certPEM []byte) *fakeDevice {
@@ -107,6 +108,11 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 			cmd.Stdout.Write(backupTar(f.t))
 			if cmd.Stderr != nil {
 				cmd.Stderr.Write([]byte(device.BackupSentinel + "\n"))
+			}
+			return device.Result{}, nil
+		case strings.Contains(script, "test ! -e /data/capsdemo"):
+			if f.legacyRoot {
+				return device.Result{ExitCode: 1}, nil
 			}
 			return device.Result{}, nil
 		case strings.Contains(script, "mkdir -p"):
@@ -300,10 +306,31 @@ type flowFixture struct {
 	release *release.Manifest
 }
 
+func TestStockBundleBootPair(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  bool
+	}{
+		{"legacy", map[string]string{"boot/S99btctl.sh": "old"}, false},
+		{"service only", map[string]string{"boot/S99capsulad.sh": "service"}, false},
+		{"pair", map[string]string{"boot/S99capsulad.sh": "service", "boot/S99sysmon.sh": "dispatcher"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := filepath.Join(t.TempDir(), "bundle.tar.gz")
+			makeBundle(t, bundle, tc.files)
+			got, err := stockBundleHasBootPair(bundle)
+			if err != nil || got != tc.want {
+				t.Fatalf("stockBundleHasBootPair = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func newFlowFixture(t *testing.T, withCLI bool, appIDs ...string) *flowFixture {
 	t.Helper()
 	root := t.TempDir()
-	bundleFiles := map[string]string{"capsulad": "daemon", "boot/S99btctl.sh": "hook"}
+	bundleFiles := map[string]string{"capsulad": "daemon", "boot/S99capsulad.sh": "hook", "boot/S99sysmon.sh": "dispatcher"}
 	if withCLI {
 		bundleFiles["capsulad-cli"] = "cli-bytes"
 	}
@@ -577,9 +604,9 @@ func TestFakeFlowStockHappyPath(t *testing.T) {
 		{"read compatible", func(c recordedCall) bool { return firstCallHas(c, "cat", "compatible") }},
 		{"auth status before changes", func(c recordedCall) bool { return cliHas(c, "auth", "status") }},
 		{"backup tar stream", func(c recordedCall) bool { return c.Args[0] == "sh" && strings.Contains(c.Args[2], "tar -cf -") }},
-		{"installed daemon size", func(c recordedCall) bool { return callHas(c, "stat", "/data/capsdemo/capsulad") }},
-		{"installed size fallback", func(c recordedCall) bool { return callHas(c, "wc", "/data/capsdemo/capsulad") }},
-		{"data filesystem space", func(c recordedCall) bool { return callHas(c, "df", "/data/capsdemo") }},
+		{"installed daemon size", func(c recordedCall) bool { return callHas(c, "stat", "/data/capsulad/capsulad") }},
+		{"installed size fallback", func(c recordedCall) bool { return callHas(c, "wc", "/data/capsulad/capsulad") }},
+		{"data filesystem space", func(c recordedCall) bool { return callHas(c, "df", "/data") }},
 		{"remote mkdir", func(c recordedCall) bool { return c.Args[0] == "sh" && strings.Contains(c.Args[2], "mkdir -p") }},
 		{"jingle-off marker", func(c recordedCall) bool {
 			return c.Args[0] == "sh" && strings.Contains(c.Args[2], "startup-sound.played")
@@ -718,6 +745,22 @@ func TestFakeFlowBundleWithoutCLI(t *testing.T) {
 	}
 	if findCall(fx.dev.calls, func(c recordedCall) bool { return c.Args[0] == "touch" }) != nil {
 		t.Fatal("a refused bundle must not change the device")
+	}
+}
+
+func TestFakeFlowRefusesLegacyBeforeWrites(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.legacyRoot = true
+	credentials := false
+	_, err := fx.inst.Deploy(context.Background(), false, func(context.Context) error {
+		credentials = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "legacy stock data root") {
+		t.Fatalf("error = %v", err)
+	}
+	if credentials || len(fx.dev.pushes) != 0 {
+		t.Fatal("legacy refusal wrote credentials or pushed files")
 	}
 }
 
@@ -950,13 +993,13 @@ func TestFakeFlowIdentityUnavailable(t *testing.T) {
 func TestUSBClockBootstrap(t *testing.T) {
 	host := time.Unix(1795564800, 0)
 	for _, tc := range []struct {
-		name string
-		clock int64
-		setExit, readExit int
+		name                      string
+		clock                     int64
+		setExit, readExit         int
 		noSet, wantSet, wantError bool
 	}{
 		{"epoch", 0, 0, 0, false, true, false},
-		{"within tolerance", host.Unix()-60, 0, 0, false, false, false},
+		{"within tolerance", host.Unix() - 60, 0, 0, false, false, false},
 		{"set fails", 0, 1, 0, false, true, true},
 		{"read fails", 0, 0, 1, false, false, true},
 		{"readback differs", 0, 0, 0, true, true, true},
@@ -989,8 +1032,8 @@ func TestExistingCertificateValidityDoesNotChangeCredentials(t *testing.T) {
 	cert := selfSignedCert(t)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 	for _, tc := range []struct {
-		name string
-		now time.Time
+		name      string
+		now       time.Time
 		wantError bool
 	}{
 		{"valid", cert.Leaf.NotBefore.Add(time.Minute), false},

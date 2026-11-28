@@ -66,8 +66,8 @@ func TestRK3308Rev4StockLiterals(t *testing.T) {
 			AdoptStock:        true,
 		},
 		Deploy: Deploy{
-			InitScript:          "/etc/init.d/S99btctl.sh",
-			BootHookName:        "S99btctl.sh",
+			InitScript:          "/etc/init.d/S99capsulad.sh",
+			BootHookName:        "S99capsulad.sh",
 			StagingReserveBytes: 26 << 20,
 			DataReserveBytes:    8 << 20,
 			ExtractionRatio:     2,

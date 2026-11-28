@@ -884,6 +884,8 @@ function trackTime(ms) {
 
     <AppInstallModal
       v-if="showInstallModal"
+      :runs="runs.filter(run => hasLiveRun([run]))"
+      :selected-providers="selected"
       @close="showInstallModal = false"
       @installed="onInstalled"
     />

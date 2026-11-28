@@ -329,6 +329,21 @@ func (d *Daemon) startMicIndicator() {
 	if ringID == "" {
 		return
 	}
+	// A muted microphone indication must never be covered by a quiet output.
+	// Release quiet captures before asserting the indicator; osdMu guards the
+	// admission/activity state and the router calls are non-blocking.
+	d.osdMu.Lock()
+	defer d.osdMu.Unlock()
+	for _, info := range d.resources {
+		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+			continue
+		}
+		for _, c := range d.router.ActiveCaptures(info.ResourceId) {
+			if c.Quiet {
+				d.router.Release(c.ID, c.AppID, c.RunID)
+			}
+		}
+	}
 	snap := d.user.Get().Values
 	d.indicatorMu.Lock()
 	defer d.indicatorMu.Unlock()
@@ -363,7 +378,7 @@ func (d *Daemon) startMicIndicator() {
 	d.micParams = params
 	d.micGen++
 	if d.micCaptureID == "" {
-		cap, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, d.micIndicator.ID, routing.TouchNone)
+		cap, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, d.micIndicator.ID, routing.TouchNone, false)
 		if err != nil {
 			d.logs.Errorf("daemon", "", "muted indication capture: %v", err)
 			return

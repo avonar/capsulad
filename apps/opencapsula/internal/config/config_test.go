@@ -15,7 +15,7 @@ func value(key, raw string) capsulad.SettingValue {
 func TestDefaultMatchesManifest(t *testing.T) {
 	cfg := Default()
 	if cfg.ServerURL != "ws://127.0.0.1:8080/v1/stream" || cfg.Language != "ru-RU" ||
-		!cfg.FollowUp || cfg.FollowUpTimeout != 4*time.Second || !cfg.Earcons {
+		!cfg.FollowUp || cfg.FollowUpTimeout != 4*time.Second || !cfg.Earcons || cfg.AnnouncementReplies {
 		t.Fatalf("defaults = %+v", cfg)
 	}
 }
@@ -30,6 +30,7 @@ func TestApplyAcceptsEveryDeclaredSetting(t *testing.T) {
 		value(KeyTimezone, `"Asia/Jerusalem"`),
 		value(KeyFollowUp, `false`),
 		value(KeyFollowUpTimeout, `2500`),
+		value(KeyAnnouncementReplies, `true`),
 		value(KeyEarcons, `false`),
 	}})
 	if len(rejected) != 0 {
@@ -38,7 +39,7 @@ func TestApplyAcceptsEveryDeclaredSetting(t *testing.T) {
 	if cfg.ServerURL != "wss://example.test/voice/stream" || cfg.Token != "secret" ||
 		cfg.DeviceID != "kitchen" || cfg.Language != "en-US" || cfg.Location != "Ashdod" ||
 		cfg.Timezone != "Asia/Jerusalem" || cfg.FollowUp || cfg.Earcons ||
-		cfg.FollowUpTimeout != 2500*time.Millisecond {
+		cfg.FollowUpTimeout != 2500*time.Millisecond || !cfg.AnnouncementReplies {
 		t.Fatalf("config = %+v", cfg)
 	}
 }

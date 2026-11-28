@@ -22,7 +22,7 @@ func TestEligibleManagedPID(t *testing.T) {
 	if err := os.MkdirAll(pidDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := "CAPSULAD_DATA_DIR=" + dataDir + "\x00" + "CAPSULAD_SERVICE_HOOK=/etc/init.d/S99btctl.sh\x00"
+	env := "CAPSULAD_DATA_DIR=" + dataDir + "\x00" + "CAPSULAD_SERVICE_HOOK=/etc/init.d/S99capsulad.sh\x00"
 	if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte(env), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestEligibleManagedPID(t *testing.T) {
 		// best effort
 	}
 
-	if err := Eligible(dataDir, "/etc/init.d/S99btctl.sh"); err != nil {
+	if err := Eligible(dataDir, "/etc/init.d/S99capsulad.sh"); err != nil {
 		t.Fatalf("expected eligible, got %v", err)
 	}
 	// mismatch hook
@@ -38,20 +38,20 @@ func TestEligibleManagedPID(t *testing.T) {
 		t.Fatal("expected ineligible for hook mismatch")
 	}
 	// mismatch data dir
-	if err := Eligible(t.TempDir(), "/etc/init.d/S99btctl.sh"); err == nil {
+	if err := Eligible(t.TempDir(), "/etc/init.d/S99capsulad.sh"); err == nil {
 		t.Fatal("expected ineligible for data dir mismatch")
 	}
 	// stale pid
 	if err := os.WriteFile(filepath.Join(runDir, "capsulad.pid"), []byte("9999\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Eligible(dataDir, "/etc/init.d/S99btctl.sh"); err == nil {
+	if err := Eligible(dataDir, "/etc/init.d/S99capsulad.sh"); err == nil {
 		t.Fatal("expected ineligible for stale pid")
 	}
 }
 
 func TestInitScriptForPlatform(t *testing.T) {
-	if InitScriptForPlatform("CAPSULA_MINI_ROCKCHIP_STOCK") != "/etc/init.d/S99btctl.sh" {
+	if InitScriptForPlatform("CAPSULA_MINI_ROCKCHIP_STOCK") != "/etc/init.d/S99capsulad.sh" {
 		t.Fatal("bad mapping")
 	}
 	if IsManagedPlatform("simulator") {

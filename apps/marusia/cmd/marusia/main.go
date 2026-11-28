@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/url"
 	"os"
 	"os/signal"
@@ -1163,17 +1162,7 @@ func (s *speaker) Play(ctx context.Context, url string) error {
 
 // --- ring -------------------------------------------------------------------
 
-var (
-	ringTeal   = capsulad.RGB{G: 128, B: 128}
-	ringBlue   = capsulad.RGB{G: 64, B: 255}
-	ringGreen  = capsulad.RGB{G: 220}
-	ringRed    = capsulad.RGB{R: 255}
-	ringPixels = 12
-)
-
-// ringView renders the visible turn indication. The framework requires a
-// visible, non-blank presentation refreshed at least every 2 s for capture, and
-// this renderer writes a frame at 25 Hz for the whole turn.
+// ringView publishes the selected assistant effect through the framework.
 type ringView struct {
 	pres    *capsulad.Presentation
 	capture *capsulad.Capture
@@ -1181,10 +1170,10 @@ type ringView struct {
 	mu    sync.Mutex
 	state turn.State
 
-	stop      chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
-	pixels    []capsulad.RGB
+	stop       chan struct{}
+	done       chan struct{}
+	closeOnce  sync.Once
+	lastEffect string
 }
 
 func (a *app) openRing(ctx context.Context) (*ringView, error) {
@@ -1192,23 +1181,21 @@ func (a *app) openRing(ctx context.Context) (*ringView, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ring unavailable: %w", err)
 	}
+	view := &ringView{
+		pres: pres,
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	if err := view.renderFrame(); err != nil {
+		_ = pres.Close()
+		return nil, fmt.Errorf("ring frame: %w", err)
+	}
 	capture, err := a.client.OpenCapture(ctx, ringResource, pres.ID(), capsulad.CaptureModeUnspecified)
 	if err != nil {
 		_ = pres.Close()
 		return nil, fmt.Errorf("ring capture: %w", err)
 	}
-	view := &ringView{
-		pres:    pres,
-		capture: capture,
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		pixels:  make([]capsulad.RGB, ringPixels),
-	}
-	if err := view.renderFrame(); err != nil {
-		capture.Close()
-		_ = pres.Close()
-		return nil, fmt.Errorf("ring frame: %w", err)
-	}
+	view.capture = capture
 	go view.render()
 	return view, nil
 }
@@ -1237,37 +1224,24 @@ func (v *ringView) render() {
 
 func (v *ringView) renderFrame() error {
 	v.mu.Lock()
-	state := v.state
-	v.mu.Unlock()
-	phase := float64(time.Now().UnixNano()%int64(time.Second)) / float64(time.Second)
-	for i := range v.pixels {
-		switch state {
-		case turn.StateListening:
-			pulse := 0.35 + 0.35*(1+math.Sin(2*phase))/2
-			v.pixels[i] = scaleRGB(ringTeal, pulse)
-		case turn.StateThinking:
-			head := int(phase*float64(ringPixels)) % ringPixels
-			brightness := 0.12
-			if i == head {
-				brightness = 0.9
-			}
-			v.pixels[i] = scaleRGB(ringBlue, brightness)
-		case turn.StateSpeaking:
-			head := int(phase*2*float64(ringPixels)) % ringPixels
-			brightness := 0.2
-			if i == head || (i+1)%ringPixels == head {
-				brightness = 1.0
-			}
-			v.pixels[i] = scaleRGB(ringGreen, brightness)
-		case turn.StateError:
-			brightness := 0.1
-			if phase < 0.5 {
-				brightness = 1.0
-			}
-			v.pixels[i] = scaleRGB(ringRed, brightness)
-		}
+	defer v.mu.Unlock()
+	effect := "system.ring.assistant.listening"
+	switch v.state {
+	case turn.StateThinking:
+		effect = "system.ring.assistant.thinking"
+	case turn.StateSpeaking:
+		effect = "system.ring.assistant.speaking"
+	case turn.StateError:
+		effect = "system.ring.assistant.error"
 	}
-	return v.pres.Ring(v.pixels)
+	if effect == v.lastEffect {
+		return nil
+	}
+	if err := v.pres.Effect(effect, nil); err != nil {
+		return err
+	}
+	v.lastEffect = effect
+	return nil
 }
 
 func (v *ringView) Close() {
@@ -1278,23 +1252,6 @@ func (v *ringView) Close() {
 		_ = v.pres.Blank()
 		_ = v.pres.Close()
 	})
-}
-
-func scaleRGB(color capsulad.RGB, brightness float64) capsulad.RGB {
-	clamp := func(v float64) uint8 {
-		if v < 0 {
-			v = 0
-		}
-		if v > 255 {
-			v = 255
-		}
-		return uint8(v)
-	}
-	return capsulad.RGB{
-		R: clamp(float64(color.R) * brightness),
-		G: clamp(float64(color.G) * brightness),
-		B: clamp(float64(color.B) * brightness),
-	}
 }
 
 // --- small helpers ----------------------------------------------------------

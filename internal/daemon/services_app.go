@@ -262,7 +262,7 @@ func (s *applicationService) InstallApplication(stream frameworkv1.ApplicationSe
 	commit := &installCommit{}
 	done := make(chan installOutcome, 1)
 	go func() {
-		install, err := s.d.installPackageStream(ctx, src, commit)
+		install, err := s.d.installPackageStream(ctx, src, commit, "", "")
 		done <- installOutcome{install: install, err: err}
 	}()
 	idle := s.d.installIdleBudget

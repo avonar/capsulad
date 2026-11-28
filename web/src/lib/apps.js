@@ -178,6 +178,22 @@ export async function installPackageFromURL(url, { signal } = {}) {
   return installResult(body)
 }
 
+export async function officialApps({ signal } = {}) {
+  const resp = await fetch('/api/apps/catalog', { credentials: 'same-origin', headers: { Accept: 'application/json' }, signal })
+  if (!resp.ok) throw new Error(await readError(resp))
+  return resp.json()
+}
+
+export async function installOfficialApp(id, version, token, { signal } = {}) {
+  const resp = await fetch('/api/apps/catalog', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Capsulad-CSRF': session.csrf },
+    body: JSON.stringify({ id, version, token }), signal
+  })
+  if (!resp.ok) throw new Error(await readError(resp))
+  return installResult(await resp.json())
+}
+
 /**
  * The applications filesystem capacity for the install dialog. `available`
  * false means the platform cannot stat it; the byte fields are then zero.

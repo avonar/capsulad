@@ -26,8 +26,8 @@ of this page documents the protocol and implementation for maintainers.
 - **Select it:** open **Settings → Voice assistant** and choose Cadence Client.
   Selection starts the app. Choosing another assistant, or **none**, leaves it
   stopped.
-- **Controls:** a wake word or talk-key press starts a turn. The ring shows teal
-  while listening, a blue chase while thinking and a green chase while speaking.
+- **Controls:** a wake word or talk-key press starts a turn. The ring normally
+  shows teal while listening, a blue chase while thinking and green while speaking.
   Press the circle/play-pause key to dismiss the running turn or announcement;
   the process stays ready.
 - **Announcements:** the server may speak an announcement outside a turn (a task
@@ -195,7 +195,7 @@ RFC 6455 client (`capsulad/sdk/websocket`) frames the link. The app links no
 | | Behavior |
 |---|---|
 | **Trigger** | `AssistantActivation` with `ACTIVATION_WAKEWORD` → `TRIGGER_WAKE` (the matched model id is sent as `wake.engine`); `ACTIVATION_TOUCH` → `TRIGGER_BUTTON`; `ACTIVATION_API` refused with an actionable log (an automation trigger is not a physical owner signal). Up to 8 activations queue, expired ones drop, and one turn runs at a time. |
-| **Feedback** | The ring presentation is opened, its **first frame is written, then the routing capture is acquired** — the content and the selection the daemon's indication check requires before any microphone opens. Listening is teal, brightness from the real captured RMS over −50…−10 dBFS (fast attack, slow release; a dark ring is never shown); the level only modulates the listening phase, so a still-open microphone cannot repaint thinking/speaking. Thinking is a blue chase, speaking a green chase. A local failure (codec, encode, uplink, unsupported capture) holds a red ring for 300 ms; mute and a lost indication deliberately leave the framework's own state alone. |
+| **Feedback** | The ring presentation is opened, its **first effect is written, then the routing capture is acquired** — the content and the selection the daemon's indication check requires before any microphone opens. Framework-generated listening is teal, brightness from the real captured RMS over −50…−10 dBFS (fast attack, slow release; a dark ring is never shown); an available Fat stock listening asset replaces that level feedback. A still-open microphone cannot repaint thinking/speaking. Thinking is a blue chase, speaking green. A local failure (codec, encode, uplink, unsupported capture) holds a red ring for 300 ms; mute and a lost indication deliberately leave the framework's own state alone. |
 | **Ownership** | One turn owns one Cadence session at a time, one microphone capture, one conversation (so other playback ducks), one encoder, and a bounded reply-stream writer per server stream. |
 | **Interruption** | A newer activation cancels the running turn (`superseded`). A hold-to-talk release ends input, then streams `hold_release_tail_ms` of paced digital silence so the recognizer closes the utterance. A mute, indication watchdog, capture close, link loss, listen cap (30 s) or no-speech window (8 s) cancels the turn. |
 | **Dismissal** | The manifest `dismiss` action (the circle/play-pause key) sends `SessionCancel{dismissed}`, aborts reply audio, releases microphone and ring, and drops queued activations. |

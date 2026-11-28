@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,83 @@ type sample struct {
 
 func (d *Daemon) sampleDir() string {
 	return filepath.Join(d.cfg.DataDir, "wakeword", "samples")
+}
+
+// saveFalseDetection publishes only a confirmed, complete detector window.
+func (d *Daemon) saveFalseDetection(id string) error {
+	return d.wake.SaveFalseDetection(id, func(hit wakeword.Detection, pcm []int16) error {
+		if err := d.requireFreeSpace("saving a false detection"); err != nil {
+			return err
+		}
+		tap := d.captureTap()
+		if tap == "" {
+			return fmt.Errorf("processed capture tap is unavailable")
+		}
+		if err := os.MkdirAll(d.sampleDir(), 0o755); err != nil {
+			return err
+		}
+		name := "false_" + hex.EncodeToString([]byte(hit.ModelID)) + "_" + hit.ID + "_background"
+		path := filepath.Join(d.sampleDir(), name+".wav")
+		prov := audio.CaptureProvenance{ProcessingTap: tap, SourceEndpoint: audio.CaptureEndpoint, RateHz: sampleRate, Channels: 1}
+		sidecar := audio.CaptureProvenancePath(path)
+		published := false
+		defer func() {
+			if !published {
+				_ = os.Remove(path + ".tmp")
+				_ = os.Remove(sidecar + ".tmp")
+				_ = os.Remove(path)
+				_ = os.Remove(sidecar)
+			}
+		}()
+		if err := audio.WriteCaptureProvenance(path, prov); err != nil {
+			return err
+		}
+		if err := syncWakewordPath(sidecar); err != nil {
+			return err
+		}
+		// Make the declaration durable before publishing processed audio.
+		if err := syncWakewordPath(d.sampleDir()); err != nil {
+			return err
+		}
+		if err := writeWAV(path, pcm); err != nil {
+			return err
+		}
+		if err := syncWakewordPath(path); err != nil {
+			return err
+		}
+		if err := syncWakewordPath(d.sampleDir()); err != nil {
+			return err
+		}
+		published = true
+		return nil
+	})
+}
+
+func syncWakewordPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func falseSampleModel(id string) string {
+	if !strings.HasPrefix(id, "false_") {
+		return ""
+	}
+	parts := strings.SplitN(id, "_", 3)
+	if len(parts) != 3 {
+		return ""
+	}
+	b, err := hex.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // recordingLabel maps a request label to the class stored on disk and whether
@@ -202,7 +280,7 @@ func writeWAV(path string, pcm []int16) error {
 	copy(header[36:], "data")
 	binary.LittleEndian.PutUint32(header[40:], uint32(len(data)))
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(header[:], data...), 0o644); err != nil {
+	if err := os.WriteFile(tmp, append(header[:], data...), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -429,6 +507,10 @@ func (d *Daemon) loadSelection(sel trainSelection) (wakeword.Enrollment, selecti
 			label, ok := labels[id]
 			if !ok {
 				return badSelection("sample %q is not on this device; reload the page and select the takes again", id)
+			}
+			model := falseSampleModel(id)
+			if model != "" && (role != "false-activation" || sel.ModelID == "" || model != sel.ModelID) {
+				return badSelection("false detection sample %q belongs to another model", id)
 			}
 			if label != want {
 				return badSelection("sample %q is a %s take, but was selected as %s", id, label, role)

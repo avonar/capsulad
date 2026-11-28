@@ -119,6 +119,32 @@ feedback.
   that ends with no recognised text and no command is reported as a no-answer with the terminal
   error indication, never as a completed turn; a turn whose session the service rejects says so,
   drops the credential and re-resolves it from the app's own settings before the next turn.
+  An assistant may execute speaker volume commands only during its framework-granted live
+  conversation; mute sets the durable master to zero and unmute restores the preceding nonzero
+  level only if no intervening volume write superseded it. At volume zero the normal microphone
+  audio admission gate still applies, so a spoken unmute cannot bypass that gate; use a physical
+  volume control or the administrator UI to restore sound. Assistant Bluetooth pairing is not
+  exposed: the administrator's discoverability and incoming-connection preferences remain in force.
+  The assistants present named framework ring states through the normal ring
+  capture. Listening remains visibly lit at zero level; where supported its
+  brightness follows measured input. Thinking and reply use blue and green,
+  and failure uses red. The Fat stock profile optionally loads installed
+  `ready.json` and `listening.json` without distributing them; the latter
+  replaces level feedback with its recorded colors only when every ring frame
+  is visible. Missing or invalid assets use the framework-generated fallback.
+  Asset sampling follows the normal output writer, and capture loss, dismissal,
+  cancellation and terminal completion release the presentation to the chosen
+  baseline. This is software behavior, not optical parity evidence.
+  OpenCapsula keeps a touch hold-to-talk turn open through ordinary pauses and
+  ends it on the matching release (or its safety limit); release without speech
+  produces the error indication. Its volume commands use the live
+  conversation-scoped framework control, not administrator credentials. Media
+  commands address a playing or paused standard player before Bluetooth.
+  OpenCapsula's remote surface commands stage bounded overrides until the
+  conversation releases its indication. New captures for listening and alerts
+  take priority. The existing dismiss interaction stops an idle override; it
+  does not also summon the assistant. Expiry, reset or link loss release the
+  capture and restore normal routing without changing the configured baseline.
 - **Wakewords and app binding.** A wake word can be bound to a specific app. Saying a bound word
   starts that app's turn and, if the app is not ready, the activation is dropped with an explicit
   reason and a log entry — the device does not reroute the turn to the selected assistant or to
@@ -136,6 +162,11 @@ feedback.
   eight wake words can be installed: training a ninth is refused before the fit starts with an
   actionable message, so the operator deletes a word first. Deleting a word never deletes the
   recordings, which are shared training data.
+  A recent real detection may be marked false in authenticated Settings: explicit confirmation
+  saves its complete bounded processed detector context locally for that word, possibly including
+  private speech. Incomplete or expired context is refused; manual activations are never samples.
+  The saved take is offered on that word's next explicit retraining, where it can be excluded, and
+  can be deleted in Settings. This action starts no capture or training and changes no presentation.
 - **Panel keys and gestures.** Microphone mute (north), volume up (east), circle/play-pause (south),
   volume down (west), neutral centre. The panel is one `gpio-keys` node advertising `EV_SYN|EV_KEY`
   only (`EV=3`, no `EV_ABS`), so no coordinate ever exists and every gesture is inferred from
@@ -296,6 +327,14 @@ feedback.
   when any `pairedDevices` row reports `connected === true`; its tooltip and `aria-label` read
   `Connected: <names>`, and the chip disappears when no device is connected. That chip is
   snapshot state, not a Bluetooth-policy cache.
+- **Web UI core update.** Settings checks the official release channel against
+  the managed daemon's board and running version. Installing requires explicit
+  confirmation of the offered version. Download and deployment continue across
+  the normal disconnect; acceptance is not success. Durable status reports
+  downloading, deploying, health-checked success, or failure/interruption so
+  the administrator can inspect the update log and any retained recovery files.
+  Unsupported or unmanaged installations and boards without an offer report an
+  actionable error instead of accepting an update.
 - **Web UI appearance and language.** The appearance switch beside **Sign out** offers Light, Dark,
   and System. The choice is saved in the browser, not on the speaker. System is the default and
   follows the OS appearance live; Light and Dark stay fixed. A language switch beside it offers
