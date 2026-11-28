@@ -109,9 +109,10 @@ feedback.
   does not enqueue a duplicate alert for an already-ringing source; disabling or deleting an alarm
   dismisses its sounding alert. A physical dismissal clears sounding alerts; the service can dismiss
   one alert by ID.
-- **Assistant.** Physical talk keys are manual/touch activations, including when hands-free detection
-  is disabled. The Mini talk key is circle/play-pause (south); the unmarked centre is neutral and
-  never activates the assistant. A short talk-key press does not summon — it toggles current media.
+- **Assistant.** A framework-owned Mini circle/play-pause (south) hold activates the selected
+  assistant after 700 ms, even when hands-free detection is disabled. In hold-to-summon,
+  release leaves that turn open; in hold-to-talk it ends that turn's input. The unmarked
+  centre is neutral and never activates the assistant. A short circle press toggles current media.
   In hold-to-talk mode a short primary-panel tap does not start an unpaired microphone turn either.
   The per-turn rule travels on the touch activation (`hold_to_talk`), so an assistant never reads
   administrator-only device settings, and a release is correlated with the activation and assistant

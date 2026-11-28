@@ -482,6 +482,21 @@ func TestDumbAssistantPhysicalMuteCancels(t *testing.T) {
 	})
 }
 
+func TestDumbAssistantCircleHoldSummonsWithWakewordDisabled(t *testing.T) {
+	d, appID := startDumbAssistant(t)
+	if err := d.writeUserSettings([]string{"wakeword_enabled", "touch_hold_mode"}, func(v *settings.UserSettings) {
+		v.WakewordEnabled = false
+		v.TouchHoldMode = settings.HoldSummon
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.simTouchSignal(backend.InputEvent{Key: &backend.KeyEvent{Key: "play_pause", Pressed: true}})
+	defer d.simTouchSignal(backend.InputEvent{Key: &backend.KeyEvent{Key: "play_pause", Pressed: false}})
+	waitFor(t, 3*time.Second, "physical circle hold opens listening before release", func() bool {
+		return inputOpen(d, appID) && ringShowsTeal(d, 1)
+	})
+}
+
 // TestDumbAssistantTalkReleaseEndsTurn proves a hold-to-talk turn ends on the
 // framework release event, not on a silence window. It uses the real talk key,
 // which the framework labels as a touch-origin activation, so the app must

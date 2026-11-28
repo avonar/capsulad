@@ -371,10 +371,6 @@ func (d *Daemon) touchState() (captureID, appID string, mode routing.TouchMode) 
 	return sel.SelectedCaptureID, sel.SelectedAppID, sel.TouchMode
 }
 
-func (d *Daemon) triggerWakeword(origin, modelID string) {
-	d.wake.Trigger(origin, modelID)
-}
-
 func (d *Daemon) assistantAppID() string {
 	sel := d.router.Current("role.voice_assistant")
 	if sel.SelectedAppID != "" {

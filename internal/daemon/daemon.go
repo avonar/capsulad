@@ -688,6 +688,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,
 		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
+		Activation:             func(origin string) { d.wake.Trigger(origin, "") },
 		Release:                d.sendTouchRelease,
 		HoldToTalk:             func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:           d.dismissFrameworkAlerts,

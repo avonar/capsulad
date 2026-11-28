@@ -170,6 +170,8 @@ Behaviour an assistant must implement:
   logged and dropped with an explicit reason; the framework never reroutes it to the selected
   assistant or to another word. Unbound words and manual keys target the selected assistant; an API
   activation of a bound word is delivered to that same app, exactly like a detection.
+- Manual key activations are delivered even when hands-free detection is disabled, but not when
+  the microphone is muted.
 - Use `origin` — never `matched_model_id` — as keyword evidence. Only `ACTIVATION_WAKEWORD` means
   a word was heard; a manual (touch/key) activation is `ACTIVATION_TOUCH` with an **empty**
   `matched_model_id`, so an app that treats any non-empty model id as a keyword claims to have heard

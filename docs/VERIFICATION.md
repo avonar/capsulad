@@ -296,9 +296,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   media, temporary output ownership, and opt-in announcement reply correlation and revocation.
   The native application dependency check excludes a separate HTTP, TLS or gRPC stack. A live
   OpenCapsule session and acoustic wakeword false-alarm rates remain unverified.
-- `TestDumbAssistantTalkReleaseEndsTurn` timed out waiting for ring capture in the changed tree
-  and at the same assertion on pristine `ee373d9` with the matching macOS host runtime. This
-  pre-existing host failure does not establish either success or regression for the hold gesture.
+- Recent Rockchip logs showed the circle hold threshold being reached without a manual
+  activation. The daemon's input manager had no activation handler. After reconnecting it,
+  simulator integration tests with `-race` passed: a circle hold with hands-free detection
+  off opened the selected assistant's microphone and rendered the listening ring before
+  release. Hold-to-talk release, short-tap suppression, and dismissal tests also passed.
+  The fixed daemon has not been deployed to the speaker.
 - The native SDK's transport, HTTP, remote gRPC, stream, UDP, listener, mDNS and primitive paths
   are covered on the host, including TLS verification against an embedded test CA and loopback
   sockets. Device DNS, trust-store contents and LAN reachability are unverified.
