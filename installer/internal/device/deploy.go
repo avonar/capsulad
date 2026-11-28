@@ -18,15 +18,16 @@ const DeployTimeout = 180 * time.Second
 
 // DeployPlan holds the exact remote paths one deployment uses.
 type DeployPlan struct {
-	RemoteDir  string
-	ScriptPath string
-	LogPath    string
-	CLIPath    string
-	BundlePath string
-	DataDir    string
-	Platform   Platform
-	Timeout    time.Duration
-	Jingle     bool
+	RemoteDir       string
+	ScriptPath      string
+	LogPath         string
+	CLIPath         string
+	BundlePath      string
+	DataDir         string
+	Platform        Platform
+	Timeout         time.Duration
+	Jingle          bool
+	MigrateCapsdemo bool
 }
 
 // NewDeployPlan fills the conventional layout.
@@ -62,9 +63,13 @@ func DeployScript(p DeployPlan) string {
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# Written by capsulad-installer. Detached because the daemon owns Wi-Fi.\n")
 	b.WriteString("umask 022\n")
-	fmt.Fprintf(&b, "%s -data-dir %s deploy %s -platform %s -staging /run -timeout %ds > %s 2>&1\n",
+	migrate := ""
+	if p.MigrateCapsdemo {
+		migrate = " -migrate-capsdemo"
+	}
+	fmt.Fprintf(&b, "%s -data-dir %s deploy %s -platform %s -staging /run -timeout %ds%s > %s 2>&1\n",
 		ShellQuote(p.CLIPath), ShellQuote(p.DataDir), ShellQuote(p.BundlePath),
-		ShellQuote(string(p.Platform)), int(timeout.Seconds()), ShellQuote(p.LogPath))
+		ShellQuote(string(p.Platform)), int(timeout.Seconds()), migrate, ShellQuote(p.LogPath))
 	fmt.Fprintf(&b, "echo exit=$? >> %s\n", ShellQuote(p.LogPath))
 	return b.String()
 }

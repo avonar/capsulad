@@ -218,6 +218,17 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   deployed with `capsulad-cli deploy`. The unit's trimmed stock BusyBox has no `id`/`whoami`;
   the staging root check therefore reads the effective uid from `/proc/self/status` and was
   exercised under an Alpine 3.24 BusyBox 1.37 container with `id` removed from `PATH`.
+- Installer host tests cover a package rejection reported through stock ADB's merged stdout
+  and confirm the reason reaches the log and wraps in the completion summary. A read-only check
+  on Rockchip Mini found OpenCapsula 0.1.0 running as the selected assistant with a verified
+  0.2.0 archive already staged; replacement was not attempted.
+- A read-only network ADB backup on a stock Rockchip Mini with BusyBox 1.35
+  produced a validated 345-entry archive over the raw PTY fallback. BusyBox
+  reported two nonfatal socket warnings; keeping diagnostics off the tar stream
+  prevented header corruption. No deployment was attempted in this check.
+- `make installer-artifacts PLATFORM=rockchip-stock` on macOS finished the GNU core
+  build and Docker accepted the AirPlay build platform. The bounded check stopped
+  during AirPlay's dependency download; final offline artifact staging was not verified.
 - A browser run against a simulator daemon verified the EN/RU language switch, locale-sensitive
   dates and numbers, and the Access page's certificate and CA download controls. The CDP harness
   cancels browser downloads, so the download endpoint, filename header and button were verified
@@ -284,7 +295,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   (HTTP 400). Successful catalog install and version/digest/health rejection paths use controlled
   host fixtures, not a GitHub update applied to a speaker.
 - Stock installer and bundle fixtures exercised the paired `S99capsulad.sh` service and
-  `S99sysmon.sh` dispatcher, the vendor `S99btctl.sh` left in place, and refusal of legacy layouts.
+  `S99sysmon.sh` dispatcher and confirmed that standard stock deployment leaves the vendor
+  `S99btctl.sh` in place. Rockchip Mini migration fixtures covered moving persistent state,
+  restoring the stock Bluetooth hook, preserving feeder-path access during cutover and rollback,
+  and restarting the old layout when the new service is rejected. The installer flow fixture
+  checked credential lookup before and after the move and refused an unreviewed legacy layout.
+  The migration has not been exercised on a speaker; watchdog timing and cold boot remain open.
   Extraction of the SHA-256-pinned Capsule-14 44.90 OTA confirmed the pre-overlay boot list and
   vendor script order. This is host and image evidence, not a new cold-boot or watchdog test.
 - The same stock image yielded the optional assistant ring tables. All 100 mapped `listening.json`

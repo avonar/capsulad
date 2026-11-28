@@ -182,8 +182,10 @@ type Wifi struct {
 // Deploy describes the boot service, bundle limits and free-space floors used
 // by capsulad-cli deploy.
 type Deploy struct {
-	InitScript   string
-	BootHookName string
+	InitScript    string
+	BootHookName  string
+	LegacyDataDir string
+	StockInitDir  string
 
 	StagingReserveBytes uint64
 	DataReserveBytes    uint64
@@ -338,6 +340,8 @@ var RK3308Rev4Stock = Profile{
 	Deploy: Deploy{
 		InitScript:          "/etc/init.d/S99capsulad.sh",
 		BootHookName:        "S99capsulad.sh",
+		LegacyDataDir:       "/data/capsdemo",
+		StockInitDir:        "/rom/etc/init.d",
 		StagingReserveBytes: 26 << 20,
 		DataReserveBytes:    8 << 20,
 		ExtractionRatio:     2,

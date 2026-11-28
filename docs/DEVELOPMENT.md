@@ -88,6 +88,24 @@ AirPlay is still built by its own pinned container recipe inside `make apps`.
 assets and `release.json`/`apps.json`. Platform and boot-hook selection lives in that
 script, not in Make.
 
+### Local builds for the installer
+
+```sh
+make installer-artifacts PLATFORM=rockchip-stock
+```
+
+Use `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`.
+The target derives the libc from the speaker platform (`musl` for Alpine, `gnu`
+for stock) and takes `PROFILE=release` (default) or `PROFILE=debug`. It requires
+Docker with `linux/arm64` support for the core and app builds, including AirPlay,
+and host Go for the installer and staging tools. On success it stages both
+manifests and their archives in a fresh directory under `build/installer-artifacts/`
+and prints the host installer command with `-artifacts`. It does not contact or
+modify a speaker. Run `make web` first if you changed Web UI sources and need to
+refresh the embedded assets.
+
+### Other targets and CI
+
 The older granular targets (`native`, `interpreter`, `deploy-bundle`, the individual app
 targets and the `sdk` targets) remain available as development and implementation helpers.
 They are not part of the release interface and are not used by CI.
@@ -548,9 +566,14 @@ The steps, in order:
 
 A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or a boot service
 is rejected as having no actionable payload. A stock boot payload requires both
-stock boot files; old bundle shapes are refused. Legacy `/data/capsdemo` and
-`/data/local/capsulad` installations require the manual recovery procedure in
-the [installer guide](../installer/README.md#cleanup-is-retire-only).
+stock boot files; old bundle shapes are refused. For a reviewed Rockchip Mini
+with a legacy `/data/capsdemo` installation, the installer passes
+`deploy -migrate-capsdemo` to the current device CLI. For manual deployment,
+first take an off-device backup and run the new CLI from staging, with
+`-data-dir /data/capsulad`, the canonical stock core bundle (no app archives),
+and `deploy -platform rockchip-stock -migrate-capsdemo`. The old and new roots
+are never merged. See the [installer guide](../installer/README.md#upgrading-datacapsdemo-on-rockchip-mini)
+for the watchdog handover, rollback and unsupported layouts.
 
 ### CLI-free bundles
 

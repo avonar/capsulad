@@ -45,6 +45,13 @@ cd installer
 go build -o ../build/installer/host/capsulad-installer .
 ```
 
+To update a speaker from your checkout rather than GitHub Releases, run
+`make installer-artifacts PLATFORM=rockchip-stock` from the repository root
+(substitute your [platform](../docs/DEVELOPMENT.md#local-builds-for-the-installer)).
+Then run the printed installer command. The target builds and stages the core
+and all ten optional apps locally; it does not connect to the speaker. Select
+the apps you want to update on the installer's Apps screen.
+
 ### Flags
 
 | Flag | Meaning |
@@ -115,6 +122,9 @@ core `release.json` for compatibility with older combined releases.
      described by a `.manifest.json` beside it. The remote command emits a
      success marker on stderr only after `tar` exits; the installer requires that
      marker as well as gzip/tar validation.
+     Stock ADB may merge stderr into the binary stream. The backup command keeps
+     tar diagnostics out of the archive, including BusyBox warnings for live Unix
+     sockets, which tar cannot back up. A failed tar does not emit the success marker.
    * Alpine: no vendor backup exists. The installer checks `df -Pk` on the data
      filesystem against the bundle, the apps the release carries and a 64 MiB
      reserve.
@@ -167,7 +177,10 @@ core `release.json` for compatibility with older combined releases.
     Radio, Simon Says, Soundboard. Hardware Test is deliberately absent. Each
     selected archive is pushed and installed in order, and its ID is verified in
     `app list`. A missing artifact is reported as a failed app, never silently
-    omitted.
+    omitted. The logs and summary show the device's reason when an install
+    fails, including on stock ADB. An app that is already running must be
+    stopped before it can be replaced. If it is the selected assistant, deselect
+    it first so it does not restart automatically.
 12. **Marusia** — on stock, an existing `/data/voice-agent/session.json` with
     `session` and `secret` is migrated into app settings; the vendor file is
     left in place. Otherwise (and on all Alpine installs) a hidden, optional VK
@@ -255,21 +268,36 @@ deployment still leaves the device-side script running, as described above.
 
 ## Cleanup is retire-only
 
-Stock installations retain the vendor Bluetooth hook unchanged. The pre-listed
+Standard stock deployments leave the vendor Bluetooth hook unchanged. The pre-listed
 `S99sysmon.sh` dispatches to `/etc/init.d/S99capsulad.sh`; the exact original
 supervisor is saved under `/data/capsulad/vendor-init/`. Run
 `/etc/init.d/S99capsulad.sh disable` to hand control back, or use `enable` to
 resume. Alpine instead uses its OpenRC service.
 
-Automatic upgrade from `/data/capsdemo` or `/data/local/capsulad` is refused:
-the old watchdog feeder monitors its original path. Do not rename or delete
-either directory while the old software is active. Back up `/data` and the
-original init scripts off-device, use the old service's `disable` command,
-and restore the exact original `/etc/init.d/S99btctl.sh` and `S99sysmon.sh`
-from the device backup (or verified lower image). Confirm the stock assistant
-boots and the old feeder has exited before moving the backed-up legacy tree
-off the device; preserve it for manual state recovery. If an original script
-is unavailable, do not proceed or substitute a guessed script.
+### Upgrading `/data/capsdemo` on Rockchip Mini
+
+Use an installer and core bundle from a build that supports migration. The
+installer backs up the old data tree and boot files off-device before showing
+the review. Confirm **Install capsulad** to move the existing tree to
+`/data/capsulad`, restore the exact stock `S99btctl.sh` from `/rom`, and install
+`S99sysmon.sh` and `S99capsulad.sh`. Existing applications, settings, credentials
+and assets move with the tree; selecting a new password still changes it.
+ADB may disconnect during the detached operation. Wait for the result; do not
+reboot the speaker or start another deploy while it runs.
+
+If the new service fails, the deployer stops it and restores the old root,
+binaries, runtime and boot hooks before starting the old service. If stopping
+or restoring the service cannot be confirmed, the deployer reports the uncertain
+state and keeps its recovery staging. Keep the off-device backup even after
+success. This is not a power-loss recovery mechanism.
+
+The migration refuses conflicting roots, disabled legacy installs, unknown
+hooks, and installs under `/data/local/capsulad`. For those, back up `/data` and
+the original init scripts off-device, use the legacy service's `disable`
+command, and restore the exact original `S99btctl.sh` and `S99sysmon.sh` from a
+trusted backup or the lower image. Verify the stock assistant is running and
+the legacy feeder has exited before moving the backed-up legacy tree off the
+device. Never substitute a guessed vendor script.
 
 ## Release channels
 

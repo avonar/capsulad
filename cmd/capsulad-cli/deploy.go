@@ -240,6 +240,7 @@ type deployment struct {
 	dispatcherSrc string
 	dispatcher    *activation
 	freshService  bool
+	legacy        *legacyMigration
 
 	packages    []*artifact.Package
 	libFiles    int
@@ -282,6 +283,7 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	dryRun := fs.Bool("dry-run", false, "print the plan without changing installed state")
 	stagingDir := fs.String("staging", "", "staging parent directory (default: the operating system temporary directory)")
 	timeout := fs.Duration("timeout", 45*time.Second, "time to wait for a healthy daemon after restart")
+	migrate := fs.Bool("migrate-capsdemo", false, "migrate a Rockchip Mini's reviewed /data/capsdemo and S99btctl.sh installation")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -339,7 +341,20 @@ Flags:
 	if err := guardLiveBoard(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun); err != nil {
 		return err
 	}
-	if *platformName != "amlogic-alpine" && (resolvedDataDir == "/data/capsulad" || resolvedDataDir == "/data/capsdemo" || resolvedDataDir == "/data/local/capsulad") {
+	var legacy *legacyMigration
+	if *migrate {
+		if deployProfile.LegacyDataDir == "" || resolvedDataDir != "/data/capsulad" ||
+			filepath.Clean(*initScript) != defaultInitScript || *restartMode == "never" {
+			return fmt.Errorf("-migrate-capsdemo requires the Rockchip Mini stock service, /data/capsulad, and a live restart")
+		}
+		if err := refuseLegacyRoots("/data/local/capsulad"); err != nil {
+			return err
+		}
+		legacy, err = inspectLegacyMigration(deployProfile.LegacyDataDir, resolvedDataDir, *initScript, deployProfile.StockInitDir)
+		if err != nil {
+			return err
+		}
+	} else if *platformName != "amlogic-alpine" && isCanonicalDataDir(resolvedDataDir) {
 		if err := refuseLegacyRoots("/data/capsdemo", "/data/local/capsulad"); err != nil {
 			return err
 		}
@@ -355,6 +370,7 @@ Flags:
 		dryRun:     *dryRun,
 		timeout:    *timeout,
 	}
+	d.legacy = legacy
 	// Staging lives outside the data directory. An archive has to be unpacked
 	// to be inspected, the replaced daemon is backed up compressed beside it,
 	// and neither may compete for space with the installed daemon.
@@ -422,7 +438,7 @@ Flags:
 func refuseLegacyRoots(paths ...string) error {
 	for _, legacy := range paths {
 		if _, err := os.Lstat(legacy); err == nil {
-			return fmt.Errorf("legacy data root %s exists; automatic cutover is refused: back up its contents and restore the original vendor boot scripts before manual recovery", legacy)
+			return fmt.Errorf("legacy data root %s exists; use the installer or follow the documented legacy migration and recovery instructions", legacy)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("inspect legacy root %s: %w", legacy, err)
 		}
@@ -513,6 +529,9 @@ func (d *deployment) prepare() error {
 		return fmt.Errorf("stock deployment requires both boot/S99capsulad.sh and boot/S99sysmon.sh; legacy bundles are not supported")
 	}
 
+	if d.legacy != nil && (d.daemonSrc == "" || d.bootSrc == "" || d.dispatcherSrc == "" || len(d.packages) != 0) {
+		return fmt.Errorf("legacy migration requires a stock core bundle with the daemon and both boot files; install app archives separately after migration")
+	}
 	switch d.restart {
 	case "always":
 		d.needRestart = true
@@ -967,6 +986,9 @@ func (d *deployment) printPlan(w io.Writer) {
 	}
 	fmt.Fprintf(w, "bundle: %s (%s)\n", d.bundlePath, kind)
 	fmt.Fprintf(w, "data dir: %s\n", d.dataDir)
+	if d.legacy != nil {
+		fmt.Fprintf(w, "migration: %s -> %s; restore the stock %s\n", d.legacy.root, d.dataDir, d.legacy.hook)
+	}
 	fmt.Fprintf(w, "staging: %s\n", d.staging)
 	for _, pkg := range d.packages {
 		action := "install"
@@ -995,7 +1017,11 @@ func (d *deployment) printPlan(w io.Writer) {
 		}
 	}
 	if d.needRestart {
-		fmt.Fprintf(w, "schedule: %s stop, install, %s restart\n", d.initScript, d.initScript)
+		if d.legacy != nil {
+			fmt.Fprintf(w, "schedule: %s stop, migrate, %s start\n", d.legacy.hook, d.initScript)
+		} else {
+			fmt.Fprintf(w, "schedule: %s stop, install, %s restart\n", d.initScript, d.initScript)
+		}
 		fmt.Fprintf(w, "health: %s -health -socket %s (up to %s)\n", d.daemonPath(), d.socket, d.timeout)
 	} else if d.restart == "never" {
 		fmt.Fprintln(w, "restart: skipped (-restart never)")
@@ -1017,14 +1043,14 @@ func (d *deployment) apply() error {
 	if err := d.checkDataSpace(); err != nil {
 		return err
 	}
-	if d.preAccept != nil && d.libSrc != "" {
+	if (d.preAccept != nil || d.legacy != nil) && d.libSrc != "" {
 		var err error
-		d.runtimeBackup, err = backupUpdateRuntime(d.dataDir, d.staging)
+		d.runtimeBackup, err = backupUpdateRuntime(d.previousDataDir(), d.staging)
 		if err != nil {
 			return fmt.Errorf("prepare runtime rollback before stopping daemon: %w", err)
 		}
 	}
-	if d.needRestart && d.dispatcherSrc != "" {
+	if d.needRestart && d.dispatcherSrc != "" && d.legacy == nil {
 		backup := filepath.Join(d.dataDir, "vendor-init", "S99sysmon.sh")
 		candidate := backup
 		info, err := os.Lstat(candidate)
@@ -1055,8 +1081,9 @@ func (d *deployment) apply() error {
 			return err
 		}
 	}
-	if d.needRestart && !d.freshService {
-		if err := stopViaBootService(d.initScript, d.dataDir); err != nil {
+	if d.needRestart && (!d.freshService || d.legacy != nil) {
+		stopHook, stopData := d.previousBootService()
+		if err := stopViaBootService(stopHook, stopData); err != nil {
 			return err
 		}
 		// The hook blocks until the process is gone, but verify it: installing
@@ -1064,14 +1091,18 @@ func (d *deployment) apply() error {
 		// Nothing has been changed yet, so no rollback is needed — but the
 		// daemon may well be stopped now, and the device must not be left
 		// without one.
-		if err := waitDaemonStoppedFn(d.socket, filepath.Join(d.dataDir, "run", daemonPIDName), 2*time.Second); err != nil {
-			if rerr := restartViaBootService(d.initScript, d.dataDir); rerr != nil {
+		stopSocket := d.socket
+		if d.legacy != nil {
+			stopSocket = resolveSocket(stopData, "")
+		}
+		if err := waitDaemonStoppedFn(stopSocket, filepath.Join(stopData, "run", daemonPIDName), 2*time.Second); err != nil {
+			if rerr := restartViaBootService(stopHook, stopData); rerr != nil {
 				return fmt.Errorf("%w; the deployment changed nothing and restarting the previous stack also failed: %v", err, rerr)
 			}
 			return fmt.Errorf("%w; the deployment changed nothing and the previous stack was restarted", err)
 		}
 		d.stopped = true
-		fmt.Printf("stopped the daemon through %s stop\n", d.initScript)
+		fmt.Printf("stopped the daemon through %s stop\n", stopHook)
 	} else if d.freshService {
 		d.stopped = true // rollback must restore both newly installed hooks
 	} else if err := d.stopReplacedApps(); err != nil {
@@ -1092,6 +1123,18 @@ func (d *deployment) apply() error {
 			return fmt.Errorf("%w; restoring the replaced files failed: %s", cause, strings.Join(problems, "; "))
 		}
 		return cause
+	}
+	if m := d.legacy; m != nil {
+		var err error
+		m.moved, err = moveMigrationRoot(m.root, d.dataDir)
+		if err != nil {
+			if m.moved {
+				d.keepStaging = true
+				return err
+			}
+			return fail(err)
+		}
+		fmt.Printf("moved legacy state from %s to %s\n", m.root, d.dataDir)
 	}
 	root := filepath.Join(d.dataDir, "apps")
 	logs, _ := logbus.Open(logbus.Options{Clock: ids.NewClock(), MaxEntries: 100})
@@ -1126,14 +1169,18 @@ func (d *deployment) apply() error {
 		dispatcher := filepath.Join(filepath.Dir(d.initScript), "S99sysmon.sh")
 		backup := filepath.Join(d.dataDir, "vendor-init", "S99sysmon.sh")
 		if _, err := os.Lstat(backup); errors.Is(err, fs.ErrNotExist) {
-			info, err := os.Lstat(dispatcher)
+			source := dispatcher
+			if d.legacy != nil {
+				source = d.legacy.stockSupervisor
+			}
+			info, err := os.Lstat(source)
 			if err != nil || !info.Mode().IsRegular() {
-				return fail(fmt.Errorf("cannot preserve original vendor supervisor %s; restore it from a trusted device backup before installing", dispatcher))
+				return fail(fmt.Errorf("cannot preserve original vendor supervisor %s; restore it from a trusted device backup before installing", source))
 			}
 			if err := os.MkdirAll(filepath.Dir(backup), 0o750); err != nil {
 				return fail(err)
 			}
-			if err := copyFileAtomic(dispatcher, backup, info.Mode().Perm()); err != nil {
+			if err := copyFileAtomic(source, backup, info.Mode().Perm()); err != nil {
 				return fail(fmt.Errorf("preserve vendor supervisor: %w", err))
 			}
 		} else if err != nil {
@@ -1159,6 +1206,14 @@ func (d *deployment) apply() error {
 		}
 		d.dispatcher, d.hook = d.hook, service
 	}
+	if m := d.legacy; m != nil {
+		service := d.hook
+		if err := d.activateBootHook(m.stockHook, m.hook); err != nil {
+			return fail(err)
+		}
+		m.btctl, d.hook = d.hook, service
+		fmt.Printf("restored the stock Bluetooth hook %s\n", m.hook)
+	}
 	activated, err = d.activateBinaries()
 	if err != nil {
 		return fail(err)
@@ -1180,6 +1235,11 @@ func (d *deployment) apply() error {
 				// underneath them would race a possible watchdog handoff.
 				d.keepStaging = true
 				return fmt.Errorf("%s after deployment: %w; state is uncertain, backups retained; inspect the device before retrying", action, err)
+			}
+			if d.legacy != nil {
+				if stopErr := d.stopFailedMigration(); stopErr != nil {
+					return fmt.Errorf("%w; %v", err, stopErr)
+				}
 			}
 			return fail(fmt.Errorf("%s after deployment: %w", action, err))
 		}
@@ -1223,6 +1283,13 @@ func (d *deployment) apply() error {
 			}
 			return fail(err)
 		}
+		if m := d.legacy; m != nil {
+			if err := removeMigrationAlias(m.root, d.dataDir); err != nil {
+				d.keepStaging = true
+				return fmt.Errorf("new service is healthy but the temporary watchdog path could not be removed: %w", err)
+			}
+			m.btctl.discard()
+		}
 		fmt.Println("daemon healthy")
 	} else if d.restart == "never" && (d.daemonStaged != "" || d.cliStaged != "" || len(d.packages) > 0 || d.libSrc != "") {
 		fmt.Println("restart skipped (-restart never): the installed changes take effect when capsulad restarts")
@@ -1260,17 +1327,19 @@ func (d *deployment) checkDataSpace() error {
 	// from the data directory; its inode stays mapped, so replacing it frees
 	// nothing. The daemon is stopped (or refused) before it is written, so its
 	// old blocks do come back.
-	pinned := runningExecutable(filepath.Join(d.dataDir, cliBinaryName))
-	if size, ok := d.pinnedWriteSize(d.cliStaged, filepath.Join(d.dataDir, cliBinaryName), pinned); ok {
+	previous := d.previousDataDir()
+	cli := filepath.Join(previous, cliBinaryName)
+	pinned := runningExecutable(cli)
+	if size, ok := d.pinnedWriteSize(d.cliStaged, cli, pinned); ok {
 		need += size
 	}
-	if size, ok := d.pinnedWriteSize(d.daemonStaged, d.daemonPath(), false); ok {
+	if size, ok := d.pinnedWriteSize(d.daemonStaged, filepath.Join(previous, daemonBinaryName), false); ok {
 		need += size
 	}
 	if need == dataReserve {
 		return nil
 	}
-	free, known, err := freeSpace(d.dataDir)
+	free, known, err := freeSpace(previous)
 	if err != nil || !known {
 		return nil
 	}
@@ -1759,6 +1828,11 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 			problems = append(problems, fmt.Sprintf("restore boot hook %s: %v", d.hook.target, err))
 		}
 	}
+	if d.legacy != nil && d.legacy.btctl != nil {
+		if err := d.legacy.btctl.restore(); err != nil {
+			problems = append(problems, fmt.Sprintf("restore legacy Bluetooth hook: %v", err))
+		}
+	}
 	if d.runtimeChanged {
 		if err := d.runtimeBackup.restore(d.dataDir); err != nil {
 			d.keepStaging = true
@@ -1767,6 +1841,9 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%w; rollback incomplete: %s", cause, strings.Join(problems, "; "))
+	}
+	if d.legacy != nil {
+		return d.rollbackLegacy(cause)
 	}
 	// A failure before any activation leaves the binaries alone, but packages
 	// and lib/ are already installed, and the daemon is stopped and still has

@@ -44,7 +44,7 @@ type fakeDevice struct {
 	connectSSID     string
 	authStatus      string
 	installed       []string
-	installFail     map[string]bool
+	installFail     map[string]device.Result
 	settingsFail    map[string]bool
 	serial          string
 	addr            string
@@ -55,6 +55,7 @@ type fakeDevice struct {
 	clockReadFailAt int
 	clockNoSet      bool
 	legacyRoot      bool
+	deployScript    string
 }
 
 func newFakeDevice(t *testing.T, certPEM []byte) *fakeDevice {
@@ -65,7 +66,7 @@ func newFakeDevice(t *testing.T, certPEM []byte) *fakeDevice {
 		sessionPresent: true,
 		sessionJSON:    `{"session":"sess-1","secret":"sec-1"}`,
 		authStatus:     "admin password set: false\n",
-		installFail:    map[string]bool{},
+		installFail:    map[string]device.Result{},
 		settingsFail:   map[string]bool{},
 		serial:         "RK3308-TEST-SERIAL",
 		addr:           "192.168.1.20:5555",
@@ -86,6 +87,13 @@ func (f *fakeDevice) Push(ctx context.Context, local, remote string) error {
 		f.t.Fatalf("push of %s: local file missing: %v", remote, err)
 	}
 	f.pushes = append(f.pushes, recordedPush{Local: local, Remote: remote})
+	if remote == device.RemoteInstallDir+"/deploy.sh" {
+		body, err := os.ReadFile(local)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		f.deployScript = string(body)
+	}
 	return nil
 }
 
@@ -110,11 +118,11 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 				cmd.Stderr.Write([]byte(device.BackupSentinel + "\n"))
 			}
 			return device.Result{}, nil
-		case strings.Contains(script, "test ! -e /data/capsdemo"):
+		case strings.Contains(script, "printf 'canonical"):
 			if f.legacyRoot {
-				return device.Result{ExitCode: 1}, nil
+				return out("migrate\n")
 			}
-			return device.Result{}, nil
+			return out("canonical\n")
 		case strings.Contains(script, "mkdir -p"):
 			return device.Result{}, nil
 		}
@@ -189,6 +197,9 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 
 func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 	args := cmd.Args
+	if len(args) == 3 && args[1] == "deploy" && args[2] == "-h" {
+		return device.Result{Stderr: []byte("  -migrate-capsdemo\n")}, nil
+	}
 	// cli -data-dir DIR subcommand...
 	i := 0
 	for i < len(args) && args[i] != "-data-dir" {
@@ -243,8 +254,8 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 	case has("app") && has("install"):
 		remote := tail[len(tail)-1]
 		id := appIDFromArchive(remote)
-		if f.installFail[id] {
-			return device.Result{ExitCode: 1, Stderr: []byte("install failed")}, nil
+		if failure, ok := f.installFail[id]; ok {
+			return failure, nil
 		}
 		f.installed = append(f.installed, id)
 		return device.Result{Stdout: []byte("installed " + id + "\n")}, nil
@@ -764,6 +775,44 @@ func TestFakeFlowRefusesLegacyBeforeWrites(t *testing.T) {
 	}
 }
 
+func TestReviewedLegacyFlowUsesOldCredentialsAndCanonicalDeploy(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.legacyRoot = true
+	fx.dev.authStatus = "admin password set: true\n"
+	ctx := context.Background()
+	if err := fx.inst.ReviewStockLayout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.inst.VerifyKeptCredentials(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if findCall(fx.dev.calls, func(c recordedCall) bool {
+		return strings.Join(c.Args, " ") == "/data/capsdemo/capsulad-cli -data-dir /data/capsdemo auth status"
+	}) == nil {
+		t.Fatal("did not check the old install's password")
+	}
+	if _, err := fx.inst.Deploy(ctx, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fx.dev.deployScript, "-data-dir /data/capsulad deploy") ||
+		!strings.Contains(fx.dev.deployScript, "-migrate-capsdemo") {
+		t.Fatalf("wrong detached deploy plan:\n%s", fx.dev.deployScript)
+	}
+	if findCall(fx.dev.calls, func(c recordedCall) bool {
+		return strings.Contains(strings.Join(c.Args, " "), "touch /data/capsdemo/startup-sound.played")
+	}) == nil {
+		t.Fatal("startup preference was not written to the tree being moved")
+	}
+	if _, err := fx.inst.ReadServerCert(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if findCall(fx.dev.calls, func(c recordedCall) bool {
+		return strings.Join(c.Args, " ") == "cat /data/capsulad/security/server.crt"
+	}) == nil {
+		t.Fatal("after successful deployment, health checks must use the new root")
+	}
+}
+
 func TestFakeFlowAuthFailure(t *testing.T) {
 	fx := newFlowFixture(t, true, "org.capsulad.simon")
 	ctx := context.Background()
@@ -895,6 +944,22 @@ func TestFakeFlowMissingArtifact(t *testing.T) {
 				t.Fatalf("missing artifact was not reported: %+v", r)
 			}
 		}
+	}
+}
+
+func TestFakeFlowAppInstallReportsMergedADBDiagnostic(t *testing.T) {
+	const appID = "org.capsulad.opencapsula"
+	const reason = "app org.capsulad.opencapsula is running (run run_test); stop it before replacing the package"
+	fx := newFlowFixture(t, true, appID)
+	fx.dev.installFail[appID] = device.Result{ExitCode: 1, Stdout: []byte("\r\ncapsulad-cli: " + reason + "\r\n")}
+	var logs []string
+	fx.inst.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	results, err := fx.inst.InstallApps(context.Background(), map[string]bool{appID: true})
+	if err == nil || len(results) != 1 || results[0].Status != "failed" || !strings.Contains(results[0].Detail, reason) {
+		t.Fatalf("app failure lost its device diagnostic: %+v, %v", results, err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), reason) {
+		t.Fatalf("install log lost its device diagnostic: %v", logs)
 	}
 }
 

@@ -269,8 +269,10 @@ health failure or `S99capsulad.sh disable` hands the watchdog back and starts
 that preserved script. `S99capsulad.sh enable` resumes the framework.
 
 The stock bundle contains both `boot/S99capsulad.sh` and `boot/S99sysmon.sh`.
-Legacy roots are not automatically migrated; see the
-[installer recovery instructions](../installer/README.md#cleanup-is-retire-only).
+For the recognised Rockchip Mini legacy layout, the installer restores the
+original Bluetooth script from `/rom` and keeps the watchdog feeder's old
+path reachable until handover. See the
+[installer migration guide](../installer/README.md#upgrading-datacapsdemo-on-rockchip-mini).
 Deployment is applied by `capsulad-cli deploy <dir-or-tar.gz>`; the restart
 goes through the canonical service so the watchdog keeps one owner. The app archives
 are compiled and packaged on the build host (`make dumbassistant` and the other app targets, then

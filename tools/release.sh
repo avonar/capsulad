@@ -7,6 +7,7 @@
 #   tools/release.sh apps      --libc gnu|musl --platform P --out DIR [--version V] [--core V] [--profile ...]
 #   tools/release.sh installer --out DIR [--version V]
 #   tools/release.sh checksums --out DIR
+#   make installer-artifacts PLATFORM=P runs the local-installer subcommand.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -66,9 +67,13 @@ boot_hook() {
     esac
 }
 
+require_platform_libc() {
+    [ -n "$PLATFORM" ] || { echo "release: --platform is required (set PLATFORM for make installer-artifacts)" >&2; exit 2; }
+    platform_libc "$PLATFORM" || { echo "release: unknown platform $PLATFORM" >&2; exit 2; }
+}
+
 need_platform() {
-    [ -n "$PLATFORM" ] || { echo "release: --platform is required" >&2; exit 2; }
-    want=$(platform_libc "$PLATFORM") || { echo "release: unknown platform $PLATFORM" >&2; exit 2; }
+    want=$(require_platform_libc)
     [ -n "$LIBC" ] || { echo "release: --libc is required" >&2; exit 2; }
     [ "$LIBC" = "$want" ] || {
         echo "release: $PLATFORM uses $want, not $LIBC" >&2
@@ -88,6 +93,28 @@ run_stage() {
 }
 
 case "$CMD" in
+local-installer)
+    LIBC=$(require_platform_libc)
+    [ -n "$VERSION" ] || VERSION=$(default_version)
+    host_os=$(go env GOHOSTOS)
+    host_arch=$(go env GOHOSTARCH)
+    installer="./build/installer/$host_os-$host_arch/capsulad-installer"
+    if [ "$host_os" = windows ]; then
+        installer="$installer.exe"
+    fi
+
+    VERSION="$VERSION" sh "$ROOT/tools/build-core.sh" "$LIBC" "$PROFILE"
+    sh "$ROOT/tools/build-apps.sh" "$LIBC" "$PROFILE"
+    VERSION="$VERSION" sh "$ROOT/tools/build-installer.sh" "$PROFILE"
+
+    dir=build/installer-artifacts
+    mkdir -p "$ROOT/$dir"
+    out=$(mktemp -d "$ROOT/$dir/$PLATFORM.XXXXXX")
+    sh "$ROOT/tools/release.sh" core --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION"
+    sh "$ROOT/tools/release.sh" apps --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION" --core "$VERSION"
+    printf 'Run from the repository root:\n  %s -artifacts %s\n' "$installer" "${out#"$ROOT/"}"
+    ;;
+
 core)
     need_platform
     [ "$PROFILE" = release ] || [ "$PROFILE" = debug ] || {

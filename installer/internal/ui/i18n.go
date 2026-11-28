@@ -136,6 +136,7 @@ type catalog struct {
 	noStableSerialNote    string
 	backupNotNeeded       string
 	backupDetailFormat    string
+	legacyMigrationNote   string
 	spaceFormat           string
 	spaceStagedFormat     string
 	spaceShortFormat      string
@@ -415,6 +416,7 @@ var enCatalog = catalog{
 	noStableSerialNote:    "No stable serial: ADB cannot authenticate this device across a reconnect.",
 	backupNotNeeded:       "not needed on Alpine",
 	backupDetailFormat:    "%s · %d entries · verified",
+	legacyMigrationNote:   "This upgrade moves /data/capsdemo to /data/capsulad, restores the stock S99btctl.sh, and installs the new boot service.",
 	spaceFormat:           "%s available, %s required",
 	spaceStagedFormat:     "= 8 MiB reserve + %s daemon growth (staged %s, installed %s)",
 	spaceShortFormat:      "Short by %s. Nothing will be deleted.",
@@ -694,6 +696,7 @@ var ruCatalog = catalog{
 	noStableSerialNote:    "Нет стабильного серийного номера: ADB не сможет подтвердить устройство после переподключения.",
 	backupNotNeeded:       "не требуется для Alpine",
 	backupDetailFormat:    "%s · записей: %d · проверено",
+	legacyMigrationNote:   "Обновление переместит /data/capsdemo в /data/capsulad, восстановит штатный S99btctl.sh и установит новую службу запуска.",
 	spaceFormat:           "доступно %s, требуется %s",
 	spaceStagedFormat:     "= резерв 8 MiB + рост демона %s (подготовлено %s, установлено %s)",
 	spaceShortFormat:      "Не хватает %s. Ничего не будет удалено.",

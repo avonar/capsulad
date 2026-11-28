@@ -762,6 +762,23 @@ func TestFormAndSummaryFitSmallTerminal(t *testing.T) {
 	}
 }
 
+func TestAppInstallDiagnosticWrapsInSummary(t *testing.T) {
+	m := newModel(Options{})
+	m.appResults = []install.AppResult{{
+		Name: "OpenCapsula", Status: "failed",
+		Detail: "install: app org.capsulad.opencapsula is running; stop it before replacing the package",
+	}}
+	summary := m.viewSummary(48)
+	if !strings.Contains(strings.Join(strings.Fields(summary), " "), "stop it before replacing the package") {
+		t.Fatalf("missing actionable diagnostic:\n%s", summary)
+	}
+	for _, line := range strings.Split(summary, "\n") {
+		if strings.Contains(line, "OpenCapsula") && strings.Contains(line, "replacing the package") {
+			t.Fatalf("app diagnostic was not wrapped:\n%s", summary)
+		}
+	}
+}
+
 func TestErrorScreenMenuSelectsAction(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40

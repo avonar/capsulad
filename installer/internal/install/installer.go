@@ -137,6 +137,62 @@ func (i *Installer) runSecret(ctx context.Context, cmd device.Command, what stri
 	return res, nil
 }
 
+const legacyStockDataDir = "/data/capsdemo"
+
+// ReviewStockLayout reads the current paths before credentials and space are
+// shown. The deploy plan always targets the canonical path; until it succeeds
+// credentials and installed-state queries address the currently installed root.
+func (i *Installer) ReviewStockLayout(ctx context.Context) error {
+	migrate, err := i.stockMigrationRequired(ctx)
+	if err != nil {
+		return err
+	}
+	i.Plan.MigrateCapsdemo = migrate
+	i.DataDir = i.Plan.DataDir
+	if migrate {
+		i.DataDir = legacyStockDataDir
+	}
+	return nil
+}
+
+func (i *Installer) stockMigrationRequired(ctx context.Context) (bool, error) {
+	const probe = `
+if [ -e /data/local/capsulad ] || [ -L /data/local/capsulad ]; then
+    exit 1
+fi
+if [ -e /data/capsdemo ] || [ -L /data/capsdemo ]; then
+    [ -d /data/capsdemo ] && [ ! -L /data/capsdemo ] &&
+    [ -d /data/capsdemo/run ] && [ ! -L /data/capsdemo/run ] &&
+    [ -d /data/capsdemo/vendor-init ] && [ ! -L /data/capsdemo/vendor-init ] &&
+    [ -x /data/capsdemo/capsulad ] &&
+    [ ! -e /data/capsdemo/boot/disabled ] && [ ! -L /data/capsdemo/boot/disabled ] &&
+    [ ! -e /data/capsulad ] && [ ! -L /data/capsulad ] &&
+    [ ! -e /etc/init.d/S99capsulad.sh ] && [ ! -L /etc/init.d/S99capsulad.sh ] &&
+    [ -x /etc/init.d/S99btctl.sh ] && [ ! -L /etc/init.d/S99btctl.sh ] &&
+    grep -Fxq 'DIR=/data/capsdemo' /etc/init.d/S99btctl.sh &&
+    grep -Fxq 'CAPSULAD=$DIR/capsulad' /etc/init.d/S99btctl.sh &&
+    [ -f /rom/etc/init.d/S99btctl.sh ] && [ -f /rom/etc/init.d/S99sysmon.sh ] || exit 1
+    printf 'migrate\n'
+else
+    printf 'canonical\n'
+fi`
+	res, err := i.run(ctx, device.Command{Args: []string{"sh", "-c", probe}})
+	if err != nil {
+		return false, fmt.Errorf("legacy stock data root is unsupported, conflicted or inaccessible; see the installer migration guide: %w", err)
+	}
+	switch strings.TrimSpace(string(res.Stdout)) {
+	case "canonical":
+		return false, nil
+	case "migrate":
+		if i.Platform == device.PlatformRockchipStock {
+			return true, nil
+		}
+		return false, fmt.Errorf("legacy stock data root migration is supported only on Rockchip Mini")
+	default:
+		return false, fmt.Errorf("could not identify the stock installation layout")
+	}
+}
+
 // BackupDir is where pre-change archives are stored.
 func (i *Installer) BackupDir() string {
 	if i.ConfigDir == "" {
@@ -394,12 +450,12 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		if !ok {
 			return DeployResult{}, errors.New("legacy stock bundle refused: use a release containing both boot/S99capsulad.sh and boot/S99sysmon.sh")
 		}
-		// Refuse legacy roots before the startup marker or credentials can
-		// create a second, partially populated root. The old watchdog feeder
-		// watches its original path and cannot safely follow a blind rename.
-		_, err = i.run(ctx, device.Command{Args: []string{"sh", "-c", "test ! -e /data/capsdemo && test ! -L /data/capsdemo && test ! -e /data/local/capsulad && test ! -L /data/local/capsulad"}})
+		migrate, err := i.stockMigrationRequired(ctx)
 		if err != nil {
-			return DeployResult{}, fmt.Errorf("legacy stock data root detected or inaccessible; deployment refused without changing it: back up the device, restore the original vendor boot scripts, and perform a documented manual recovery before installing: %w", err)
+			return DeployResult{}, err
+		}
+		if migrate != i.Plan.MigrateCapsdemo {
+			return DeployResult{}, errors.New("legacy stock data root changed or was not reviewed; prepare a new installation review")
 		}
 	}
 	tmp, err := os.MkdirTemp("", "capsulad-installer-*")
@@ -437,11 +493,19 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 			return DeployResult{}, err
 		}
 	}
+	if i.Plan.MigrateCapsdemo {
+		res, err := i.run(ctx, device.Command{Args: []string{i.Plan.CLIPath, "deploy", "-h"}})
+		if err != nil || !strings.Contains(string(res.Stdout)+string(res.Stderr), "-migrate-capsdemo") {
+			return DeployResult{}, errors.New("the bundle's CLI does not support legacy migration; rebuild the stock core artifacts with the current checkout")
+		}
+	}
 
 	// Startup jingle: the daemon owns the one-shot cue. Marking the preference
 	// before the deployment keeps a first boot silent when the user chose OFF.
 	// StartupMarker creates the data directory first.
-	if _, err := i.run(ctx, device.StartupMarker(i.Plan)); err != nil {
+	marker := i.Plan
+	marker.DataDir = i.DataDir
+	if _, err := i.run(ctx, device.StartupMarker(marker)); err != nil {
 		return DeployResult{}, fmt.Errorf("startup jingle preference: %w", err)
 	}
 
@@ -510,6 +574,8 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	if exit != 0 {
 		return result, &DeployError{Exit: exit, Log: log, CredentialsApplied: credentialsApplied}
 	}
+	i.DataDir = i.Plan.DataDir
+	i.Plan.MigrateCapsdemo = false
 	i.logf("deployment finished (exit 0)")
 	return result, nil
 }
@@ -1017,10 +1083,9 @@ func (i *Installer) InstallApps(ctx context.Context, selected map[string]bool) (
 			failed++
 			continue
 		}
-		installRes, err := i.Dev.Run(ctx, device.Command{Args: AppInstallArgs(i.CLI, i.DataDir, remote), MaxStdout: device.MaxTextRead})
-		if err != nil || installRes.ExitCode != 0 {
+		if _, err := i.run(ctx, device.Command{Args: AppInstallArgs(i.CLI, i.DataDir, remote)}); err != nil {
 			res.Status = "failed"
-			res.Detail = "install: " + errText(err, installRes)
+			res.Detail = "install: " + err.Error()
 			results = append(results, res)
 			failed++
 			i.logf("%s: %s", app.Name, res.Detail)
@@ -1112,16 +1177,6 @@ func artifactVersion(name string) string {
 		return base[i+1:]
 	}
 	return ""
-}
-
-func errText(err error, res device.Result) string {
-	if err != nil {
-		return err.Error()
-	}
-	if len(res.Stderr) > 0 {
-		return lastLine(string(res.Stderr))
-	}
-	return fmt.Sprintf("exit %d", res.ExitCode)
 }
 
 func lastLine(s string) string {

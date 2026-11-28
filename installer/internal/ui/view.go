@@ -491,6 +491,9 @@ func (m *model) viewReview(width int) string {
 	} else {
 		b.WriteString(m.row(m.cat.labelBackup, valueStyle.Render(m.cat.backupNotNeeded)) + "\n")
 	}
+	if m.inst != nil && m.inst.Plan.MigrateCapsdemo {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.legacyMigrationNote)) + "\n")
+	}
 	b.WriteString("\n")
 	b.WriteString(m.spaceLines())
 	b.WriteString("\n")
@@ -751,7 +754,7 @@ func (m *model) viewSummary(width int) string {
 			if r.Status == "installed" {
 				b.WriteString("  " + okStyle.Render("✓ ") + line + subtitleStyle.Render(" "+cleanLine(r.Version)) + "\n")
 			} else {
-				b.WriteString("  " + errStyle.Render("✗ ") + line + " — " + cleanLine(r.Detail) + "\n")
+				b.WriteString("  " + wrapIndent(errStyle.Render("✗ ")+line+" — "+cleanLine(r.Detail), width, 2) + "\n")
 			}
 		}
 	}

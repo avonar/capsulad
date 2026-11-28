@@ -43,8 +43,9 @@ mkdir -p "$APPS" "$CACHE"
 
 # AirPlay's target recipe owns its toolchain and FFmpeg build. It must run on
 # the host because it invokes Docker itself.
+# The installer target exports the speaker PLATFORM; Docker needs an OS/arch.
 echo "apps: AirPlay ($LIBC)" >&2
-OUT="$APPS/target" TARGET_ABI="$TARGET_ABI" \
+OUT="$APPS/target" TARGET_ABI="$TARGET_ABI" PLATFORM=linux/arm64 \
     sh "$ROOT/apps/airplay/target/build-target.sh"
 rm -f "$APPS"/org.capsulad.airplay-*.tar.gz
 cp "$APPS/target/$TARGET_ABI"/org.capsulad.airplay-*.tar.gz "$APPS/"

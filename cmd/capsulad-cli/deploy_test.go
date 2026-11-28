@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -119,6 +120,102 @@ func TestStockFreshInstallStartsService(t *testing.T) {
 	body, err = os.ReadFile(filepath.Join(data, "vendor-init", "S99sysmon.sh"))
 	if err != nil || string(body) != "#!/bin/sh\n# original vendor\n" {
 		t.Fatalf("vendor backup = %q, %v", body, err)
+	}
+}
+
+func TestStockLegacyMigration(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reject=%t", reject), func(t *testing.T) {
+			sameFilesystemHook(t, false)
+			if _, err := selectDeployProfile("rockchip-stock"); err != nil {
+				t.Fatal(err)
+			}
+			base, bundle, initDir, lower, staging := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			oldRoot, newRoot := filepath.Join(base, "capsdemo"), filepath.Join(base, "capsulad")
+			oldHook, newHook := filepath.Join(initDir, "S99btctl.sh"), filepath.Join(initDir, "S99capsulad.sh")
+			events := filepath.Join(base, "events")
+			oldDaemon := deployFakeScript + "# old daemon\n"
+			stockBT := "#!/bin/sh\n# vendor Bluetooth\nexit 0\n"
+			stockSupervisor := "#!/bin/sh\n# vendor supervisor\nexit 0\n"
+			dispatcher := "#!/bin/sh\n# new dispatcher\nexit 0\n"
+			legacy := "#!/bin/sh\nDIR=" + oldRoot + "\nCAPSULAD=$DIR/capsulad\n" +
+				"case \"$1\" in\n" +
+				"stop) test ! -e " + newRoot + " && touch \"$DIR/run/old-feeder\" || exit 1 ;;\n" +
+				"start) test -f " + newRoot + "/run/new-feeder && rm " + newRoot + "/run/new-feeder || exit 1 ;;\n" +
+				"esac\nprintf 'legacy %s\\n' \"$1\" >> " + events + "\n"
+			canonical := "#!/bin/sh\n" +
+				"case \"$1\" in\n" +
+				"start) test -f " + oldRoot + "/run/old-feeder && rm " + oldRoot + "/run/old-feeder || exit 1 ;;\n" +
+				"stop) touch " + newRoot + "/run/new-feeder || exit 1 ;;\n" +
+				"esac\nprintf 'canonical %s\\n' \"$1\" >> " + events + "\n"
+			writeTestFile(t, oldRoot, daemonBinaryName, oldDaemon, 0o755)
+			writeTestFile(t, oldRoot, "run/placeholder", "", 0o600)
+			writeTestFile(t, oldRoot, "vendor-init/S99sysmon.sh", stockSupervisor, 0o755)
+			writeTestFile(t, oldRoot, "settings.json", `{"ring_provider":""}`, 0o600)
+			writeTestFile(t, oldRoot, "security/server.crt", "existing certificate", 0o600)
+			writeTestFile(t, oldRoot, "apps/org.capsulad.old/data", "existing app", 0o600)
+			writeTestFile(t, initDir, "S99btctl.sh", legacy, 0o755)
+			writeTestFile(t, lower, "S99btctl.sh", stockBT, 0o755)
+			writeTestFile(t, lower, "S99sysmon.sh", stockSupervisor, 0o755)
+			writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+			writeTestFile(t, bundle, "boot/S99capsulad.sh", canonical, 0o755)
+			writeTestFile(t, bundle, "boot/S99sysmon.sh", dispatcher, 0o755)
+			assertFile := func(path, want string) {
+				t.Helper()
+				body, err := os.ReadFile(path)
+				if err != nil || string(body) != want {
+					t.Fatalf("%s = %q, %v; want %q", path, body, err, want)
+				}
+			}
+			assertAbsent := func(path string) {
+				t.Helper()
+				if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("expected %s to be absent: %v", path, err)
+				}
+			}
+			m, err := inspectLegacyMigration(oldRoot, newRoot, newHook, lower)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &deployment{bundlePath: bundle, staging: staging, platform: "rockchip-stock",
+				dataDir: newRoot, socket: resolveSocket(newRoot, ""), initScript: newHook,
+				restart: "auto", timeout: time.Second, legacy: m}
+			if reject {
+				d.preAccept = func() error { return errors.New("health gate rejected the new service") }
+			}
+			if err := d.prepare(); err != nil {
+				t.Fatal(err)
+			}
+			defer d.close()
+			err = d.apply()
+			root := newRoot
+			if reject {
+				if err == nil || !strings.Contains(err.Error(), "previous legacy install was restored and is healthy") {
+					t.Fatalf("migration rollback: %v", err)
+				}
+				root = oldRoot
+				assertAbsent(newRoot)
+				assertAbsent(newHook)
+				assertAbsent(filepath.Join(initDir, "S99sysmon.sh"))
+				assertFile(oldHook, legacy)
+				assertFile(filepath.Join(root, daemonBinaryName), oldDaemon)
+				assertFile(events, "legacy stop\ncanonical start\ncanonical stop\nlegacy start\n")
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertAbsent(oldRoot)
+				assertFile(oldHook, stockBT)
+				assertFile(newHook, canonical)
+				assertFile(filepath.Join(initDir, "S99sysmon.sh"), dispatcher)
+				assertFile(filepath.Join(root, daemonBinaryName), deployFakeScript)
+				assertFile(events, "legacy stop\ncanonical start\n")
+			}
+			assertFile(filepath.Join(root, "settings.json"), `{"ring_provider":""}`)
+			assertFile(filepath.Join(root, "security/server.crt"), "existing certificate")
+			assertFile(filepath.Join(root, "apps/org.capsulad.old/data"), "existing app")
+			assertAbsent(oldHook + ".prev")
+		})
 	}
 }
 

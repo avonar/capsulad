@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -275,6 +276,41 @@ func TestBackupPathAndCommand(t *testing.T) {
 	amlogic := strings.Join(BackupCommand(PlatformAmlogicStock.DataDir()).Args, " ")
 	if !strings.Contains(amlogic, "--exclude=data/capsulad") || strings.Contains(amlogic, "--exclude=data/local/capsulad") || strings.Contains(amlogic, "--exclude=data/capsdemo") {
 		t.Fatalf("Amlogic exclusions = %s", amlogic)
+	}
+}
+
+func TestBackupCommandWithMergedStreams(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("POSIX shell unavailable")
+	}
+	raw := makeRawTar(t, map[string]string{"data/config": "preserve this"})
+	path := filepath.Join(t.TempDir(), "raw.tar")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Model BusyBox warning between two archive writes over an ADB pty.
+	script := `tar() {
+		dd if="$RAW_TAR" bs=512 count=1 2>/dev/null || return
+		printf 'tar: socket ignored\n' >&2
+		dd if="$RAW_TAR" bs=512 skip=1 2>/dev/null || return
+		return "$TAR_STATUS"
+	}
+	` + BackupCommand(PlatformRockchipStock.DataDir()).Args[2]
+	run := func(status string) ([]byte, error) {
+		cmd := exec.Command(sh, "-c", script)
+		cmd.Env = append(os.Environ(), "RAW_TAR="+path, "TAR_STATUS="+status)
+		return cmd.CombinedOutput()
+	}
+	out, err := run("0")
+	if want := append(raw, BackupSentinel+"\n"...); err != nil || !bytes.Equal(out, want) {
+		t.Fatalf("expected byte-exact archive and success marker, got %d bytes and %v", len(out), err)
+	}
+	out, err = run("1")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 ||
+		!bytes.Equal(out, append(raw, "tar: socket ignored\n"...)) {
+		t.Fatalf("failed tar did not preserve its diagnostics and omit the success marker (got %d bytes, %v)", len(out), err)
 	}
 }
 

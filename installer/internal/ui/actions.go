@@ -969,6 +969,12 @@ func (m *model) prepareCmd() tea.Cmd {
 			return res
 		}
 		inst.Log = logf
+		if det.Platform.Stock() {
+			if err := inst.ReviewStockLayout(ctx); err != nil {
+				res.err = err
+				return res
+			}
+		}
 		auth, err := inst.AuthStatus(ctx)
 		if err != nil {
 			logf("could not read the existing admin-password state: %v", err)

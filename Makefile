@@ -229,6 +229,10 @@ apps:
 installer:
 	@sh tools/build-installer.sh "$(PROFILE)"
 
+.PHONY: installer-artifacts
+installer-artifacts:
+	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)"
+
 # Complete device core: both binaries, the shared runtime and the script hosts.
 _core: capsulad capsulad-cli native interpreter
 

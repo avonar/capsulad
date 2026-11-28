@@ -50,8 +50,9 @@ func BackupExcludes(dataDir string) []string {
 
 // BackupCommand streams an uncompressed tar of /data (minus the exclusions)
 // plus the stock network and init files that exist. The host gzips it, so the
-// stored backup is a .tar.gz. The sentinel is emitted on stderr after tar; with
-// set -e a failed tar exits before it, so a truncated stream is never accepted.
+// stored backup is a .tar.gz. Defer tar diagnostics until failure so a raw
+// ADB pty cannot interleave BusyBox's nonfatal socket warnings with tar bytes.
+// The sentinel is emitted only after a successful tar exit.
 func BackupCommand(dataDir string) Command {
 	var b strings.Builder
 	b.WriteString("set -e\n")
@@ -62,13 +63,16 @@ func BackupCommand(dataDir string) Command {
 		b.WriteString(strings.TrimPrefix(inc, "/"))
 	}
 	b.WriteString("; do [ -e \"/$p\" ] && set -- \"$@\" \"$p\"; done\n")
-	b.WriteString("tar -cf -")
+	b.WriteString("{\nif diagnostics=$(tar -cf -")
 	for _, ex := range BackupExcludes(dataDir) {
 		b.WriteString(" --exclude=")
 		b.WriteString(ShellQuote(strings.TrimPrefix(ex, "/")))
 	}
-	b.WriteString(" -C / \"$@\"\n")
-	b.WriteString("echo " + BackupSentinel + " >&2\n")
+	b.WriteString(" -C / \"$@\" 2>&1 1>&3); then\n")
+	b.WriteString("  echo " + BackupSentinel + " >&2\n")
+	b.WriteString("else\n  status=$?\n")
+	b.WriteString("  [ -z \"$diagnostics\" ] || printf '%s\\n' \"$diagnostics\" >&2\n")
+	b.WriteString("  exit \"$status\"\nfi\n} 3>&1\n")
 	return Command{Args: []string{"sh", "-c", b.String()}}
 }
 
