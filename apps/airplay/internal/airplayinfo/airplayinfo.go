@@ -88,9 +88,10 @@ const DefaultVV = 2
 // 4 (protocols.md:1783).
 const DefaultVolumeControlType = 3
 
-// DefaultAudioStreamFormats is the realtime (type 96) format mask; the
-// reference hard-codes 262144 = 0x40000, "just ALAC/S16/2"
-// (rtsp.c:1219-1222).
+// DefaultAudioStreamFormats is the reference's realtime (type 96) format
+// mask: 262144 = 0x40000, "just ALAC/S16/2" (rtsp.c:1219-1222). The session
+// layer derives the mask it actually serves from its feature bits instead of
+// using this default; the constant documents the reference value.
 const DefaultAudioStreamFormats = 262144
 
 // Config is the receiver's identity and capability set. Every field is a fact

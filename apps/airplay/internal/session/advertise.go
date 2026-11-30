@@ -116,6 +116,38 @@ const (
 	bufferedFormatAAC48F24Stereo  uint64 = 1 << 23
 )
 
+// Realtime audio format masks: the values a type-96 SETUP descriptor may
+// carry in audioFormat. They are the realtime twins of the buffered format
+// bits above, and the same numbering as the /info supportedFormats mask.
+//
+// The realtime mask includes mono PCM and ALAC at 44.1/48 kHz in both
+// 16 and 24 bit depths. Stereo PCM is not advertised: its wire layout has
+// not been validated against the interleaved sink format.
+const (
+	realtimeFormatPCMMono44   uint64 = 1 << 10
+	realtimeFormatALAC4416    uint64 = 1 << 18
+	realtimeFormatALAC4424    uint64 = 1 << 19
+	realtimeFormatALAC4816    uint64 = 1 << 20
+	realtimeFormatALAC4824    uint64 = 1 << 21
+)
+
+// realtimeStreamFormats derives the /info supportedFormats.audioStream mask
+// from the advertised feature bits, so the two can never disagree about what
+// the receiver plays. An override that clears a codec's feature bit clears
+// its realtime formats. AAC remains accepted when available but is omitted
+// here so the sender is not encouraged to choose a lossy format over ALAC.
+func realtimeStreamFormats(features uint64) uint64 {
+	var formats uint64
+	if features&FeatureReceiveAudioALAC != 0 {
+		formats |= realtimeFormatALAC4416 | realtimeFormatALAC4424 |
+			realtimeFormatALAC4816 | realtimeFormatALAC4824
+	}
+	if features&FeatureReceiveAudioPCM != 0 {
+		formats |= realtimeFormatPCMMono44
+	}
+	return formats
+}
+
 // bufferedStreamFormats derives /info from the same feature mask as DNS-SD.
 // An override may narrow the formats, but it cannot make /info promise a codec
 // whose feature bit is clear or buffered audio while bit 40 is clear.
@@ -131,6 +163,15 @@ func bufferedStreamFormats(features uint64) uint64 {
 		formats |= bufferedFormatAAC44F24Stereo | bufferedFormatAAC48F24Stereo
 	}
 	return formats
+}
+
+// realtimeCodecSupported reports whether planAirPlay2Stream would accept a
+// realtime SETUP descriptor carrying this audioFormat mask. It is the
+// negotiation-side gate for realtimeStreamFormats: every advertised bit must
+// pass it, and a bit this build refuses is never advertised.
+func realtimeCodecSupported(format uint64) bool {
+	_, _, _, err := codecFromFormat(format)
+	return err == nil
 }
 
 // cnList is the legacy RAOP codec list: 0 PCM, 1 ALAC, 2 AAC-LC.

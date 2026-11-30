@@ -170,7 +170,11 @@ func (s *Session) infoConfig() airplayinfo.Config {
 		VolumeDB:           s.masterVolumeDB(),
 		VV:                 airplayinfo.DefaultVV,
 		VolumeControlType:  airplayinfo.DefaultVolumeControlType,
-		AudioStreamFormats: airplayinfo.DefaultAudioStreamFormats,
+		// The realtime mask is derived from the advertised feature bits the
+		// same way the buffered mask is: only formats planAirPlay2Stream would
+		// accept are listed, so a sender's choice from /info is always a
+		// SETUP this receiver can serve.
+		AudioStreamFormats: realtimeStreamFormats(s.m.advertisedFeatures()),
 		// Buffered formats come from the advertised feature mask, not a second
 		// capability list: ALAC 48/24 stereo is always decodable and the two
 		// AAC-LC stereo formats follow the FFmpeg feature bit. An override that

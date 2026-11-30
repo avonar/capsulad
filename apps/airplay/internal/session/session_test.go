@@ -364,6 +364,28 @@ type fakeSinks struct{ sink *fakeSink }
 
 func (f fakeSinks) OpenSink(int, int) (Sink, error) { return f.sink, nil }
 
+// rateSinks records the rate and channel count each playback stream was
+// opened with, so a test can assert what the sink negotiated rather than
+// what the advertisement promised.
+type rateSinks struct {
+	mu    sync.Mutex
+	sink  Sink
+	rates [][2]int
+}
+
+func (r *rateSinks) OpenSink(rate, channels int) (Sink, error) {
+	r.mu.Lock()
+	r.rates = append(r.rates, [2]int{rate, channels})
+	r.mu.Unlock()
+	return r.sink, nil
+}
+
+func (r *rateSinks) opened() [][2]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][2]int(nil), r.rates...)
+}
+
 // --- RTSP client helpers --------------------------------------------------
 
 type rtspClient struct {
@@ -626,8 +648,11 @@ func TestRAOPInstanceNameFitsLabel(t *testing.T) {
 // a sender reads before pairing. Zero is meaningful for supportedFormats,
 // volumeControlType and vv, so a missing assignment advertises "no playable
 // format" while mDNS promises the matching feature bits. Reference values:
-// audioStream 262144, volumeControlType 3 and vv 2 (rtsp.c:1194-1248,
-// shairport.c:611); status flags and features are shared with the mDNS record.
+// volumeControlType 3 and vv 2 (rtsp.c:1194-1248, shairport.c:611); status
+// flags and features are shared with the mDNS record. The realtime format
+// mask is derived from the advertised feature bits (the reference hard-codes
+// its 262144) and includes the 48 kHz/24-bit ALAC masks this receiver decodes,
+// so a sender that prefers 48 kHz negotiates it instead of being resampled.
 func TestInfoDocumentReportsAdvertisedCapabilities(t *testing.T) {
 	mgr, transport, _, _, _, _, _ := newTestManager(t)
 	if err := mgr.Start(); err != nil {
@@ -659,8 +684,33 @@ func TestInfoDocumentReportsAdvertisedCapabilities(t *testing.T) {
 	if !ok {
 		t.Fatalf("/info supportedFormats = %T", infoDict["supportedFormats"])
 	}
-	if got := formats["audioStream"]; got != int64(262144) {
-		t.Errorf("/info audioStream = %v, want int64(262144)", got)
+	wantRealtime := realtimeStreamFormats(mgr.advertisedFeatures())
+	if got := formats["audioStream"]; got != int64(wantRealtime) {
+		t.Errorf("/info audioStream = %v, want int64(%d) from the advertised features", got, wantRealtime)
+	}
+	// Every advertised realtime bit is a mask planAirPlay2Stream accepts, so
+	// a sender choosing a format from /info never gets a refused SETUP.
+	for bit := uint(0); bit < 32; bit++ {
+		mask := uint64(1) << bit
+		if wantRealtime&mask == 0 {
+			continue
+		}
+		if !realtimeCodecSupported(mask) {
+			t.Errorf("/info advertises realtime format 0x%x that SETUP would refuse", mask)
+		}
+	}
+	// The mask includes the 48 kHz and 24-bit ALAC formats this receiver
+	// decodes: without them a 48 kHz sender is silently resampled by the
+	// framework's linear resampler.
+	for _, required := range []uint64{realtimeFormatALAC4816, realtimeFormatALAC4824} {
+		if wantRealtime&required == 0 {
+			t.Errorf("default receiver does not advertise realtime format 0x%x", required)
+		}
+	}
+	// Stereo PCM may be planar on the wire; the receiver currently feeds PCM
+	// directly to an interleaved sink, so neither stereo mask is advertised.
+	if forbidden := wantRealtime & (1<<11 | 1<<15); forbidden != 0 {
+		t.Errorf("/info advertises unvalidated stereo PCM formats 0x%x", forbidden)
 	}
 	// Buffered audio is a real encrypted type-103 path. /info reports exactly
 	// the formats selected by the advertised feature bits, so the mDNS claim
@@ -1022,4 +1072,245 @@ type rwStream struct{ rw io.ReadWriter }
 func (s *rwStream) Read(p []byte) (int, error)  { return s.rw.Read(p) }
 func (s *rwStream) Write(p []byte) (int, error) { return s.rw.Write(p) }
 func (s *rwStream) Close() error                { return nil }
-func (s *rwStream) Peer() Peer                  { return Peer{Address: "sender.test", Port: 50000} }
+
+// TestRealtimeALAC48StreamNegotiatedEndToEnd pins the negotiation for a
+// sender that prefers 48 kHz 24-bit ALAC: /info must advertise the format,
+// SETUP must accept it, and the playback sink must open at the sender's rate
+// so the framework is not left linearly resampling 44.1 kHz audio to the
+// device's 48 kHz output. The ALAC frames are verbatim 24-bit stereo, built
+// the way an encoder emits them, so the decode path is exercised too.
+func TestRealtimeALAC48StreamNegotiatedEndToEnd(t *testing.T) {
+	transport := newFakeTransport()
+	ring := &fakeRing{}
+	sink := &fakeSink{}
+	rates := &rateSinks{sink: sink}
+	board := media.NewBoard()
+	mgr, err := NewManager(
+		Config{
+			DeviceID:    "aabbccddeeff",
+			Name:        "Test Speaker",
+			Port:        7000,
+			FrameTarget: 20 * time.Millisecond,
+			RingEnabled: true,
+			Logf:        t.Logf,
+		},
+		transport,
+		&fakeAdvertiser{},
+		fakeRings{ring: ring},
+		rates,
+		board,
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Close()
+
+	// /info advertises the 48 kHz 16 and 24-bit ALAC realtime masks.
+	conn, err := transport.dial(7000)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	client := newRTSPClient(conn)
+	info, err := client.do("GET", "/info", "", nil)
+	if err != nil || info.status != 200 {
+		t.Fatalf("GET /info = %v %v", info, err)
+	}
+	decoded, err := plist.Decode(info.body)
+	if err != nil {
+		t.Fatalf("decode /info: %v", err)
+	}
+	infoDict, _ := decoded.(map[string]any)
+	formats, _ := infoDict["supportedFormats"].(map[string]any)
+	mask, ok := formats["audioStream"].(int64)
+	if !ok {
+		t.Fatalf("/info audioStream = %T", formats["audioStream"])
+	}
+	for _, required := range []int64{int64(realtimeFormatALAC4816), int64(realtimeFormatALAC4824)} {
+		if mask&required == 0 {
+			t.Errorf("/info audioStream 0x%x omits 48 kHz ALAC mask 0x%x", mask, required)
+		}
+	}
+
+	// Pair-verify with a registered sender identity, then switch this
+	// connection to the encrypted control channel.
+	clientKey := pairingKey(t)
+	pairingID := "sender-pairing-id"
+	mgr.Store().SetControllerLTPK(pairingID, clientKey.Public().(ed25519.PublicKey))
+	shared := pairVerify(t, client, pairingID, clientKey)
+	control := hapcrypt.ControlChannelKeys(shared)
+	encrypted, err := hapcrypt.NewSession(conn, control.Inbound, control.Outbound)
+	if err != nil {
+		t.Fatalf("client channel: %v", err)
+	}
+	client.setStream(&rwStream{rw: encrypted})
+
+	shk := make([]byte, 32)
+	if _, err := rand.Read(shk); err != nil {
+		t.Fatalf("shk: %v", err)
+	}
+	setupBody, err := plist.EncodeBinary(map[string]any{
+		"streams": []any{map[string]any{
+			"type":        int64(streamTypeRealtime),
+			"audioFormat": int64(realtimeFormatALAC4824),
+			"spf":         int64(352),
+			"shk":         shk,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode SETUP: %v", err)
+	}
+	setup, err := client.do("SETUP", "/1", "application/x-apple-binary-plist", setupBody)
+	if err != nil {
+		t.Fatalf("SETUP: %v", err)
+	}
+	if setup.status != 200 {
+		t.Fatalf("SETUP status = %d (48/24 ALAC refused); body %v", setup.status, setup.body)
+	}
+	decoded, err = plist.Decode(setup.body)
+	if err != nil {
+		t.Fatalf("decode SETUP response: %v", err)
+	}
+	setupDict, _ := decoded.(map[string]any)
+	streams, _ := setupDict["streams"].([]any)
+	if len(streams) != 1 {
+		t.Fatalf("SETUP streams = %v", setupDict["streams"])
+	}
+	streamDict, _ := streams[0].(map[string]any)
+	dataPort := int(plistUint(streamDict["dataPort"]))
+	if dataPort == 0 {
+		t.Fatalf("SETUP dataPort = %v", streamDict["dataPort"])
+	}
+
+	if _, err := client.do("RECORD", "/1", "", nil); err != nil {
+		t.Fatalf("RECORD: %v", err)
+	}
+
+	// One verbatim 24-bit stereo ALAC frame, as an encoder emits it, then
+	// enough encrypted RTP packets for the sink to open at 48 kHz.
+	frame := alacVerbatimFrame24(t, 352)
+	sendAudio, err := transport.sendUDP(dataPort)
+	if err != nil {
+		t.Fatalf("audio socket: %v", err)
+	}
+	aead, err := chacha20poly1305.New(shk)
+	if err != nil {
+		t.Fatalf("aead: %v", err)
+	}
+	var timestamp uint32 = 1000
+	for seq := range 30 {
+		header := make([]byte, 12)
+		header[0] = 0x80
+		header[1] = byte(streamTypeRealtime)
+		binary.BigEndian.PutUint16(header[2:4], uint16(seq))
+		binary.BigEndian.PutUint32(header[4:8], timestamp)
+		binary.BigEndian.PutUint32(header[8:12], 0x11223344)
+		nonce := make([]byte, 12)
+		binary.LittleEndian.PutUint64(nonce[4:], uint64(seq)+1)
+		ciphertext := aead.Seal(nil, nonce, frame, header[4:12])
+		packet := append(append(append([]byte{}, header...), ciphertext...), nonce[4:]...)
+		if err := sendAudio(packet); err != nil {
+			t.Fatalf("audio datagram: %v", err)
+		}
+		timestamp += 352
+	}
+
+	// The sink opens with the stream's 48 kHz rate and 2 channels, not the
+	// 44.1 kHz fallback: the negotiated rate reaches the framework.
+	deadline := time.Now().Add(4 * time.Second)
+	var opened [][2]int
+	for time.Now().Before(deadline) {
+		opened = rates.opened()
+		_, hasSample := sink.firstSample()
+		if len(opened) > 0 && hasSample {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(opened) == 0 {
+		t.Fatal("the sink was never opened; no decoded audio reached playback")
+	}
+	if got := opened[0]; got[0] != 48000 || got[1] != 2 {
+		t.Errorf("sink opened at %d Hz %d ch, want 48000 Hz 2 ch from the negotiated stream", got[0], got[1])
+	}
+	// The first 24-bit stereo pair is 0x010023 / -0x00FF8A; the 16-bit
+	// projection (v >> 8) reaches the S16LE sink unchanged.
+	if first, ok := sink.firstSample(); !ok || first != 0x0100 {
+		t.Errorf("first sample = %#x, want the 24-bit 0x010023 projected to 0x0100", first)
+	}
+}
+
+// verbatimWriter builds an ALAC bitstream MSB first, the layout the package's
+// decoder reads: element tag, instance, reserved bits, size flag, extra-bits
+// code, verbatim flag, sample count, then the samples and the END tag.
+type verbatimWriter struct {
+	buf []byte
+	bit uint
+}
+
+func (w *verbatimWriter) put(v uint32, n uint) {
+	for i := int(n) - 1; i >= 0; i-- {
+		if w.bit == 0 {
+			w.buf = append(w.buf, 0)
+		}
+		w.buf[len(w.buf)-1] |= byte((v>>uint(i))&1) << (7 - w.bit)
+		w.bit = (w.bit + 1) & 7
+	}
+}
+
+func (w *verbatimWriter) putSigned(v int32, n uint) {
+	w.put(uint32(v)&(uint32(1)<<n-1), n)
+}
+
+// verbatimCPE writes a stereo channel-pair element header for an
+// uncompressed frame of the given sample count.
+func (w *verbatimWriter) verbatimCPE(samples uint32) {
+	w.put(1, 3)  // CPE
+	w.put(0, 4)  // instance
+	w.put(0, 12) // reserved
+	w.put(1, 1)  // has size
+	w.put(0, 2)  // no extra bytes
+	w.put(1, 1)  // verbatim
+	w.put(samples, 32)
+}
+
+func (w *verbatimWriter) end() { w.put(7, 3) }
+
+// alacVerbatimFrame24 builds one ALAC frame of verbatim 24-bit stereo
+// samples: a CPE carrying the frame's sample count, then the interleaved
+// samples MSB-first, terminated by the END tag. Only the first stereo pair
+// is non-zero; the decode projection of that pair to 16 bits is exact.
+func alacVerbatimFrame24(t *testing.T, samples int) []byte {
+	t.Helper()
+	w := &verbatimWriter{}
+	w.verbatimCPE(uint32(samples))
+	for i := range samples * 2 {
+		switch i {
+		case 0:
+			w.putSigned(0x010023, 24)
+		case 1:
+			w.putSigned(-0x00FF8A, 24)
+		default:
+			w.putSigned(0, 24)
+		}
+	}
+	w.end()
+	return w.buf
+}
+
+// pairingKey builds the sender's ed25519 identity for pair-verify.
+func pairingKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("client key: %v", err)
+	}
+	return key
+}
+
+func (s *rwStream) Peer() Peer { return Peer{Address: "sender.test", Port: 50000} }

@@ -207,11 +207,16 @@ NQPTP 1.2.9.
 - **One capability source.** Both records and `/info` take `features` (and `/info`'s
   `featuresEx`) from one mask, and `flags` / `sf` / `statusFlags` from one status value: bit 2
   (audio receiver attached) plus bit 17 while a sender session is live. `/info` reports
-  `supportedFormats.audioStream=262144` (ALAC/44.1/S16/2). With buffered bit 40 set it reports
+  `supportedFormats.audioStream` from the enabled PCM and ALAC feature bits, including mono PCM
+  and 44.1/48 kHz ALAC. Stereo PCM is not advertised because its wire layout is not validated
+  against the interleaved sink. A sender chooses the actual format; this does not
+  guarantee its bitrate or that it chooses 48 kHz. With buffered bit 40 set `/info` reports
   `bufferStream=0x200000` for ALAC 48/24 stereo and, only on an FFmpeg build, additionally
   `0x400000|0x800000` for the AAC-LC 44.1/48 stereo formats. Clearing either codec bit removes
-  its formats; clearing bit 40 or both codec bits reports `bufferStream=0`. Feature overrides are
-  sanitized against the linked decoder, so a build cannot advertise AAC it lacks or a buffered
+  its formats; clearing bit 40 or both codec bits reports `bufferStream=0`. The app decodes ALAC
+  above 16 bits to S16LE before passing it to the framework; Fat Capsula's output is 48 kHz S16LE.
+  A 48 kHz stream avoids the framework's rate conversion on that device; a 44.1 kHz stream does not.
+  Feature overrides are sanitized against the linked decoder, so a build cannot advertise AAC it lacks or a buffered
   path with no playable format. The default mask also sets bit 14 (Authentication4), whose claim
   is only the implemented `/fp-setup` handshake, not DRM content or MFi; an override that omits
   that bit is honored. The reference's synthetic buffered ALAC 44.1 value is not advertised.
