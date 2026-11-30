@@ -120,6 +120,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `capsulad-cli — capsulad administration CLI
 
 Global flags (before the command): -data-dir DIR, -socket PATH, -security-dir DIR, -native-lib-dir DIR, -json
+Data directory precedence: -data-dir, CAPSULAD_DATA_DIR, installed CLI directory, then .capsulad.
 
 Commands:
   status                         device, resources and runs
@@ -199,6 +200,18 @@ func resolveDataDir(dataDir string) string {
 	}
 	if v := os.Getenv("CAPSULAD_DATA_DIR"); v != "" {
 		return v
+	}
+	if exe, err := os.Executable(); err == nil {
+		if exe, err := filepath.EvalSymlinks(exe); err == nil {
+			dir := filepath.Dir(exe)
+			// A bundle also has a sibling daemon, but no runtime directory.
+			daemon, err := os.Stat(filepath.Join(dir, "capsulad"))
+			if err == nil && daemon.Mode().IsRegular() && daemon.Mode().Perm()&0o111 != 0 {
+				if run, err := os.Stat(filepath.Join(dir, "run")); err == nil && run.IsDir() {
+					return dir
+				}
+			}
+		}
 	}
 	return ".capsulad"
 }

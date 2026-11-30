@@ -94,6 +94,9 @@ run_stage() {
 
 case "$CMD" in
 local-installer)
+    # This is a human-facing workflow, not a machine-readable path command.
+    # Keep build logs and the final launch instruction visible if stdout is captured.
+    exec 1>&2
     LIBC=$(require_platform_libc)
     [ -n "$VERSION" ] || VERSION=$(default_version)
     host_os=$(go env GOHOSTOS)
