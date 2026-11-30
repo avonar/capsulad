@@ -202,6 +202,26 @@ pub struct CapsuladApi {
     pub mdns_publish: unsafe extern "C" fn(u64, *const u8, usize, u32, *mut Buf) -> i32,
     pub mdns_unpublish: unsafe extern "C" fn(u64, *const c_char, usize, u32) -> i32,
     pub mdns_browse_open: unsafe extern "C" fn(u64, *const u8, usize, u32, *mut u64) -> i32,
+
+    // --- appended after mdns_browse_open (never reordered) -----------------
+    /// Run-bound `AppBusService.Call` start. The daemon routes only to the
+    /// named run and refuses when it is no longer the app's ready run.
+    pub call_start_routed_run: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        usize,
+        *const c_char,
+        usize,
+        *const c_char,
+        usize,
+        *const c_char,
+        usize,
+        i32,
+        u32,
+        *mut u64,
+    ) -> i32,
+    /// Wait for an inbound call's cancellation or local end, without consuming requests.
+    pub call_wait_cancel: unsafe extern "C" fn(u64) -> i32,
 }
 
 #[repr(C)]
@@ -495,6 +515,47 @@ unsafe extern "C" fn c_call_start_routed(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn c_call_start_routed_run(
+    handle: u64,
+    target_app_id: *const c_char,
+    target_app_id_len: usize,
+    target_run_id: *const c_char,
+    target_run_id_len: usize,
+    service: *const c_char,
+    service_len: usize,
+    method: *const c_char,
+    method_len: usize,
+    kind: i32,
+    timeout_ms: u32,
+    out_call: *mut u64,
+) -> i32 {
+    run(|| {
+        let c = client(handle)?;
+        let target = input_str(target_app_id, target_app_id_len)?;
+        let run_id = input_str(target_run_id, target_run_id_len)?;
+        let service = input_str(service, service_len)?;
+        let method = input_str(method, method_len)?;
+        if out_call.is_null() {
+            return Err(SdkError::new(INVALID_ARGUMENT, "null out_call"));
+        }
+        let call = call::start_routed_run(
+            c,
+            target,
+            run_id,
+            service,
+            method,
+            kind,
+            call::deadline_to_duration(timeout_ms),
+        )?;
+        write_out(
+            out_call,
+            call.handle.load(std::sync::atomic::Ordering::Acquire),
+        )?;
+        Ok(())
+    })
+}
+
 unsafe extern "C" fn c_call_send_json(call: u64, json: *const u8, len: usize) -> i32 {
     run(|| {
         let inner = call_inner(call)?;
@@ -629,6 +690,16 @@ unsafe extern "C" fn c_call_status(call: u64, out_code: *mut i32, out_detail: *m
             write_out(out_detail, alloc_json(detail.into_bytes()))?;
         }
         Ok(())
+    })
+}
+
+unsafe extern "C" fn c_call_wait_cancel(call: u64) -> i32 {
+    run(|| {
+        let inner = call_inner(call)?;
+        match inner.as_ref() {
+            CallInner::In(call) => call.wait_cancel(),
+            CallInner::Out(_) => Err(SdkError::new(INVALID_ARGUMENT, "expected an inbound call")),
+        }
     })
 }
 
@@ -1504,6 +1575,8 @@ pub static API: CapsuladApi = CapsuladApi {
     mdns_publish: c_mdns_publish,
     mdns_unpublish: c_mdns_unpublish,
     mdns_browse_open: c_mdns_browse_open,
+    call_start_routed_run: c_call_start_routed_run,
+    call_wait_cancel: c_call_wait_cancel,
 };
 
 #[no_mangle]

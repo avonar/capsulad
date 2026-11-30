@@ -419,3 +419,44 @@ func TestClientWriteTextOpcode(t *testing.T) {
 		t.Fatalf("op=%x payload=%q", op, payload)
 	}
 }
+
+func TestWriteTextIfChecksAfterWriterAcquired(t *testing.T) {
+	cs, srv := newPipe(t)
+	conn, _ := connect(t, cs, srv)
+	defer conn.CloseNow()
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- conn.WriteText(context.Background(), []byte("x")) }()
+	// Reading one header byte proves the first writer owns the writer lock,
+	// while net.Pipe keeps the rest of its header write blocked.
+	if _, err := srv.br.ReadByte(); err != nil {
+		t.Fatal(err)
+	}
+	allowed := make(chan struct{})
+	type result struct {
+		sent bool
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		sent, err := conn.WriteTextIf(context.Background(), []byte("stale"), func() bool {
+			select {
+			case <-allowed:
+				return false
+			default:
+				return true
+			}
+		})
+		done <- result{sent, err}
+	}()
+	close(allowed)
+	var remaining [6]byte // remaining header and one masked payload byte
+	if _, err := io.ReadFull(srv.br, remaining[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := <-done; got.sent || got.err != nil {
+		t.Fatalf("guarded stale write: %+v", got)
+	}
+}

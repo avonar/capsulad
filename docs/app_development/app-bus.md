@@ -36,9 +36,10 @@ Rules:
 - The first message must be `AppHello`; anything else is `INVALID_ARGUMENT`.
 - A second `Connect` for the same run replaces the first; the older stream is closed. An app
   therefore has exactly one live bus.
-- A connection that ends is treated as a **failure**, not a stop: the supervisor stops the
-  orphaned process and applies the restart policy. A clean exit requires closing the app
-  normally without losing the bus, or being stopped deliberately.
+- Loss of the current connection is treated as a **failure**, not a stop: the supervisor stops
+  the orphaned process and applies the restart policy. Teardown of a superseded connection does
+  not stop the run or affect calls assigned to its replacement. A clean exit requires closing the
+  app normally without losing the bus, or being stopped deliberately.
 - `AppReady` is idempotent; a duplicate `AppHello` on an established connection is ignored with
   a warning.
 
@@ -93,7 +94,9 @@ They are delivered on the same stream, in order, after the event that caused the
 `AppBusService.Call` is a bidirectional stream:
 
 ```text
-caller → daemon:  RoutedCallStart{target_app_id, grpc_service, rpc_name, timeout_ms}
+caller → daemon:  start{target_app_id, grpc_service, rpc_name, timeout_ms}
+                  or run_start{target_app_id, target_run_id, grpc_service,
+                               rpc_name, timeout_ms}
 caller → daemon:  request_message*            (bytes)
 caller → daemon:  half_close
 daemon → caller:  response_message*           (bytes)
@@ -102,17 +105,32 @@ daemon → caller:  end{grpc_status_code, detail}
 
 Rules and limits:
 
-- `RoutedCallStart` must be the only start message and the first one. A missing target, service
-  or RPC is `INVALID_ARGUMENT`.
-- The target must be a **ready** supervised app or a reachable built-in target. A target that is
-  not ready ends immediately with `UNAVAILABLE` and the detail `target app is not ready`.
+- The first frame must contain exactly one start variant. A missing target, service or RPC is
+  `INVALID_ARGUMENT`. `start` is app-scoped and must not contain `target_run_id`.
+- `run_start` requires a non-empty `target_run_id` and binds the call to that exact run of
+  `target_app_id`: the daemon resolves the run and the app together in one step and never
+  retargets. If the run is no longer the app's ready run (replaced, restarted, stopped), the
+  call ends `FAILED_PRECONDITION` with a detail telling the caller to repeat interface discovery.
+  A run id that belongs to another app is refused the same way. This prevents a request encoded
+  against an earlier descriptor from reaching a replacement run. Callers that learned an
+  interface from `AppInterfaceService` should pass the `run_id` from the same response.
+  Older daemons do not recognize `run_start` and reject the call before dispatch; they cannot
+  silently downgrade it to app-scoped routing.
+- The target must be a **ready** supervised app or a reachable built-in target. An app-scoped
+  target that is not ready ends immediately with `UNAVAILABLE` and the detail `target app is not
+  ready`. A run-bound target that is not ready ends `FAILED_PRECONDITION` instead.
 - `timeout_ms` 0 or absent selects the default deadline of **30 s**; larger values are capped at
   **5 minutes**. On expiry the caller receives `DEADLINE_EXCEEDED` and the target receives
   `IncomingCallCancel`.
 - The daemon relays frames in both directions; it does not interpret payloads. What the target
   serves is entirely the target's decision, including unknown methods.
-- A target disconnect fails in-flight calls with `UNAVAILABLE`; calls are never replayed to a new
-  process.
+- A target disconnect fails its connection's in-flight calls with `UNAVAILABLE`; calls are never
+  replayed to a new connection. Built-in runs also receive a new run ID on every start; stopping
+  one ends its in-flight calls with `UNAVAILABLE` before its replacement can handle requests.
+  Caller cancellation and deadline expiry instead report `CANCELLED` and `DEADLINE_EXCEEDED`.
+- A built-in call already known to be cancelled is rejected before dispatch or before entering
+  a mutating operation. Cancellation racing a mutation that has already started does not
+  promise rollback.
 - The caller's identity is derived from the socket peer and the optional `capsulad-run-id`
   metadata. A claim that contradicts peer credentials is `PERMISSION_DENIED`. The verified
   result is delivered to the target as `IncomingAppCall.caller_run_id`: a supervised run's id
@@ -143,11 +161,17 @@ Bounded on every hop:
 | Inbound control queue per connection | 128 messages | enqueue fails; the routed call ends `UNAVAILABLE` |
 | Queued responses per routed call | 32 frames | the relay fails the call; the app sees a cancelled call |
 | Inbound call dispatch queue (library) | 32 | the call is ended with `RESOURCE_EXHAUSTED` |
+| Queued inbound request frames per call (library) | 32 | the call ends `RESOURCE_EXHAUSTED`, including if its half-close cannot be queued |
 | Live inbound calls (library) | 64 | `RESOURCE_EXHAUSTED` |
 | Outbound frame queue (library) | 256 | `BUSY` from the sending call |
 
 Slow consumer, huge reply and fan-in storms therefore surface as explicit codes, not as
-unbounded memory.
+unbounded memory. When request buffering forces a call to end, the native runtime also wakes its
+cancellation watcher so an active handler can stop; the caller still receives
+`RESOURCE_EXHAUSTED`.
+If the outbound queue has no room even for a rejection, the native runtime closes both halves
+of the bus connection rather than leave the rejected call waiting for its deadline. The daemon
+then fails the connection's in-flight calls as on any other disconnect.
 
 ## Encoding on the wire
 
@@ -185,10 +209,16 @@ DescribeInterface{app_id, grpc_service}
      methods:[{rpc_name, summary, semantics_markdown}]}
 ```
 
-- `available` is true only while the app's selected run has sent `AppReady`; `run_id` is empty
-  otherwise.
-- The descriptor is a serialized `FileDescriptorSet` including its imports. Without one, the
-  interface is a name and a version only; raw protobuf callers still work.
+- `available` is true only while the app's selected run is supervised, ready and routable;
+  `run_id` is empty otherwise. Discovery pairs the installed interface metadata with that run
+  under the package lifecycle lock. Pass the `run_id` from the same `DescribeInterface` response
+  as `target_run_id`, so an exited or replaced run is refused rather than served by a stale
+  connection or a new process with a possibly different schema.
+- The descriptor is a serialized `FileDescriptorSet` including its imports. Native dynamic
+  registration accepts matching files with or without source locations and comments
+  (`--include_source_info`); other differences in a file already registered under the same
+  name are rejected. Without a descriptor, the interface is a name and a version only; raw
+  protobuf callers still work.
 - An interface is a name and a schema, not an endpoint. Callers always go through
   `AppBusService.Call`.
 
@@ -204,7 +234,7 @@ The canonical gRPC codes an app sees or sends on this path:
 | `NOT_FOUND` | 5 | Unknown app, service or method (target's decision). |
 | `PERMISSION_DENIED` | 7 | Identity mismatch, or an administrator-only operation attempted by an app. |
 | `RESOURCE_EXHAUSTED` | 8 | A bounded queue is full. |
-| `FAILED_PRECONDITION` | 9 | The app or target is in the wrong state (for example a stopped run). |
+| `FAILED_PRECONDITION` | 9 | The app or target is in the wrong state (for example a stopped run, or a run-bound target run that has been replaced; repeat discovery). |
 | `ABORTED` | 10 | A compare-and-swap revision was stale. |
 | `UNIMPLEMENTED` | 12 | The target does not implement the method. |
 | `INTERNAL` | 13 | The handler returned without ending the call, or an internal failure. |
@@ -222,3 +252,5 @@ contract violation, not a transport failure.
 - No broadcast: every call names one target app.
 - No app authentication tokens: identity is the connection itself, verified from the operating
   system's peer credentials.
+- No app-scoped fallback for a run-bound call: `run_start` requires `target_run_id`, and an
+  unmatched run is refused. The daemon never silently retargets.

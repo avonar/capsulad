@@ -15,8 +15,8 @@ import (
 	"capsulad/internal/manifest"
 )
 
-// A compiled-in app is a real run: READY on registration, EXITED after Stop,
-// with its teardown hook called exactly once and the stable run ID released.
+// A compiled-in app is a real run: STARTING on registration, READY after
+// initialization, and EXITED after Stop with its teardown called exactly once.
 func TestBuiltinRunLifecycle(t *testing.T) {
 	logs, err := logbus.New(ids.NewClock(), 16, "")
 	if err != nil {
@@ -33,21 +33,26 @@ func TestBuiltinRunLifecycle(t *testing.T) {
 		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
 	}
 	runID := "builtin:capsulad.clock"
-	run, err := sup.RegisterBuiltin(m, runID)
+	stopped := 0
+	run, err := sup.RegisterBuiltin(m, runID, func() { stopped++ })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.State != Ready || !run.Virtual {
+	if run.State != Starting || !run.Virtual {
 		t.Fatalf("builtin run = %+v", run)
 	}
+	if _, ok := sup.ReadyRun("capsulad.clock"); ok {
+		t.Fatal("builtin became ready before initialization")
+	}
+	if !sup.MarkReady(runID) {
+		t.Fatal("could not mark builtin ready")
+	}
 	if _, ok := sup.ReadyRun("capsulad.clock"); !ok {
-		t.Fatal("builtin is not ready")
+		t.Fatal("initialized builtin is not ready")
 	}
 	if got := len(sup.List("capsulad.clock")); got != 1 {
 		t.Fatalf("runs = %d", got)
 	}
-	stopped := 0
-	sup.BindBuiltinStop(runID, func() { stopped++ })
 	if !sup.Stop(runID) {
 		t.Fatal("stop refused")
 	}
@@ -63,8 +68,58 @@ func TestBuiltinRunLifecycle(t *testing.T) {
 	if len(states) < 2 || states[len(states)-1] != Exited {
 		t.Fatalf("states = %v, want a final EXITED", states)
 	}
-	if _, err := sup.RegisterBuiltin(m, runID); err != nil {
+	if _, err := sup.RegisterBuiltin(m, runID, nil); err != nil {
 		t.Fatalf("restart: %v", err)
+	}
+}
+
+// A stop triggered as soon as the run is published must see its teardown hook.
+func TestBuiltinStopHookInstalledBeforePublication(t *testing.T) {
+	logs, err := logbus.New(ids.NewClock(), 16, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := New(context.Background(), logs, ids.NewClock(), "", nil)
+	stopped := false
+	sup.SetCallbacks(func(run Run) {
+		if run.State == Starting {
+			sup.Stop(run.RunID)
+		}
+	}, nil)
+	m := &manifest.Manifest{ID: "test.builtin", Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin}}
+	if _, err := sup.RegisterBuiltin(m, "builtin:test", func() { stopped = true }); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("published run stopped without invoking its teardown hook")
+	}
+}
+
+func TestBuiltinCannotBecomeReadyWhileStopping(t *testing.T) {
+	logs, err := logbus.New(ids.NewClock(), 16, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := New(context.Background(), logs, ids.NewClock(), "", nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	m := &manifest.Manifest{ID: "test.builtin", Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin}}
+	if _, err := sup.RegisterBuiltin(m, "builtin:test", func() {
+		close(entered)
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- sup.Stop("builtin:test") }()
+	<-entered
+	if sup.MarkReady("builtin:test") {
+		close(release)
+		<-done
+		t.Fatal("stopping run accepted READY")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("stop refused")
 	}
 }
 
@@ -599,12 +654,14 @@ func TestBuiltinRunsAreListedOnceUnderTheirOwnApp(t *testing.T) {
 			Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin}}
 	}
 	clockID, ringID := "builtin:capsulad.clock", "builtin:capsulad.ring"
-	if _, err := sup.RegisterBuiltin(builtin("capsulad.clock"), clockID); err != nil {
+	if _, err := sup.RegisterBuiltin(builtin("capsulad.clock"), clockID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sup.RegisterBuiltin(builtin("capsulad.ring"), ringID); err != nil {
+	if _, err := sup.RegisterBuiltin(builtin("capsulad.ring"), ringID, nil); err != nil {
 		t.Fatal(err)
 	}
+	sup.MarkReady(clockID)
+	sup.MarkReady(ringID)
 
 	check := func(label string) {
 		t.Helper()
@@ -637,8 +694,9 @@ func TestBuiltinRunsAreListedOnceUnderTheirOwnApp(t *testing.T) {
 	if got := sup.List("capsulad.clock"); len(got) != 0 {
 		t.Fatalf("stopped clock is still listed: %+v", got)
 	}
-	if _, err := sup.RegisterBuiltin(builtin("capsulad.clock"), clockID); err != nil {
+	if _, err := sup.RegisterBuiltin(builtin("capsulad.clock"), clockID, nil); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
+	sup.MarkReady(clockID)
 	check("after stop and restart")
 }

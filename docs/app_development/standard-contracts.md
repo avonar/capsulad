@@ -17,6 +17,7 @@ Calling a standard contract:
 
 ```text
 target_app_id = "capsulad.clock"
+target_run_id = "<run_id from ListInterfaces>"     # optional; recommended
 grpc_service  = "capsulad.contracts.clock.v1.ClockService"
 rpc_name      = "GetState"
 request       = serialized GetStateRequest (empty message)
@@ -24,9 +25,11 @@ request       = serialized GetStateRequest (empty message)
 
 ```go
 // Go: raw protobuf is always available, even without a descriptor.
-// Call is (ctx, targetAppID, service, rpc, requestBytes, timeout); the last
-// argument is a time.Duration budget, 0 for no deadline beyond the context.
-reply, err := client.Call(ctx, "capsulad.clock",
+// CallToRun is (ctx, targetAppID, targetRunID, service, rpc, requestBytes,
+// timeout); the last argument is a time.Duration budget, 0 for no deadline
+// beyond the context. Call (without the run) keeps app-scoped routing.
+runID := "<the run_id from ListInterfaces or DescribeInterface>"
+reply, err := client.CallToRun(ctx, "capsulad.clock", runID,
     "capsulad.contracts.clock.v1.ClockService", "GetState", nil, 5*time.Second)
 if err != nil {
     log.Fatal(err)
@@ -46,7 +49,12 @@ The three contract services are present in the framework's embedded descriptor s
 calls work out of the box in every binding. Raw protobuf calls work regardless.
 
 Discover them at runtime through `AppInterfaceService.ListInterfaces` and
-`DescribeInterface`; `available` tells you whether the target's run is ready.
+`DescribeInterface`; `available` tells you whether the target's run is ready. Use the reported
+`run_id` as `target_run_id` (Go `CallToRun`/`CallJSONToRun`/`StreamToRun`, or the raw
+`RoutedCallStart.target_run_id` field) so a restart or replacement is refused instead of
+receiving a request encoded for the earlier schema. The field is optional: the script hosts'
+`routed` helpers and other app-scoped callers keep working, but they do not get this
+stale-schema guard.
 
 ## Clock
 
@@ -360,7 +368,7 @@ owned by the audio service; see [audio.md](audio.md).
 | Goal | What to do |
 |---|---|
 | Publish a standard contract | Add `[[interfaces]]` with the contract service name, add the matching `provides` hint, implement every RPC on the app bus. |
-| Call a standard contract | Routed call to the provider's app ID and the contract service name. |
-| Discover providers | `AppInterfaceService.ListInterfaces{running_only: true}` and filter by `grpc_service`. |
+| Call a standard contract | Routed call to the provider's app ID and contract service name, bound to the discovered `run_id` where the SDK supports it. |
+| Discover providers | `AppInterfaceService.ListInterfaces{running_only: true}` and filter by `grpc_service`; keep each row's `run_id`. |
 | Read documentation | `AppInterfaceService.DescribeInterface{app_id, grpc_service}`. |
 | Check compatibility | A provider that does not implement a method must end that call with `UNIMPLEMENTED`; consumers must treat it as "not supported", not as an error to retry. |

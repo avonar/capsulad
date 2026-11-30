@@ -131,6 +131,16 @@ int32_t capsulad_shim_call_start_meta(capsulad_handle client,
                                       const uint8_t *headers_json, size_t headers_len,
                                       capsulad_handle *out_call,
                                       char *err, size_t err_len);
+int32_t capsulad_shim_call_start_routed_run(
+    capsulad_handle client,
+    const char *target_app_id, size_t target_app_id_len,
+    const char *target_run_id, size_t target_run_id_len,
+    const char *service, size_t service_len,
+    const char *method, size_t method_len,
+    int32_t kind, uint32_t timeout_ms, capsulad_handle *out_call,
+    char *err, size_t err_len);
+int capsulad_shim_has_call_wait_cancel(void);
+int32_t capsulad_shim_call_wait_cancel(capsulad_handle call);
 int32_t capsulad_shim_base64_encode(const uint8_t *data, size_t len, int32_t flags,
                                     capsulad_buf *out, char *err, size_t err_len);
 int32_t capsulad_shim_base64_decode(const uint8_t *data, size_t len, int32_t flags,

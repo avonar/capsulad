@@ -21,6 +21,7 @@ import (
 	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/settings"
+	"capsulad/internal/supervisor"
 	"capsulad/internal/uichanges"
 	"capsulad/internal/version"
 )
@@ -507,6 +508,8 @@ type appInterfaceService struct {
 }
 
 func (s *appInterfaceService) ListInterfaces(ctx context.Context, req *frameworkv1.ListAppInterfacesRequest) (*frameworkv1.ListAppInterfacesResponse, error) {
+	s.d.pkgMu.Lock()
+	defer s.d.pkgMu.Unlock()
 	out := &frameworkv1.ListAppInterfacesResponse{}
 	apps := s.d.reg.List()
 	if req.AppId != "" {
@@ -517,7 +520,7 @@ func (s *appInterfaceService) ListInterfaces(ctx context.Context, req *framework
 		apps = []*registry.App{app}
 	}
 	for _, app := range apps {
-		runID, running := s.d.bus.ReadyApp(app.ID())
+		runID, running := s.d.readyInterfaceRun(app.ID())
 		if req.RunningOnly && !running {
 			continue
 		}
@@ -532,6 +535,10 @@ func (s *appInterfaceService) ListInterfaces(ctx context.Context, req *framework
 }
 
 func (s *appInterfaceService) DescribeInterface(ctx context.Context, req *frameworkv1.DescribeAppInterfaceRequest) (*frameworkv1.AppInterfaceDescription, error) {
+	// Package replacement and launch both hold pkgMu. Keep the installed
+	// metadata and the ready run in the same lifecycle snapshot.
+	s.d.pkgMu.Lock()
+	defer s.d.pkgMu.Unlock()
 	app, ok := s.d.reg.Get(req.AppId)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "application is not installed")
@@ -540,7 +547,7 @@ func (s *appInterfaceService) DescribeInterface(ctx context.Context, req *framew
 	if !ok {
 		return nil, status.Error(codes.NotFound, "interface is not declared by this application")
 	}
-	runID, running := s.d.bus.ReadyApp(req.AppId)
+	runID, running := s.d.readyInterfaceRun(req.AppId)
 	desc := &frameworkv1.AppInterfaceDescription{
 		Info: &frameworkv1.AppInterfaceInfo{
 			AppId: req.AppId, RunId: runID, GrpcService: iface.Service,
@@ -556,6 +563,21 @@ func (s *appInterfaceService) DescribeInterface(ctx context.Context, req *framew
 		})
 	}
 	return desc, nil
+}
+
+// readyInterfaceRun rejects a bus endpoint left behind by a reaped process.
+// The caller holds pkgMu, so a package cannot be replaced between checking
+// the supervisor identity and reading the descriptor that belongs to it.
+func (d *Daemon) readyInterfaceRun(appID string) (string, bool) {
+	runID, ok := d.bus.ReadyApp(appID)
+	if !ok {
+		return "", false
+	}
+	run, ok := d.sup.Get(runID)
+	if !ok || run.AppID != appID || (run.State != supervisor.Starting && run.State != supervisor.Ready) {
+		return "", false
+	}
+	return runID, true
 }
 
 // methodSummary finds a line mentioning the RPC name in the app's markdown.

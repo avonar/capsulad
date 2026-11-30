@@ -472,7 +472,10 @@ Details are in [settings-actions.md](settings-actions.md).
 
 `ListAppInterfacesRequest` = `{app_id?, running_only}`.
 `AppInterfaceInfo` = `{app_id, run_id, grpc_service, interface_version, available, summary}`;
-`available` is true only while the selected run has sent `AppReady`.
+`available` is true only while the selected run has sent `AppReady`. Keep that `run_id` with the
+described contract: `RoutedCallStart.target_run_id` binds a later call to the same run and is
+refused with `FAILED_PRECONDITION` after a replacement or stop instead of reaching a new
+process with an older schema.
 
 `DescribeAppInterfaceRequest` = `{app_id, grpc_service}`.
 `AppInterfaceDescription` = `{info, file_descriptor_set (bytes), documentation_markdown,
@@ -491,7 +494,9 @@ authorization: the daemon decides which declared interfaces are reachable, and t
 handler receives `IncomingAppCall.caller_run_id` (Go: `ServerCall.CallerRunID()`) — a supervised
 run id, `pid:<pid>` for a non-app local caller, or empty. A handler that serves a privileged
 interface must authorize that identity against framework run data and refuse otherwise. See
-[security.md](security.md#routed-calls-and-trust).
+[security.md](security.md#routed-calls-and-trust). `RoutedCallStart.target_run_id` is an
+optional dispatch binding, not an authentication claim: it pins the call to one run so a
+replacement cannot receive it, but the handler must still authorize the caller.
 
 See [app-bus.md](app-bus.md) for the message tables, identity rules, deadlines and limits.
 

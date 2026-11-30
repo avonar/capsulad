@@ -29,7 +29,12 @@ const (
 	TypeRemoteTurn    Type = "remote_turn"
 	TypeAnnounce      Type = "announce"
 	TypeAlarms        Type = "alarms"
+	TypePlugin        Type = "plugin"
 )
+
+// FeaturePlugins identifies plugin-to-plugin message support. The app does
+// not advertise it because it does not handle those messages.
+const FeaturePlugins = "plugins"
 
 // Encoding is a raw PCM encoding. The protocol only defines LINEAR16 for the
 // device path in this app.
@@ -77,7 +82,39 @@ type Hello struct {
 	Location        string      `json:"location,omitempty"`
 	TimeZone        string      `json:"timezone,omitempty"`
 	Features        []string    `json:"features,omitempty"`
-	AgentVersion    string      `json:"agent_version,omitempty"`
+	// PluginTools are the functions of the built-in plugin bridge. The server
+	// offers them to the model; a call arrives as a Command whose Action is
+	// the tool name.
+	PluginTools  []PluginTool `json:"plugin_tools,omitempty"`
+	AgentVersion string       `json:"agent_version,omitempty"`
+}
+
+// PluginTool is one function announced in the hello.
+type PluginTool struct {
+	Plugin      string        `json:"plugin"`
+	Name        string        `json:"name"`
+	Description string        `json:"description"`
+	Params      []PluginParam `json:"params,omitempty"`
+}
+
+// PluginParam is an argument of a PluginTool. The server accepts string,
+// integer, number and boolean types.
+type PluginParam struct {
+	Name        string   `json:"name"`
+	Type        string   `json:"type"`
+	Description string   `json:"description,omitempty"`
+	Required    bool     `json:"required,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Minimum     *float64 `json:"minimum,omitempty"`
+	Maximum     *float64 `json:"maximum,omitempty"`
+}
+
+// PluginMessage carries data between the two halves of a plugin. The built-in
+// bridge has no server half; it decodes the frame so the advertised plugin
+// feature is wire-complete, and ignores data it has no handler for.
+type PluginMessage struct {
+	Plugin string          `json:"plugin"`
+	Data   json.RawMessage `json:"data"`
 }
 
 // Ready is the server's acceptance of Hello.
@@ -212,6 +249,7 @@ type Message struct {
 	Error         *Error         `json:"error,omitempty"`
 	Announce      *Announce      `json:"announce,omitempty"`
 	Alarms        *Alarms        `json:"alarms,omitempty"`
+	Plugin        *PluginMessage `json:"plugin,omitempty"`
 }
 
 // Validate checks that the payload matches the message type.
@@ -241,6 +279,8 @@ func (m *Message) Validate() error {
 		if m.Alarms != nil {
 			return m.Alarms.validate()
 		}
+	case TypePlugin:
+		ok = m.Plugin != nil && m.Plugin.Plugin != ""
 	case TypeTurnStart, TypeTurnEnd, TypeTurnCancel, TypeListenEnd, TypeInterrupted, TypeTurnComplete:
 		ok = true
 	default:

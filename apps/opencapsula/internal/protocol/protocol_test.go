@@ -34,6 +34,35 @@ func TestHelloRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPluginAnnouncementWireRoundTrip(t *testing.T) {
+	hello := &Hello{
+		ProtocolVersion: Version,
+		DeviceID:        "dev-1",
+		InputFormat:     DeviceInputFormat,
+		Features:        []string{FeaturePlugins},
+		PluginTools: []PluginTool{{
+			Plugin: "capsulad", Name: "apps_list", Description: "List interfaces",
+			Params: []PluginParam{{Name: "app_id", Type: "string", Required: true}},
+		}},
+	}
+	wire, err := Encode(&Message{Type: TypeHello, Hello: hello})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), `"plugin_tools":[{"plugin":"capsulad","name":"apps_list"`) {
+		t.Fatalf("plugin announcement wire shape = %s", wire)
+	}
+	message, err := Decode(wire)
+	if err != nil || message.Hello == nil || len(message.Hello.PluginTools) != 1 ||
+		message.Hello.PluginTools[0].Params[0].Name != "app_id" {
+		t.Fatalf("plugin hello round trip = %+v, %v", message, err)
+	}
+	command, err := Decode([]byte(`{"type":"command","turn_id":"t","command":{"id":"c","action":"apps_list","args":{"app_id":"app"}}}`))
+	if err != nil || command.Command == nil || command.Command.Action != "apps_list" {
+		t.Fatalf("forwarded tool command = %+v, %v", command, err)
+	}
+}
+
 func TestReadyRoundTrip(t *testing.T) {
 	payload := []byte(`{"type":"ready","ready":{"session_id":"s-1","server_vad":true,
 		"output_format":{"encoding":"LINEAR16","sample_rate_hertz":24000,"channels":1}}}`)

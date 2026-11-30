@@ -24,8 +24,12 @@ Assets page -> upload beep.wav with the asset id audio/beep.wav
 ```
 
 Any standard RIFF/WAVE file with 16-bit PCM or 32-bit IEEE float samples is
-accepted; mono and multichannel files are resampled by the framework mixer. The
-The app caps one sound at 8 MiB. Assets are warmed into a bounded in-memory cache at startup, so a press does not wait for the shared store read. A press opens the speaker stream, submits its first PCM frame before the ring/segment visual setup, then streams the rest from the input loop. A missing, malformed or oversized file is logged and shows dashes; it does not end the run.
+accepted; mono and multichannel files are resampled by the framework mixer.
+
+The app caps one sound at 8 MiB and warms a bounded cache at startup. Cache
+misses and changed assets still require a read. It submits the first PCM
+chunk before ring/segment setup, then streams the rest from the input loop.
+A missing, malformed or oversized file shows dashes and is logged.
 
 ## Settings
 
@@ -66,12 +70,19 @@ A short centre tap can also be the first contact of a built-in gesture; the
 framework resolves that gesture on the following edge, exactly as documented in
 the speaker behaviour contract.
 
+On Mini, an isolated short tap waits up to 250 ms after release for a
+possible swipe before delivering its key edges (700 ms on older daemons).
+A winning swipe still suppresses its constituent edges. Full raw capture
+would deliver edges immediately but take over volume and microphone controls,
+so Soundboard retains partial capture. This is an input arbitration bound,
+not a physical press-to-audio measurement.
+
 ## Build, install, verify
 
 ```sh
 make capsulad-cli
 sh apps/soundboard/build.sh
-capsulad-cli app install build/apps/org.capsulad.soundboard-0.1.0.tar.gz
+capsulad-cli app install build/apps/org.capsulad.soundboard-0.1.1.tar.gz
 capsulad-cli app start org.capsulad.soundboard
 ```
 

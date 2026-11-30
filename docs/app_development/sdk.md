@@ -63,16 +63,18 @@ Rules that hold for every binding:
   `capsulad_abi_major()`, `capsulad_abi_minor()` and `capsulad_version()` report identity.
 
 The table covers: client connect/close, descriptor registration, client info, unary JSON and
-unary protobuf, call start (direct, routed and with metadata), send JSON/protobuf, half-close,
-recv JSON/protobuf, end, cancel, retain/release, call info/status, bus open/close/ready, bus
-notification of invocation and action results, the four audio functions, `buf_free`,
-`last_error`, `handle_info`, an outbound HTTP/1.1 client (open/request/cancel/close), a remote
-gRPC client, encoding/crypto/URL primitives, then — appended in that order — the networking
-surface: `tcp_open`, the six stream functions, the four UDP functions, the six listener
-functions and the three mDNS functions. Append order after `http_cancel` is fixed, so a newly
-added entry point can never shift an older pointer. The HTTP, remote gRPC, primitive and
-networking pointers are appended after `handle_info`; a binding built against an earlier
-revision sees them as absent (`capsulad_api_size()` is the authority, not a version check).
+unary protobuf, call start (direct, routed, run-bound and with metadata), send JSON/protobuf,
+half-close, recv JSON/protobuf, end, cancel, retain/release, call info/status, bus
+open/close/ready, bus notification of invocation and action results, the four audio functions,
+`buf_free`, `last_error`, `handle_info`, an outbound HTTP/1.1 client
+(open/request/cancel/close), a remote gRPC client, encoding/crypto/URL primitives, the
+networking surface (`tcp_open`, the six stream functions, the four UDP functions, the six
+listener functions and the three mDNS functions), then `call_start_routed_run` and
+`call_wait_cancel`. Append
+order after `http_cancel` is fixed, so a newly added entry point can never shift an older
+pointer. The HTTP, remote gRPC, primitive and networking pointers are appended after
+`handle_info`; a binding built against an earlier revision sees them as absent
+(`capsulad_api_size()` is the authority, not a version check).
 
 ### Handles and lifetimes
 
@@ -80,7 +82,7 @@ revision sees them as absent (`capsulad_api_size()` is the authority, not a vers
 |---|---|---|
 | client | `client_connect(socket, run_id, app_id, timeout_ms)` | `client_close` |
 | bus | `bus_open(client, callbacks)` | `bus_close` |
-| call | `call_start`, `call_start_routed`, `mdns_browse_open`, `audio_capture_open`, `audio_playback_open`, or handed to `on_call` | `call_release` (or `call_end`/`call_cancel` on an outbound call) |
+| call | `call_start`, `call_start_routed`, `call_start_routed_run`, `mdns_browse_open`, `audio_capture_open`, `audio_playback_open`, or handed to `on_call` | `call_release` (or `call_end`/`call_cancel` on an outbound call) |
 | stream | `tcp_open`, `listener_accept` | `stream_close` |
 | udp | `udp_open` | `udp_close` |
 | listener | `listener_open` | `listener_close` |
@@ -149,8 +151,9 @@ calling thread; it is diagnostic, not an error object.
 - `call_recv_json` / `call_recv_proto` take their own bound: `0xFFFFFFFF` waits until data or a
   terminal event, `0` polls, any other value is a millisecond bound. A receive timeout returns
   `TIMEOUT` and leaves the call open, so a poll loop can keep reading.
-- `call_cancel` cancels immediately and unblocks a reader. Cancelling after the call ended is a
-  no-op.
+- `call_cancel` cancels immediately and unblocks a reader with `CANCELLED`. For an inbound
+  call it also wakes `call_wait_cancel` with `CANCELLED` and sends gRPC code 1 to the caller.
+  Cancelling after the call ended is a no-op.
 - Routed calls default to a 30 s deadline and are capped at 5 minutes unless the caller passes
   a shorter timeout.
 - Stream, UDP and listener calls share one convention: `0` polls once, `0xFFFFFFFF` waits
@@ -160,6 +163,20 @@ calling thread; it is diagnostic, not an error object.
   control budget. See [network.md](network.md#availability-and-abi).
 - Losing the framework connection fails every in-flight call with `UNAVAILABLE`. Calls are
   never replayed to a new process.
+- Go inbound handlers continue to dispatch on older ABI 1.0 tables without
+  `call_wait_cancel`. Calls already known to be cancelled are skipped before dispatch; a
+  legacy successful request half-close is not itself a terminal call. With `call_wait_cancel`,
+  handler contexts also cancel independently of `Recv`, including when the runtime ends a call
+  because its request queue overflowed. On older tables, cancellation is observed by `Recv` or
+  `RecvJSON`.
+- An inbound call's first terminal reason and gRPC status are retained together; a later handler
+  end or cancellation does not replace them.
+- Ending an inbound call also wakes a pending request reader. A successful local end drains
+  already-queued request frames in order before reporting end of stream; a later disconnect
+  does not replace the call's first terminal status.
+- The AppBus uses a dedicated connection so closing an overloaded session interrupts even
+  flow-controlled writes. Its bounded outbound queue reserves space for accepted calls' terminal
+  replies; if even a rejection cannot be queued, the session disconnects with `TRANSPORT`.
 
 ### Encoding: reflection JSON versus protobuf
 
@@ -183,6 +200,12 @@ api->client_register_descriptors(client, set_bytes, set_len);
 ```
 
 Script hosts expose the same call: `capsulad.registerDescriptors(bytes)`.
+Descriptor registration rejects files that conflict with an already registered or embedded
+file of the same name; it does not silently substitute the existing schema.
+
+The Go run-bound unary JSON and protobuf helpers require exactly one response message,
+including a valid zero-byte protobuf message. A successful end with zero or multiple messages
+is an error.
 
 ### Audio fast path
 
@@ -253,8 +276,9 @@ origin only (`https://host[:port]` or `http://host[:port]`): `https` verifies TL
 same meaning as HTTP), `ca_pem`, `server_name`, and
 `connect_timeout_ms` (default 10000). The handle supports `client_close`, `client_info`,
 `client_register_descriptors`, `client_unary*`, `call_start`, `call_start_meta`, send/recv and
-half-close. `bus_open` and `call_start_routed` return `INVALID_ARGUMENT` because a remote
-channel has no app bus, and no `capsulad-run-id` metadata is sent. `client_unary` JSON needs a
+half-close. `bus_open`, `call_start_routed` and `call_start_routed_run` return
+`INVALID_ARGUMENT` because a remote channel has no app bus, and no `capsulad-run-id` metadata is
+sent. `client_unary` JSON needs a
 descriptor registered with `client_register_descriptors`; `client_unary_proto` and raw calls
 need none. `call_start_meta` validates lowercase ASCII metadata (no CR/LF, no `-bin` keys) and
 rejects names owned by the protocol — `content-type`, `te`, `trailer`, `grpc-timeout`,
@@ -510,7 +534,7 @@ if !authorized {
 | `AudioState`, `ListAudioEndpoints`, `UserSettings` | read-only state helpers |
 | `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
-| `Call`, `CallJSON`, `Stream`, `OpenStream`, `OpenBidi` | routed calls and framework streams |
+| `Call`, `CallJSON`, `Stream`, `CallToRun`, `CallJSONToRun`, `StreamToRun`, `OpenStream`, `OpenBidi` | routed calls, run-bound routed calls and framework streams |
 | `RegisterDescriptors(set)` | enable the JSON path for your own messages |
 | `NotifyInvocationResult`, `NotifyActionResult` | acknowledgements |
 
@@ -538,6 +562,18 @@ the same `MicChunk` events: format announcement, PCM chunks and notices.
 values. Both take a trailing `time.Duration` call timeout; `0` means no deadline beyond the
 context. `Stream`/`OpenStream`/`OpenBidi` return a `*Stream` with `Send`, `SendJSON`,
 `HalfClose`, `Recv`, `RecvJSON`, `Close`. `Recv` returns `io.EOF` at the end of a stream.
+
+`CallToRun`, `CallJSONToRun` and `StreamToRun` are the same calls bound to an exact target run.
+Pass the `run_id` returned by `AppInterfaceService.ListInterfaces`/`DescribeInterface`; the
+daemon refuses the call with `FAILED_PRECONDITION` if that run is no longer the app's ready run
+instead of sending the request to a replacement. `CallToRun`/`CallJSONToRun` are unary only:
+when the method contract is registered, the native layer rejects a streaming method
+(`INVALID_ARGUMENT`) rather than consuming only its first message. `StreamToRun` derives the
+stream kind from the registered descriptor (BIDI without one). The run-bound entry point is
+appended to the ABI 1.0 table; a Go binding against an older runtime returns `UNSUPPORTED` for
+these helpers while ordinary app-scoped calls keep working. JSON run-bound calls need the target
+descriptor registered on that client; an app that calls several targets should either register
+all of them once or open a fresh client per call so pools never mix schemas.
 
 `SetMasterVolume` is an ordinary JSON unary call, not a PCM path. The value is the same 0–1
 control position the keys and Web UI use; the mixer converts it once to a 60 dB logarithmic gain,
@@ -633,6 +669,7 @@ TLS stack of its own: the upgrade is one HTTP/1.1 request written directly to th
 | `websocket.Dial(ctx, stream, websocket.Options{Host, Path, Token, MaxMessageBytes})` | Performs the client handshake. `Token` becomes `Authorization: Bearer`; a 401 is `ErrUnauthorized`, any other non-101 response is `ErrHandshake`. |
 | `(*Conn) ReadMessage(ctx) (Opcode, []byte, error)` | Reads the next complete data message. Only one goroutine reads. Pings are answered and a peer close returns `*websocket.CloseError`; `ErrProtocol` and `ErrMessageTooBig` identify framing failures. `OpText` and `OpBinary` let a protocol distinguish JSON from raw audio. |
 | `(*Conn) WriteText(ctx, payload)`, `WriteBinary(ctx, payload)`, `WritePing(ctx, payload)` | Client frames, masked as RFC 6455 requires. Writes are serialized and safe from any goroutine. |
+| `(*Conn) WriteTextIf(ctx, payload, allow) (bool, error)` | Acquires the serialized writer, then calls `allow` immediately before framing. False emits no bytes and returns false; true writes the whole frame with `ctx`, without consulting the predicate mid-write. Keep `allow` fast and nonblocking. |
 | `(*Conn) Close(ctx)`, `CloseNow()` | Normal close frame plus stream close, or an immediate drop. |
 
 No extension is offered, so a server that selects one (for example permessage-deflate) is
@@ -1135,7 +1172,7 @@ var wav = capsulad.readPackageFile("audio/ding.wav");
 | `cancel()` | Cancel the call. |
 | `status()` | `{code, detail}` of the terminal gRPC status. |
 | `info` | Inbound calls only, set at construction: `{call_id, caller_run_id, grpc_service, rpc_name, deadline_monotonic_ns}`. The relay leaves `deadline_monotonic_ns` at `0`; rely on `cancel` instead. `null` for calls you opened. |
-| `callInfo()` | `{kind, direction, service, method, target_app_id, routed, call_id, grpc_code, ended}` describing the call object itself. |
+| `callInfo()` | `{kind, direction, service, method, target_app_id, target_run_id, routed, call_id, grpc_code, ended}` describing the call object itself. |
 
 `Call` objects opened by `capsulad.openPlayback` additionally expose `writePCM(bytes)` (Uint8Array), which sends whole interleaved PCM frames through the native binary path and returns the same `Call`.
 

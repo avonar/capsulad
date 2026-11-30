@@ -46,6 +46,9 @@ type internalTarget struct {
 	runID   string
 	appID   string
 	handler InternalHandler
+	ctx     context.Context
+	cancel  context.CancelFunc
+	active  sync.WaitGroup
 }
 
 type Hooks struct {
@@ -69,6 +72,7 @@ type Bus struct {
 	conns    map[string]*conn
 	byApp    map[string]*conn
 	internal map[string]*internalTarget
+	retiring map[string]bool
 	calls    map[string]*call
 	closed   bool
 }
@@ -77,7 +81,7 @@ func New(logs *logbus.Bus, resolve ResolveFunc, hooks Hooks) *Bus {
 	return &Bus{
 		logs: logs, resolve: resolve, hooks: hooks,
 		conns: map[string]*conn{}, byApp: map[string]*conn{},
-		internal: map[string]*internalTarget{}, calls: map[string]*call{},
+		internal: map[string]*internalTarget{}, retiring: map[string]bool{}, calls: map[string]*call{},
 	}
 }
 
@@ -219,8 +223,12 @@ func (b *Bus) writer(c *conn) {
 }
 
 func (b *Bus) markReady(c *conn) {
-	c.ready.Store(true)
 	b.mu.Lock()
+	if b.conns[c.runID] != c {
+		b.mu.Unlock()
+		return
+	}
+	c.ready.Store(true)
 	b.byApp[c.appID] = c
 	b.mu.Unlock()
 	b.logs.Infof("bus", c.appID, "app-ready run=%s", c.runID)
@@ -232,7 +240,8 @@ func (b *Bus) markReady(c *conn) {
 
 func (b *Bus) unregister(c *conn) {
 	b.mu.Lock()
-	if b.conns[c.runID] == c {
+	current := b.conns[c.runID] == c
+	if current {
 		delete(b.conns, c.runID)
 	}
 	if b.byApp[c.appID] == c {
@@ -240,7 +249,7 @@ func (b *Bus) unregister(c *conn) {
 	}
 	var doomed []*call
 	for id, cl := range b.calls {
-		if cl.targetRunID == c.runID {
+		if cl.target == c {
 			doomed = append(doomed, cl)
 			delete(b.calls, id)
 		}
@@ -250,7 +259,7 @@ func (b *Bus) unregister(c *conn) {
 	for _, cl := range doomed {
 		cl.finish(int32(codes.Unavailable), "target app disconnected")
 	}
-	if b.hooks.OnDisconnect != nil {
+	if current && b.hooks.OnDisconnect != nil {
 		go b.hooks.OnDisconnect(c.runID, c.appID)
 	}
 }
@@ -267,21 +276,36 @@ func (b *Bus) RegisterInternal(appID, runID string, h InternalHandler) error {
 	if b.closed {
 		return fmt.Errorf("daemon is shutting down")
 	}
+	if b.retiring[appID] {
+		return fmt.Errorf("internal app %s is stopping", appID)
+	}
 	if old, ok := b.internal[appID]; ok {
 		return fmt.Errorf("internal app %s is already registered for run %s", appID, old.runID)
 	}
 	if c, ok := b.byApp[appID]; ok && c.ready.Load() {
 		return fmt.Errorf("app %s already has a connected ready run %s", appID, c.runID)
 	}
-	b.internal[appID] = &internalTarget{runID: runID, appID: appID, handler: h}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.internal[appID] = &internalTarget{runID: runID, appID: appID, handler: h, ctx: ctx, cancel: cancel}
 	return nil
 }
 
 // UnregisterInternal detaches a system app's routed-call endpoint.
 func (b *Bus) UnregisterInternal(appID string) {
 	b.mu.Lock()
+	target := b.internal[appID]
 	delete(b.internal, appID)
+	if target != nil {
+		b.retiring[appID] = true
+		target.cancel()
+	}
 	b.mu.Unlock()
+	if target != nil {
+		target.active.Wait()
+		b.mu.Lock()
+		delete(b.retiring, appID)
+		b.mu.Unlock()
+	}
 }
 
 func (b *Bus) internalTarget(appID string) (*internalTarget, bool) {
@@ -295,7 +319,7 @@ func (b *Bus) internalTarget(appID string) (*internalTarget, bool) {
 
 type call struct {
 	id          string
-	targetRunID string
+	target      *conn
 	callerRunID string
 	data        chan []byte
 	done        chan struct{}
@@ -335,6 +359,14 @@ func (b *Bus) Call(stream frameworkv1.AppBusService_CallServer) error {
 		return err
 	}
 	start := first.GetStart()
+	if runStart := first.GetRunStart(); runStart != nil {
+		if runStart.GetTargetRunId() == "" {
+			return status.Error(codes.InvalidArgument, "run_start requires target_run_id")
+		}
+		start = runStart
+	} else if start != nil && start.GetTargetRunId() != "" {
+		return status.Error(codes.InvalidArgument, "start must not contain target_run_id; use run_start")
+	}
 	if start == nil || start.GetTargetAppId() == "" || start.GetGrpcService() == "" || start.GetRpcName() == "" {
 		return status.Error(codes.InvalidArgument, "first RoutedCall message must be RoutedCallStart with target, service and rpc")
 	}
@@ -348,12 +380,25 @@ func (b *Bus) Call(stream frameworkv1.AppBusService_CallServer) error {
 		if err := authorize(stream.Context(), start.GetTargetAppId(), start.GetGrpcService()); err != nil {
 			return err
 		}
+		if !b.liveIdentity(target.runID, target.appID) {
+			return status.Error(codes.FailedPrecondition, "target run is no longer live; repeat interface discovery")
+		}
+		if runID := start.GetTargetRunId(); runID != "" && runID != target.runID {
+			// Never fall forward to a replacement registration.
+			return status.Error(codes.FailedPrecondition, "target run is not the current run of the system app; repeat interface discovery")
+		}
 		return b.callInternal(stream, start, target)
 	}
-	target, ok := b.readyConn(start.GetTargetAppId())
+	target, ok := b.boundConn(start.GetTargetAppId(), start.GetTargetRunId())
 	if !ok {
+		code, detail := codes.Unavailable, "target app is not ready"
+		if start.GetTargetRunId() != "" {
+			// A run-bound target is never retargeted: the caller's request
+			// and descriptor belong to the run it discovered.
+			code, detail = codes.FailedPrecondition, "target run is no longer ready; repeat interface discovery"
+		}
 		_ = stream.Send(&frameworkv1.RoutedCallResponse{Message: &frameworkv1.RoutedCallResponse_End{
-			End: &frameworkv1.AppCallEnd{GrpcStatusCode: int32(codes.Unavailable), Detail: "target app is not ready"},
+			End: &frameworkv1.AppCallEnd{GrpcStatusCode: int32(code), Detail: detail},
 		}})
 		return nil
 	}
@@ -377,10 +422,24 @@ func (b *Bus) Call(stream frameworkv1.AppBusService_CallServer) error {
 		callerRunID = fmt.Sprintf("pid:%d", creds.PID)
 	}
 	cl := &call{
-		id: ids.New("call"), targetRunID: target.runID, callerRunID: callerRunID,
+		id: ids.New("call"), target: target, callerRunID: callerRunID,
 		data: make(chan []byte, responseQueue), done: make(chan struct{}),
 	}
 	b.mu.Lock()
+	// Register against the same connection selected above while holding the
+	// unregister lock. Otherwise a disconnect between selection and
+	// registration could leave this call waiting until its deadline.
+	if b.conns[target.runID] != target || !b.liveIdentity(target.runID, target.appID) {
+		b.mu.Unlock()
+		code, detail := codes.Unavailable, "target app disconnected"
+		if start.GetTargetRunId() != "" {
+			code, detail = codes.FailedPrecondition, "target run is no longer ready; repeat interface discovery"
+		}
+		_ = stream.Send(&frameworkv1.RoutedCallResponse{Message: &frameworkv1.RoutedCallResponse_End{
+			End: &frameworkv1.AppCallEnd{GrpcStatusCode: int32(code), Detail: detail},
+		}})
+		return nil
+	}
 	b.calls[cl.id] = cl
 	b.mu.Unlock()
 
@@ -464,16 +523,51 @@ func (b *Bus) Call(stream frameworkv1.AppBusService_CallServer) error {
 // streaming is rejected because no system app exposes it; it is reported as
 // UNIMPLEMENTED rather than silently dropping frames.
 func (b *Bus) callInternal(stream frameworkv1.AppBusService_CallServer, start *frameworkv1.RoutedCallStart, target *internalTarget) error {
-	ctx := stream.Context()
+	ctx, cancelTarget := context.WithCancel(stream.Context())
+	stopCancel := context.AfterFunc(target.ctx, cancelTarget)
+	defer func() {
+		stopCancel()
+		cancelTarget()
+	}()
 	if ms := start.GetTimeoutMs(); ms > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 		defer cancel()
 	}
+	callError := func() error {
+		if target.ctx.Err() != nil {
+			return status.Error(codes.Unavailable, "target app disconnected")
+		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		return nil
+	}
 	var request []byte
 	called := false
 	for {
-		msg, err := stream.Recv()
+		type recvResult struct {
+			msg *frameworkv1.RoutedCallRequest
+			err error
+		}
+		result := make(chan recvResult, 1)
+		go func() {
+			msg, err := stream.Recv()
+			result <- recvResult{msg, err}
+		}()
+		var msg *frameworkv1.RoutedCallRequest
+		var err error
+		select {
+		case r := <-result:
+			msg, err = r.msg, r.err
+		case <-target.ctx.Done():
+			return callError()
+		case <-ctx.Done():
+			return callError()
+		}
+		if err := callError(); err != nil {
+			return err
+		}
 		if err == io.EOF {
 			break
 		}
@@ -492,22 +586,54 @@ func (b *Bus) callInternal(stream frameworkv1.AppBusService_CallServer, start *f
 			called = true
 		case *frameworkv1.RoutedCallRequest_HalfClose:
 			goto invoke
-		case *frameworkv1.RoutedCallRequest_Start:
+		case *frameworkv1.RoutedCallRequest_Start, *frameworkv1.RoutedCallRequest_RunStart:
 			return status.Error(codes.InvalidArgument, "RoutedCallStart must be the only start message")
 		}
 	}
 invoke:
-	emit := func(payload []byte) error {
-		return stream.Send(&frameworkv1.RoutedCallResponse{Message: &frameworkv1.RoutedCallResponse_ResponseMessage{
-			ResponseMessage: payload,
-		}})
+	b.mu.Lock()
+	if b.internal[target.appID] != target {
+		b.mu.Unlock()
+		return status.Error(codes.Unavailable, "target app disconnected")
 	}
-	err := target.handler(ctx, start.GetGrpcService(), start.GetRpcName(), request, emit)
-	if err != nil {
-		if ctx.Err() != nil {
-			// The caller closed the stream while a watch was running.
-			return nil
+	if err := callError(); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	// Stop publishes its non-live state under the supervisor lock before
+	// unregistering the target. Recheck at admission, after reading the
+	// request, so a call waiting for its body cannot enter a stopping app.
+	if !b.liveIdentity(target.runID, target.appID) {
+		b.mu.Unlock()
+		return status.Error(codes.FailedPrecondition, "target run is no longer live; repeat interface discovery")
+	}
+	target.active.Add(1)
+	b.mu.Unlock()
+	emit := func(payload []byte) error {
+		// A transport write cannot be interrupted by the handler context. Keep
+		// it outside the lifetime teardown waits on, with at most one pending
+		// write per call. Returning from Call closes the transport stream.
+		sent := make(chan error, 1)
+		go func() {
+			sent <- stream.Send(&frameworkv1.RoutedCallResponse{Message: &frameworkv1.RoutedCallResponse_ResponseMessage{
+				ResponseMessage: payload,
+			}})
+		}()
+		select {
+		case err := <-sent:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
+	}
+	err := func() error {
+		defer target.active.Done()
+		return target.handler(ctx, start.GetGrpcService(), start.GetRpcName(), request, emit)
+	}()
+	if err := callError(); err != nil {
+		return err
+	}
+	if err != nil {
 		code := codes.Internal
 		detail := err.Error()
 		if st, ok := status.FromError(err); ok {
@@ -556,7 +682,7 @@ func (b *Bus) pumpRequests(stream frameworkv1.AppBusService_CallServer, target *
 				fail(codes.ResourceExhausted, err.Error())
 				return
 			}
-		case *frameworkv1.RoutedCallRequest_Start:
+		case *frameworkv1.RoutedCallRequest_Start, *frameworkv1.RoutedCallRequest_RunStart:
 			fail(codes.InvalidArgument, "RoutedCallStart must be the only start message")
 			return
 		}
@@ -570,7 +696,7 @@ func (b *Bus) handleReply(c *conn, reply *frameworkv1.AppCallReply) {
 	b.mu.Lock()
 	cl := b.calls[reply.GetCallId()]
 	b.mu.Unlock()
-	if cl == nil || cl.targetRunID != c.runID {
+	if cl == nil || cl.target != c {
 		b.logs.Warnf("bus", c.appID, "reply for unknown call %q ignored", reply.GetCallId())
 		return
 	}
@@ -596,10 +722,38 @@ func (b *Bus) readyConn(appID string) (*conn, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c, ok := b.byApp[appID]
-	if !ok || !c.ready.Load() {
+	if !ok || b.conns[c.runID] != c || !c.ready.Load() || !b.liveIdentity(c.runID, appID) {
 		return nil, false
 	}
 	return c, true
+}
+
+// boundConn resolves a routed target in one critical section. An empty runID
+// keeps the app-scoped behaviour; a non-empty runID must name a ready
+// connection owned by appID. The returned *conn is the exact dispatch target:
+// a replacement run that appears later is never substituted, so a request
+// encoded against an earlier descriptor cannot reach it.
+func (b *Bus) boundConn(appID, runID string) (*conn, bool) {
+	if runID == "" {
+		return b.readyConn(appID)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c, ok := b.conns[runID]
+	if !ok || c.appID != appID || !c.ready.Load() || !b.liveIdentity(runID, appID) {
+		return nil, false
+	}
+	return c, true
+}
+
+// liveIdentity checks the supervisor while the bus selection is protected
+// against connection replacement. Run IDs are unique across generations.
+func (b *Bus) liveIdentity(runID, appID string) bool {
+	if b.resolve == nil {
+		return true
+	}
+	resolvedApp, _, ok := b.resolve(runID)
+	return ok && resolvedApp == appID
 }
 
 // --- outbound control events ----------------------------------------------
@@ -684,6 +838,9 @@ func (b *Bus) Close() {
 		calls = append(calls, c)
 	}
 	b.calls = map[string]*call{}
+	for _, target := range b.internal {
+		target.cancel()
+	}
 	b.internal = map[string]*internalTarget{}
 	b.mu.Unlock()
 	for _, c := range all {

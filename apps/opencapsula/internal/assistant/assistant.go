@@ -44,7 +44,7 @@ const (
 
 // agentVersion is the build identity sent as agent_version. It is a build
 // constant, not a protocol version.
-const agentVersion = "0.2.0"
+const agentVersion = "0.4.0"
 
 // Assistant is the process-wide state. One instance serves one supervised run.
 type Assistant struct {
@@ -437,6 +437,7 @@ func (a *Assistant) hello(cfg config.Config, hardware surfaceHardware) *protocol
 		InputFormat:     protocol.DeviceInputFormat,
 		Capabilities:    capabilities,
 		Features:        []string{"remote_turn", "announce", "alarms"},
+		PluginTools:     pluginTools(hardware),
 		Language:        cfg.Language,
 		Location:        cfg.Location,
 		TimeZone:        cfg.Timezone,

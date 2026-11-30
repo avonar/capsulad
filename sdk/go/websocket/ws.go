@@ -331,6 +331,18 @@ func (c *Conn) WriteText(ctx context.Context, payload []byte) error {
 	return c.writeFrame(ctx, OpText, true, payload)
 }
 
+// WriteTextIf checks allow while holding the serialized writer, immediately
+// before writing a frame. A false result emits no bytes. Once allowed, ctx
+// controls the complete frame; the predicate is not consulted mid-write.
+func (c *Conn) WriteTextIf(ctx context.Context, payload []byte, allow func() bool) (bool, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if !allow() {
+		return false, nil
+	}
+	return true, c.writeFrameLocked(ctx, OpText, true, payload)
+}
+
 // WritePing sends a ping with a small payload.
 func (c *Conn) WritePing(ctx context.Context, payload []byte) error {
 	if len(payload) > 125 {
@@ -373,6 +385,10 @@ func (c *Conn) writeControl(ctx context.Context, op Opcode, payload []byte) erro
 func (c *Conn) writeFrame(ctx context.Context, op Opcode, fin bool, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	return c.writeFrameLocked(ctx, op, fin, payload)
+}
+
+func (c *Conn) writeFrameLocked(ctx context.Context, op Opcode, fin bool, payload []byte) error {
 
 	var hdr [14]byte
 	hdr[0] = byte(op)

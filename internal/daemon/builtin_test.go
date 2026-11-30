@@ -232,8 +232,8 @@ func TestBuiltinClockFailureIsScopedToRunGeneration(t *testing.T) {
 	}
 	var secondRun supervisor.Run
 	waitFor(t, 5*time.Second, "new clock run generation", func() bool {
-		run, ok := d.sup.Get(firstRun.RunID)
-		if ok && run.State == supervisor.Ready && run.StartedNS > firstRun.StartedNS {
+		run, ok := d.sup.ReadyRun(clockAppID)
+		if ok && run.RunID != firstRun.RunID {
 			secondRun = run
 			return true
 		}
@@ -254,8 +254,8 @@ func TestBuiltinClockFailureIsScopedToRunGeneration(t *testing.T) {
 	clock.failRun(secondGen, fmt.Errorf("generation-two failure"))
 	var thirdRun supervisor.Run
 	waitFor(t, 5*time.Second, "clock recovered once for generation two", func() bool {
-		run, ok := d.sup.Get(secondRun.RunID)
-		if ok && run.State == supervisor.Ready && run.StartedNS > secondRun.StartedNS {
+		run, ok := d.sup.ReadyRun(clockAppID)
+		if ok && run.RunID != secondRun.RunID {
 			thirdRun = run
 			return true
 		}
@@ -300,6 +300,7 @@ func TestBuiltinClockFailureCallbacksConvergeAcrossRestarts(t *testing.T) {
 			runs := d.sup.List(clockAppID)
 			return len(runs) == 1 && runs[0].State == supervisor.Ready
 		})
+		runID = d.SystemAppRunID(clockAppID)
 	}
 	clock.mu.Lock()
 	running := clock.running

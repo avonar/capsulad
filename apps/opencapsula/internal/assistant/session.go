@@ -47,6 +47,8 @@ type session struct {
 	remoteHistoryNext int
 	wireBlocked       bool
 	dismissEpoch      uint64
+	bridgePending     int    // guarded by mu; bounds plugin tool workers
+	commandPending    int    // bounds workers including rejected command result writes
 	commandSequence   uint64 // assigned by the websocket dispatcher
 
 	mu      sync.Mutex
@@ -239,11 +241,16 @@ func (s *session) dispatch(frame inboundFrame) {
 	case protocol.TypeListenEnd:
 		s.pushControl(control{kind: controlListenEnd, turnID: message.TurnID})
 	case protocol.TypeInterrupted:
+		s.mu.Lock()
+		if active := s.active; active != nil {
+			active.fencePluginCommands(message.TurnID)
+		}
+		s.mu.Unlock()
 		s.pushControl(control{kind: controlInterrupted, turnID: message.TurnID})
 	case protocol.TypeTurnComplete:
 		s.mu.Lock()
 		active := s.active
-		if active != nil && (message.TurnID == "" || message.TurnID == active.ID()) {
+		if active != nil && active.fencePluginCommands(message.TurnID) {
 			s.wireBlocked = true
 		}
 		s.mu.Unlock()
@@ -352,10 +359,12 @@ func (s *session) onActivation(item activationItem) {
 		s.a.forgetRelease(s.pending.activation.ID)
 	}
 	s.pending = &item
+	// Serialize barge-in cancellation with commitSurface's session lock:
+	// the old turn cannot commit an output after its replacement is queued.
+	active.Cancel()
 	s.mu.Unlock()
 	s.log.Printf("opencapsula: activation %s barges in on turn %s (%s)",
 		item.activation.ID, active.ID(), state)
-	active.Cancel()
 }
 
 func (s *session) onDismiss(action actionItem) {
@@ -425,12 +434,46 @@ func (s *session) drainActivations() {
 // gets scheduled. Surface workers pin completion until their bounded SDK
 // discovery resolves; the reader remains free to process PCM and dismissal.
 func (s *session) dispatchCommand(turnID string, command *protocol.Command, sequence uint64) {
+	if command == nil {
+		return
+	}
+	pluginTool := isPluginTool(command.Action)
+	command = normalizePluginCommand(command)
 	s.mu.Lock()
+	// Every command, including a refusal, needs a result write. Bound those
+	// writers before spawning; a peer that exceeds the bound loses the link
+	// rather than creating an unbounded number of blocked goroutines.
+	if s.commandPending >= 16 {
+		s.cancel()
+		s.mu.Unlock()
+		s.link.CloseNow()
+		return
+	}
+	s.commandPending++
 	active := s.active
 	var admitted error
 	var finish func()
+	var pluginCtx context.Context
 	if active == nil {
 		admitted = fmt.Errorf("command does not belong to an active turn")
+	} else if pluginTool && s.wireBlocked {
+		admitted = fmt.Errorf("plugin command requires an active local turn")
+	} else if pluginTool {
+		pluginCtx, admitted = active.pluginContext(turnID)
+		if admitted == nil && s.bridgePending >= 4 {
+			admitted = fmt.Errorf("too many pending plugin commands")
+			pluginCtx = nil
+		}
+		if admitted == nil && isSurfaceCommand(command.Action) {
+			finish = active.surfaceCommands.start()
+			if finish == nil {
+				admitted = fmt.Errorf("too many pending surface commands")
+				pluginCtx = nil
+			}
+		}
+		if admitted == nil {
+			s.bridgePending++
+		}
 	} else if admitted = active.admitCommand(turnID, command.Action); admitted == nil && isSurfaceCommand(command.Action) {
 		if s.wireBlocked || active.ctx.Err() != nil {
 			admitted = fmt.Errorf("surface command arrived after turn completion")
@@ -439,18 +482,33 @@ func (s *session) dispatchCommand(turnID string, command *protocol.Command, sequ
 		}
 	}
 	s.mu.Unlock()
-	go s.handleCommand(turnID, command, sequence, active, admitted, finish)
+	go s.handleCommand(turnID, command, sequence, active, admitted, finish, pluginCtx)
 }
 
-func (s *session) handleCommand(turnID string, command *protocol.Command, sequence uint64, active *turn, err error, finish func()) {
+func (s *session) handleCommand(turnID string, command *protocol.Command, sequence uint64, active *turn, err error, finish func(), pluginCtx context.Context) {
+	defer func() {
+		s.mu.Lock()
+		if pluginCtx != nil {
+			s.bridgePending--
+		}
+		s.commandPending--
+		s.mu.Unlock()
+	}()
 	var data map[string]any
 	if err == nil {
-		ctx, cancel := context.WithTimeout(active.ctx, commandBudget)
+		parent := active.ctx
+		if pluginCtx != nil {
+			parent = pluginCtx
+		}
+		ctx, cancel := context.WithTimeout(parent, commandBudget)
 		data, err = s.executeCommand(ctx, active, command, sequence)
 		cancel()
 	}
 	if finish != nil {
 		finish()
+	}
+	if pluginCtx != nil && pluginCtx.Err() != nil {
+		return
 	}
 	result := &protocol.CommandResult{ID: command.ID, OK: err == nil, Data: data}
 	if err != nil {
@@ -461,17 +519,25 @@ func (s *session) handleCommand(turnID string, command *protocol.Command, sequen
 	}
 	writeCtx, writeCancel := context.WithTimeout(s.ctx, commandResultWrite)
 	defer writeCancel()
-	err = s.link.SendMessage(writeCtx, &protocol.Message{
+	message := &protocol.Message{
 		Type:          protocol.TypeCommandResult,
 		TurnID:        turnID,
 		CommandResult: result,
-	})
+	}
+	if pluginCtx != nil {
+		_, err = s.link.SendMessageIf(writeCtx, message, func() bool { return pluginCtx.Err() == nil })
+	} else {
+		err = s.link.SendMessage(writeCtx, message)
+	}
 	if err != nil && s.ctx.Err() == nil {
 		s.log.Printf("opencapsula: command result for %s: %v", command.Action, err)
 	}
 }
 
 func (s *session) executeCommand(ctx context.Context, active *turn, command *protocol.Command, sequence uint64) (map[string]any, error) {
+	if data, handled, err := s.executeBridgeTool(ctx, command); handled {
+		return data, err
+	}
 	switch command.Action {
 	case commands.ActionVolumeGet:
 		state, err := s.a.client.AudioState(ctx)
@@ -576,7 +642,6 @@ func (s *session) executeCommand(ctx context.Context, active *turn, command *pro
 	case commands.ActionConversationEnd:
 		active.SetEnding()
 		return map[string]any{"ending": true}, nil
-
 	default:
 		return nil, fmt.Errorf("unsupported action %q", command.Action)
 	}

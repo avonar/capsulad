@@ -14,7 +14,6 @@ import (
 	"capsulad/internal/presentations"
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
-	"capsulad/internal/supervisor"
 )
 
 // feedbackTestDaemon builds the routing/presentation surface the framework
@@ -490,8 +489,8 @@ func TestRingAppStopStartRestoresBaseline(t *testing.T) {
 		t.Fatal("ring run was not stopped")
 	}
 	waitFor(t, 5*time.Second, "ring baseline reopened by the recovered run", func() bool {
-		run, ok := d.sup.Get(firstRun.RunID)
-		if !ok || run.State != supervisor.Ready || run.StartedNS <= firstRun.StartedNS {
+		run, ok := d.sup.ReadyRun(ringAppID)
+		if !ok || run.RunID == firstRun.RunID {
 			return false
 		}
 		sel := d.router.Current("light.ring.main")

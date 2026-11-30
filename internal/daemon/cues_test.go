@@ -162,29 +162,24 @@ func TestUISoundReachesSimulatorOutput(t *testing.T) {
 	d := &Daemon{ctx: ctx, audio: manager, dev: sim, logs: logs}
 
 	sink := sim.Audio().(interface{ LastOutput() []byte })
-	d.playUISound(sounds.MicrophoneLive())
-	waitFor(t, 2*time.Second, "cue output", func() bool {
-		raw := sink.LastOutput()
-		for i := 0; i+1 < len(raw); i += 2 {
-			if binary.LittleEndian.Uint16(raw[i:]) != 0 {
-				return true
+	d.playFeedbackCue(sounds.MicrophoneLive())
+	peak := 0
+	waitFor(t, 2*time.Second, "authored cue peak", func() bool {
+		for raw, i := sink.LastOutput(), 0; i+1 < len(raw); i += 2 {
+			v := int(int16(binary.LittleEndian.Uint16(raw[i:])))
+			if v < 0 {
+				v = -v
+			}
+			if v > peak {
+				peak = v
 			}
 		}
-		return false
+		return peak >= 15000
 	})
-	peak := 0
-	for raw, i := sink.LastOutput(), 0; i+1 < len(raw); i += 2 {
-		v := int(int16(binary.LittleEndian.Uint16(raw[i:])))
-		if v < 0 {
-			v = -v
-		}
-		if v > peak {
-			peak = v
-		}
-	}
-	// info.wav peaks at 23170 before the -8 dB UI trim, at unity master gain.
-	if peak < 6000 || peak > 13000 {
-		t.Fatalf("cue peak %d, want the trimmed authored level", peak)
+	// Microphone feedback uses the authored level, without the -8 dB trim
+	// reserved for other UI sounds.
+	if peak > 24000 {
+		t.Fatalf("cue peak %d, want the authored feedback level", peak)
 	}
 	waitFor(t, 2*time.Second, "cue stream closed", func() bool {
 		return len(manager.ActiveStreams()) == 0

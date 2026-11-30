@@ -234,7 +234,7 @@ func (p *Presentation) RenderRing(caps backend.RingCaps, nowNS uint64) ([]backen
 		return fitPixels(p.content.Pixels, caps.PixelCount), true
 	case ContentRingEffect:
 		t := float64(nowNS-p.effectStart) / 1e9
-		if px, ok := p.stockRing[p.content.PresetID].frame(caps.PixelCount, t); ok {
+		if px, ok := p.stockRing[p.content.PresetID].render(caps.PixelCount, t, stockRingLevel(p.content.Params)); ok {
 			if p.content.PresetID == "system.ring.assistant.listening" {
 				visible := false
 				for _, pixel := range px {
@@ -271,6 +271,30 @@ func fitPixels(in []backend.RGB, n int) []backend.RGB {
 	out := make([]backend.RGB, n)
 	copy(out, in)
 	return out
+}
+
+// stockRingLevel reads the normalized level argument without rejecting other
+// preset arguments; malformed values degrade to the quietest stock palette
+// entry instead of failing the presentation.
+func stockRingLevel(params presets.Params) float64 {
+	switch v := params["level"].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int32:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case uint32:
+		return float64(v)
+	case uint64:
+		return float64(v)
+	default:
+		return 0
+	}
 }
 
 // Manager owns all live presentations and notifies the router when eligibility

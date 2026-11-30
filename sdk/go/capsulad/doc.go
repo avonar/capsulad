@@ -17,7 +17,10 @@
 // dispatched from that stream. Helpers for presentations, captures, input,
 // audio and Bluetooth are thin wrappers over generic native framework
 // operations, and CallJSON/Stream/OpenStream/OpenBidi provide an escape hatch
-// for every other framework or app-provided method.
+// for every other framework or app-provided method. CallToRun, CallJSONToRun
+// and StreamToRun bind a routed call to the run_id reported by
+// AppInterfaceService, so a replacement run is refused rather than receiving
+// a request encoded against the earlier descriptor.
 //
 // # Payloads
 //

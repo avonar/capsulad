@@ -304,9 +304,8 @@ beside the package directory: `make dumbassistant` leaves
 `build/apps/org.capsulad.cadence-<version>.tar.gz` (add `TARGET_ABI=linux-musl` for the
 Alpine board, which also rewrites the staged manifest and checks the binary's loader), and
 `make opencapsula` leaves `build/apps/org.capsulad.opencapsula-<version>.tar.gz`. The
-OpenCapsula client is native and needs a built host runtime (`make native`) like the other
-native apps; for the device build it with the target toolchain, for example
-`GOOS=linux GOARCH=arm64 CC=aarch64-linux-gnu-gcc make opencapsula`. The product apps follow the same layout:
+OpenCapsula client is native; use a matching target toolchain for a device build.
+The product apps follow the same layout:
 `make simon` leaves `build/apps/org.capsulad.simon-<version>.tar.gz`, `make pa`
 `org.capsulad.pa-<version>.tar.gz` and `make radio` `org.capsulad.radio-<version>.tar.gz`.
 `apps/simon/build.sh`, `apps/pa/build.sh`, `apps/radio/build.sh` and
@@ -1023,23 +1022,23 @@ bundle's `lib/` is what reaches the device, and an older host makes the app log 
 `readPackageFile` (or no `Call.tryRecv`) and stop rather than play.
 
 `make airplay` additionally requires FFmpeg's `libavcodec`/`libavutil` development files. Its
-`PACKAGE` default is `auto`: a Linux target packages, and a host build stages the directory only
-(`PACKAGE=0`), because a Darwin binary is not a device package. `PACKAGE=1` on a host is refused
-unless `AIRPLAY_ALLOW_HOST_PACKAGE=1` is set for a local packaging smoke test. For a device
-package, pass `TARGET_ABI=linux-gnu` or `TARGET_ABI=linux-musl` together with
-`AIRPLAY_FFMPEG_PREFIX` pointing at that target's FFmpeg: the app links a native decoder, so a
-glibc-linked library can never be relabelled as a musl build. The build stamps the requested `abi`
-into the staged manifest through `tools/stage-manifest-abi.sh`, runs
-`tools/check-elf-interp.sh` on the staged binary before packaging, and fails without the target
-prefix or a matching cross compiler.
+`PACKAGE` default is `auto`: a Linux target packages, while a Darwin target stages only.
+`PACKAGE=1` for a non-Linux target is refused unless `AIRPLAY_ALLOW_HOST_PACKAGE=1`
+is set for a local packaging smoke test. For a cross-build, configure
+`PKG_CONFIG_LIBDIR` to the target FFmpeg pkg-config directories **before invoking make**:
+the build script checks `pkg-config` before it applies `AIRPLAY_FFMPEG_PREFIX`.
+Supply the matching target compiler, `TARGET_ABI=linux-gnu` or `linux-musl`, and
+`AIRPLAY_FFMPEG_PREFIX` for the target FFmpeg; alternatively use `make airplay-target`
+above. The build stamps the ABI and checks the staged Linux executable before packaging.
 
 Each app's own entrypoint is authoritative for its package contents:
 `apps/simon/build.sh`, `apps/soundboard/build.sh`, `apps/hardwaretest/build.sh`,
 `apps/pa/build.sh`, `apps/radio/build.sh`, `apps/homeassistant/build.sh` and
-`apps/airplay/build.sh` — all of them honor `OUT=`,
-`PACKAGE=0` and `CAPSULAD_CLI=` where they package. Simon, Soundboard and PA compile nothing; the
-Hardware Test, radio, bridge and receiver are native and need the host native runtime
-(`make native`) because their binaries link the shared SDK.
+`apps/airplay/build.sh`. When invoking scripts directly, use their documented
+`OUT`, `PACKAGE` and `CAPSULAD_CLI` options. Root Make targets set script
+`OUT` from `APPDIR` and, where supplied, `CAPSULAD_CLI` from their selected
+packager; passing `OUT` or `CAPSULAD_CLI` to make does not override those recipe
+assignments. Native builds need the matching shared runtime.
 
 A native app's build host artifacts are **simulator** binaries; a device package is
 the same script with the target toolchain, exactly like the other native apps:
@@ -1247,5 +1246,6 @@ instead of Rockchip statuses.
 
 - `capsulad restart` and `capsulad-cli restart` restart the daemon through the boot service and wait for health.
 - Service installation exposes `CAPSULAD_DATA_DIR` through `/etc/profile.d/capsulad.sh` (with runtime `$PATH` preserved) and links `capsulad-cli` into `/usr/bin` only when that path is absent or already a symlink.
+- The CLI uses `-data-dir` first, then `CAPSULAD_DATA_DIR`, then the directory of its resolved executable if that directory contains an executable `capsulad` and a `run/` directory. Otherwise it uses `.capsulad` relative to the working directory. An installed CLI invoked as `adb shell capsulad-cli status` therefore does not need to source the shell profile. A staged bundle without `run/` is not treated as an installation.
 - Only managed service installs are restartable; eligibility requires the exact managed PID file in the requested data directory whose `/proc/<pid>/environ` contains both `CAPSULAD_DATA_DIR=<dataDir>` and `CAPSULAD_SERVICE_HOOK=<initScript>`, plus a capsulad executable. Marker files, generic live PIDs, and arbitrary init-script overrides do not qualify.
 - The web restart endpoint uses the current process platform and rejects simulators and unmanaged targets.

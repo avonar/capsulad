@@ -542,6 +542,20 @@ typedef int32_t (*capsulad_fn_mdns_browse_open)(
     capsulad_handle client, const uint8_t *request_json, size_t request_len,
     uint32_t timeout_ms, capsulad_handle *out_call);
 
+/* Run-bound routed call. Same wire shape as call_start_routed plus
+ * target_run_id; the daemon ends FAILED_PRECONDITION when that run is no
+ * longer the app's ready run instead of retargeting a newer run. `kind` is
+ * the explicit call kind 0 (unary) through 3 (bidi), or -1 to derive it from
+ * the locally registered contract; when a kind is requested and the contract
+ * is registered, it must match the method's streaming kind. */
+typedef int32_t (*capsulad_fn_call_start_routed_run)(
+    capsulad_handle client,
+    const char *target_app_id, size_t target_app_id_len,
+    const char *target_run_id, size_t target_run_id_len,
+    const char *service, size_t service_len,
+    const char *method, size_t method_len,
+    int32_t kind, uint32_t timeout_ms, capsulad_handle *out_call);
+
 /*
  * v1 function table. Frozen layout: fields are never reordered or removed.
  * This pre-release tree is append-only at ABI 1.0: new entries are appended
@@ -625,6 +639,12 @@ typedef struct capsulad_api_v1 {
   capsulad_fn_mdns_publish mdns_publish;
   capsulad_fn_mdns_unpublish mdns_unpublish;
   capsulad_fn_mdns_browse_open mdns_browse_open;
+
+  /* Appended after mdns_browse_open: run-bound routed calls. */
+  capsulad_fn_call_start_routed_run call_start_routed_run;
+  /* Blocks until remote cancellation (CANCELLED) or local end (OK), without
+   * consuming request messages. Only valid for inbound calls. */
+  int32_t (*call_wait_cancel)(capsulad_handle call);
 } capsulad_api;
 
 /* Stable v1 prefix: abi_major, abi_minor, struct_size. Any v1 table at least

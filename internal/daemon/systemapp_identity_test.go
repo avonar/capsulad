@@ -29,8 +29,8 @@ func TestVirtualRunIdentityRequiresDaemonPeer(t *testing.T) {
 		ID: "capsulad.clock", Name: "Clock", Version: "1.0.0",
 		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
 	}
-	runID := d.SystemAppRunID("capsulad.clock")
-	run, err := sup.RegisterBuiltin(m, runID)
+	runID := "builtin:test-run"
+	run, err := sup.RegisterBuiltin(m, runID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

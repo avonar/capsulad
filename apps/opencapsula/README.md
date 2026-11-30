@@ -11,19 +11,22 @@ The app is supervised like any other package. It is not a system app and does
 not replace the daemon or its bundled providers.
 
 **Release prerequisite:** Rebuild and install both the capsulad core and its
-matching native SDK runtime before offering app version 0.2.0. The core must
+matching native SDK runtime before offering app version 0.4.0. The core must
 provide the `system.ring.assistant.*` presentation presets,
 `AssistantService.ControlSpeaker`, quiet captures, and default-assistant
 microphone admission. The native runtime must carry the matching quiet-capture
-and default-assistant audio capture descriptors. The app does not substitute
-older ring presets or fall back to unguarded microphone capture.
+and default-assistant audio capture descriptors, and the appended
+`call_start_routed_run` ABI entry used by `apps_call`; an older runtime keeps
+ordinary calls working but refuses run-bound calls with `UNSUPPORTED`. The app
+does not substitute older ring presets or fall back to unguarded microphone
+capture.
 
 ## Operator setup
 
 1. Install the matching core and native runtime above, then install and select
    the package as the speaker's voice assistant:
    ```sh
-   capsulad-cli app install org.capsulad.opencapsula-0.2.0.tar.gz
+   capsulad-cli app install org.capsulad.opencapsula-0.4.0.tar.gz
    capsulad-cli app start org.capsulad.opencapsula
    ```
    The Web UI's application page and the assistant selection use the same
@@ -88,7 +91,76 @@ headers. Both requests use the URL and token snapshot taken for that connection.
 
 ## Announced capabilities
 
-Only the actions below can appear in the device hello. Ring and display
+The app announces device actions in `hello.capabilities` and a small built-in
+tool bridge in `hello.plugin_tools`. In the inspected OpenCapsule server source,
+the server offers valid announced tools to the voice model and returns a call
+as a `command` whose action is the tool name. A live v1 probe against server
+revision `a17b2e757` advertised `display_show` and sent a synthesized request
+to show 1234; the model sent `display_show` with `text: "1234"`. The probe
+had no physical display and did not render it. This uses the server's public
+plugin extension; no server plugin process, setting or configuration change
+is needed. The app does not advertise the `plugins`
+message feature or run third-party plugin processes.
+
+Bridge tools are the only way the model can reach actions the server's built-in
+catalog does not list:
+
+| Tool | Behavior |
+|---|---|
+| `display_show`, `display_reset` | Advertised only with a usable segment display; map to the temporary `display.show` / `display.reset` overrides. Display brightness stays framework-owned. |
+| `ring_reset` | Advertised only with an RGB ring; releases this app's temporary ring override. |
+| `sensors_get` | Maps to the same public sensor snapshot as `sensors.get`. |
+| `apps_list` | Installed apps and their declared interfaces, with live availability and the current run id from `AppInterfaceService`. Any local caller may read this. |
+| `apps_describe` | Interface documentation, method summaries, semantics and the exact `run_id` from `DescribeInterface`. |
+| `apps_call` | Calls one unary method on a declared interface with the `run_id` returned by `apps_describe`. The target must publish a descriptor and declare the method; the call is bound to that exact run so a replaced or stopped app cannot receive a request encoded for an older schema. |
+| `framework_services`, `framework_call` | Discover and call the listed unary framework operations, including own-app run listing and explicit Bluetooth source commands, under the daemon's ordinary application permissions. |
+
+`apps_call` returns `{app_id, service, method, run_id, result}`. It accepts only a unary method
+listed by `apps_describe`, requires the interface's published descriptor for protobuf JSON, and
+binds the call to the exact `run_id` returned by that description. Each call opens a fresh SDK
+client for the target descriptor, so one call's schema cannot leak into another. Methods that
+stream, are undeclared, or have no descriptor are refused; the target's own call handler and the
+daemon's app-bus authorization still apply.
+
+`framework_call` uses protobuf JSON and returns `{service, method, result}`.
+`BluetoothMediaService.Command` directly addresses the connected Bluetooth source;
+unlike `media.control`, it does not select the active standard provider first.
+The daemon still enforces that `ApplicationService.ListRuns` only returns this
+app's runs. Results and requests are bounded and a cancelled turn cancels the
+in-flight call, but cannot undo an action already committed at the target.
+
+The bridge deliberately does not expose every app-callable RPC:
+
+- `AssistantService.ControlSpeaker` needs the app's live conversation grant;
+  use `volume.set`, `volume.adjust` or `volume.mute` instead. The server is
+  not given conversation identifiers.
+- `ApplicationConfigurationService.Get`, `Update` and `TriggerAction` are
+  scoped to this app. They would expose its bearer token or let the remote
+  server change its connection/consent settings or dismiss its own turn.
+- `RoutingService.ReleaseCapture` could release the app's listening or alarm
+  captures rather than a resource created by the tool. `DiscoveryService.Publish`
+  and `Unpublish` would create or remove run-owned LAN advertisements without
+  a tool-owned lifetime; the app has no server endpoint to advertise.
+- Streaming methods are not translated to a unary command: this includes
+  watches, input, audio capture/playback, routing captures, presentations,
+  conversation lifetime, discovery browsing and the app bus. Their ownership,
+  cancellation and data-flow contracts cannot be represented by this bridge.
+  `apps_call` provides the separately guarded unary app-interface path.
+- Settings, package and process administration, wakeword enrollment/training,
+  diagnostics, Bluetooth pairing/discoverability, direct master volume and
+  microphone mute are administrator operations (or otherwise unavailable to
+  this supervised app). `SystemService.ControlUnit` is unimplemented by the
+  daemon. No administrator identity is substituted.
+
+Tool commands require a matching nonempty identifier for a started, active local
+turn. Remote playback turns do not authorize bridge actions. At most four
+plugin commands may run concurrently per session; excess commands are refused.
+Command workers, including refusal-result writers, are bounded at 16; a peer
+that exceeds that bound is disconnected. Completion, interruption or replacement
+of the wire turn cancels its outstanding commands. An already-committed
+target-side action cannot be undone by cancellation.
+
+Only the actions below can be called as device actions. Ring and display
 actions are advertised only when the framework reports the corresponding
 usable resource at connection time.
 
@@ -118,9 +190,10 @@ selected. A preempted override ends rather than reclaiming the resource. Reset,
 idle dismissal, expiry and disconnect restore normal routing without changing
 the user's durable ring or display preferences.
 
-Every announced command is answered with `command_result` on a bounded
-goroutine, so a slow Bluetooth or settings call never stalls the turn or the
-websocket reader.
+Commands use bounded workers so a slow operation does not stall the websocket
+reader. An admitted command normally receives `command_result`; results for a
+cancelled plugin turn are suppressed, and overload closes the link instead of
+guaranteeing a result.
 
 ## Connection behavior
 
@@ -162,8 +235,21 @@ every 20 s with a 10 s pong deadline drops a half-open link.
 ## Known limits
 
 - The OpenCapsule server must speak protocol version 1 on the configured path.
-  Remote turns, announcements and pushed alarms are advertised. Plugins, server
-  wake word and the `wake_stream` extension are not implemented or advertised.
+  Remote turns, announcements, pushed alarms and the built-in `plugin_tools`
+  bridge are advertised. Third-party server or speaker plugin processes, the
+  plugin catalog, server wake word and the `wake_stream` extension are not run
+  or installed by this app.
+- App interfaces can be discovered, described and called through the
+  run-bound `apps_call` bridge: unary methods only, with the target's published
+  descriptor and the `run_id` observed by `apps_describe`. A replacement,
+  restart or stop is refused (`FAILED_PRECONDITION`) instead of retargeting the
+  new run, so a request encoded against an older schema cannot reach it. Methods
+  that are streaming, undeclared or lack a descriptor are not reachable here.
+  The framework bridge exposes only the catalogued app-safe unary methods,
+  not administrator operations such as install, settings updates or pairing.
+- The `plugin_tools` bridge is implemented by the app itself. A server-side
+  plugin can still call only the actions in `hello.capabilities`; it cannot
+  invent app authority or call an administrator method through this app.
 - Reply audio must be LINEAR16 mono at 16 kHz or 24 kHz. Other `ready` output
   formats are rejected with a clear log line and the link reconnects with
   backoff. The app does not resample.
@@ -192,7 +278,8 @@ and [`internal/agent/session.go`](https://github.com/yawaflua/OpenCapsule/blob/a
 | Remote turn and announcement | Playback by default; `announce.listen` and correlated `reply_to` supported only with explicit opt-in, provider selection and the framework mic gates. Duplicate or overlapping turns cause reconnect. |
 | Pushed alarms | App-lifetime relative scheduling, same-origin alarm music and offline chimes; independent of native Clock alarms. See [Server alarms and timers](#server-alarms-and-timers). |
 | Server wake stream and buffered idle audio | Not advertised: framework wakeword detection owns idle microphone access; this app opens capture only during a turn. |
-| Ring, display, night light and sensors commands | Temporary run-owned outputs and public sensor observations; no device brightness writes, persistent night light, raw touch history, or inferred sleep state. |
+| Ring, display, night light and sensors commands | Temporary run-owned outputs and public sensor observations; display, ring-reset and sensor tools are also announced through `hello.plugin_tools` so the model can request them. No device brightness writes, persistent night light, raw touch history, or inferred sleep state. |
+| `hello.plugin_tools` and `plugin` frames | Built-in bridge only: panel-only device actions, app-interface discovery, run-bound unary app calls with a declared descriptor and catalogued framework calls. Third-party plugin processes and administrator operations are not exposed. |
 | Local/catalog plugins and device self-update | Not executed: separately packaged supervised apps and administrator-managed deployment replace arbitrary downloaded plugins and self-overwriting binaries. |
 | Host provisioning / root SSH | Administrator uses the framework installer and coordinated deploy CLI, not a command from the server. |
 

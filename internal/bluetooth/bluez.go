@@ -1015,14 +1015,16 @@ func (b *BlueZ) sendCommand(ctx context.Context, target mediaTarget, cmd Command
 	object := b.conn.Object(bluezService, target.path)
 	if target.iface == "org.bluez.MediaPlayer1" && panelOperation(cmd) != 0 {
 		op := panelOperation(cmd)
-		if err := object.CallWithContext(ctx, "org.bluez.MediaPlayer1.Press", 0, op).Err; err != nil {
-			return err
-		}
-		// Release is sent even when the press failed to be acknowledged by the
-		// peer: a latched key is worse than a packet the peer ignores.
-		releaseCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pressErr := object.CallWithContext(ctx, "org.bluez.MediaPlayer1.Press", 0, op).Err
+		// Even a failed or canceled call may have delivered the press. Cleanup
+		// must outlive the caller, but must not wait indefinitely for BlueZ.
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		return object.CallWithContext(releaseCtx, "org.bluez.MediaPlayer1.Release", 0).Err
+		releaseErr := object.CallWithContext(releaseCtx, "org.bluez.MediaPlayer1.Release", 0).Err
+		if pressErr != nil {
+			return pressErr
+		}
+		return releaseErr
 	}
 	return object.CallWithContext(ctx, target.iface+"."+target.method, 0).Err
 }

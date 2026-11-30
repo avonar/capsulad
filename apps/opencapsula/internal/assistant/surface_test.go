@@ -282,3 +282,119 @@ func TestIdleActivationCancelsAcquiringSurfaceButKeepsPublishedOutput(t *testing
 		t.Fatal("accepted activation did not cancel acquiring output only")
 	}
 }
+
+func TestTerminalFailureSerializesWithSurfaceCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{ctx: ctx, log: log.New(io.Discard, "", 0)}
+	tr := &turn{session: s, ctx: ctx, id: "local", started: true}
+	s.active = tr
+	wireCtx, err := tr.pluginContext("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputCtx, outputCancel := context.WithCancel(context.Background())
+	defer outputCancel()
+	s.surfaces.display = &surfaceOutput{ctx: outputCtx, cancel: outputCancel, resource: displayResource}
+
+	// Make reset pass its session/context check and block on the surface lock.
+	s.surfaces.mu.Lock()
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- s.commitSurface(wireCtx, tr, displayResource, "", nil, 1) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		if !s.mu.TryLock() {
+			break
+		}
+		s.mu.Unlock()
+		if time.Now().After(deadline) {
+			s.surfaces.mu.Unlock()
+			t.Fatal("surface commit did not acquire session lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	failed := make(chan struct{})
+	go func() {
+		tr.fail("microphone stream ended")
+		close(failed)
+	}()
+	select {
+	case <-failed:
+		s.surfaces.mu.Unlock()
+		t.Fatal("failure fence passed a surface commit holding session lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	s.surfaces.mu.Unlock()
+	if err := <-commitDone; err != nil {
+		t.Fatalf("earlier commit: %v", err)
+	}
+	select {
+	case <-failed:
+	case <-time.After(time.Second):
+		t.Fatal("failure fence deadlocked after surface commit")
+	}
+	if wireCtx.Err() == nil {
+		t.Fatal("failure did not cancel wire context")
+	}
+	if err := s.commitSurface(wireCtx, tr, displayResource, "", nil, 2); err == nil {
+		t.Fatal("surface reset committed after terminal failure")
+	}
+}
+
+func TestBargeInCancelsBeforeSurfaceCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+	entered, release := make(chan struct{}), make(chan struct{})
+	a := New(ctx, capsulad.Env{}, nil, log.New(io.Discard, "", 0))
+	s := &session{a: a, ctx: ctx, log: a.log, turns: make(chan activationItem, 1)}
+	tr := &turn{session: s, ctx: turnCtx, id: "old", started: true}
+	tr.cancel = func() {
+		close(entered)
+		<-release
+		cancelTurn()
+	}
+	tr.setState(turnStateThinking)
+	s.active = tr
+	wireCtx, err := tr.pluginContext("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputCtx, outputCancel := context.WithCancel(ctx)
+	defer outputCancel()
+	output := &surfaceOutput{ctx: outputCtx, cancel: outputCancel, resource: displayResource}
+	s.surfaces.display = output
+
+	activationDone := make(chan struct{})
+	go func() {
+		s.onActivation(activationItem{activation: &capsulad.Activation{ID: "new"}})
+		close(activationDone)
+	}()
+	<-entered // Cancellation has begun, but the turn context is not yet cancelled.
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- s.commitSurface(wireCtx, tr, displayResource, "", nil, 1) }()
+	select {
+	case err := <-commitDone:
+		close(release)
+		t.Fatalf("surface commit escaped during barge-in cancellation: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-activationDone:
+	case <-time.After(time.Second):
+		t.Fatal("barge-in cancellation deadlocked")
+	}
+	select {
+	case err := <-commitDone:
+		if err == nil {
+			t.Fatal("old turn committed surface reset after barge-in")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("surface commit remained blocked")
+	}
+	if s.surfaces.display != output || outputCtx.Err() != nil {
+		t.Fatal("barge-in let the old turn reset the existing surface")
+	}
+}

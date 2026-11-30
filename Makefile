@@ -604,6 +604,8 @@ test-sdk: check-sdk-abi
 	$(CARGO) test --locked --manifest-path $(NATIVE_MANIFEST) $(NATIVE_CARGO_MODE) $(NATIVE_CARGO_TARGET)
 	mkdir -p $(BINDIR)
 	$(CXX) -std=c++17 -pthread -I $(NATIVE_DIR)/include sdk/cpp/example.cpp -o $(BINDIR)/capsulad-cpp-example $(CXX_DL)
+	$(CXX) -std=c++17 -pthread -I $(NATIVE_DIR)/include sdk/cpp/example_test.cpp -o $(BINDIR)/capsulad-cpp-example-test $(CXX_DL)
+	$(BINDIR)/capsulad-cpp-example-test
 
 check-sdk-abi:
 	sh sdk/go/regenerate-abi.sh --check

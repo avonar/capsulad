@@ -2504,6 +2504,9 @@ const (
 // setting changes, buttons and assistant activations. SDKs decode payloads.
 // Call() is the caller's stream for one custom app RPC. The framework relays
 // frames; application processes never listen on separate sockets.
+// Callers that learned an interface from AppInterfaceService should bind the
+// call to the reported run_id so a replaced app run cannot receive a request
+// encoded against the earlier descriptor.
 type AppBusServiceClient interface {
 	Connect(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[AppOutbound, AppInbound], error)
 	Call(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[RoutedCallRequest, RoutedCallResponse], error)
@@ -2552,6 +2555,9 @@ type AppBusService_CallClient = grpc.BidiStreamingClient[RoutedCallRequest, Rout
 // setting changes, buttons and assistant activations. SDKs decode payloads.
 // Call() is the caller's stream for one custom app RPC. The framework relays
 // frames; application processes never listen on separate sockets.
+// Callers that learned an interface from AppInterfaceService should bind the
+// call to the reported run_id so a replaced app run cannot receive a request
+// encoded against the earlier descriptor.
 type AppBusServiceServer interface {
 	Connect(grpc.BidiStreamingServer[AppOutbound, AppInbound]) error
 	Call(grpc.BidiStreamingServer[RoutedCallRequest, RoutedCallResponse]) error

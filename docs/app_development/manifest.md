@@ -181,7 +181,10 @@ socket.
 - With docs, the first non-empty line becomes the interface summary and each RPC's heading
   section is served as per-method documentation.
 - `available` is true only while the app's selected run has completed its handshake; the
-  reported `run_id` is empty while it is not running.
+  reported `run_id` is empty while it is not running. Callers should pass that `run_id` as
+  `RoutedCallStart.target_run_id` when they call the interface, so a replacement or restart
+  between discovery and the call is refused instead of receiving a request encoded for the
+  earlier run.
 
 Publishing an interface does not require declaring it anywhere else. Serving it does: the app
 must register a handler for the service and method, and must end every inbound call explicitly.

@@ -238,6 +238,10 @@ What that identity is not:
   — a local process, not a person, and not an administrator credential. `pid:<pid>` and empty
   cannot be authorized as an application.
 - A value inside the request payload is never identity.
+- `target_run_id` is a dispatch binding, not an identity or a permission: it pins one call to
+  the run a caller discovered so a replacement cannot receive an old schema, but it neither
+  authenticates the caller nor lets it invoke a method its app identity could not otherwise
+  reach.
 
 A handler that serves a privileged local interface should therefore identify its caller and
 refuse: match `CallerRunID()` against daemon-served run data — for example

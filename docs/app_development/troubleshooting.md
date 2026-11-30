@@ -54,6 +54,15 @@ started or removed by the directory name.
 - `PERMISSION_DENIED: run_id does not match the connecting process` or `unknown run_id` during
   `AppBusService.Connect` means the process sent a stale or foreign `CAPSULAD_RUN_ID`. Read
   `CAPSULAD_RUN_ID` from the environment of the current process; never cache it across runs.
+- `FAILED_PRECONDITION: target run is no longer ready; repeat interface discovery` or
+  `target run is not the current run of the system app` means a run-bound call used a
+  `run_id` that no longer matches the app's ready run (or belongs to another app/system
+  target). Call `AppInterfaceService.ListInterfaces`/`DescribeInterface` again and pass the new
+  `run_id`; the daemon deliberately never retries an old request on a replacement run.
+- `UNSUPPORTED: native library predates call_start_routed_run` from a run-bound SDK call means
+  the installed native runtime is older than the binding. Install the matching runtime or use
+  the app-scoped call until the stack is upgraded; the ABI minor does not change for this
+  additive entry.
 - A package that reuses a built-in system app's ID is ignored or refused. Built-in IDs are
   reserved; choose another ID.
 

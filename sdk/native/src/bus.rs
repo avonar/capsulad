@@ -27,6 +27,34 @@ pub const LIVE_CALLS: usize = 64;
 const BUS_OUT_QUEUE: usize = 256;
 const DISPATCH_QUEUE: usize = 256;
 
+// AppBus owns its connection so it can interrupt HTTP/2 writes even when
+// Hyper is waiting for flow-control capacity and cannot poll the request body.
+#[derive(Default)]
+struct BusConnection {
+    state: Mutex<(bool, Option<std::os::unix::net::UnixStream>)>,
+}
+
+impl BusConnection {
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        if let Some(socket) = state.1.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    async fn connect(&self, path: &str) -> std::io::Result<hyper_util::rt::TokioIo<tokio::net::UnixStream>> {
+        let socket = tokio::net::UnixStream::connect(path).await?;
+        let socket = socket.into_std()?;
+        let mut state = self.state.lock().unwrap();
+        if state.0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "AppBus closed"));
+        }
+        state.1 = Some(socket.try_clone()?);
+        Ok(hyper_util::rt::TokioIo::new(tokio::net::UnixStream::from_std(socket)?))
+    }
+}
+
 pub type ReadyFn = unsafe extern "C" fn(u64, *mut c_void);
 pub type DisconnectedFn = unsafe extern "C" fn(u64, i32, *const c_char, *mut c_void);
 pub type EventFn = unsafe extern "C" fn(u64, i32, *const u8, usize, *mut c_void);
@@ -107,8 +135,10 @@ pub struct BusInner {
     pub client: Arc<ClientInner>,
     callbacks: Callbacks,
     out_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    connection: Arc<BusConnection>,
     dispatch_tx: tokio::sync::mpsc::UnboundedSender<Dispatch>,
     state: Mutex<ConnState>,
+    disconnect_reason: Mutex<Option<FinalStatus>>,
     state_cv: Condvar,
     disconnect_fired: AtomicBool,
     closing: AtomicBool,
@@ -129,6 +159,7 @@ pub fn open(client: Arc<ClientInner>, callbacks: Callbacks) -> SdkResult<u64> {
 
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(BUS_OUT_QUEUE);
     let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel::<Dispatch>();
+    let connection = Arc::new(BusConnection::default());
     let dispatch_permits = Arc::new(Semaphore::new(DISPATCH_QUEUE));
 
     let bus = Arc::new(BusInner {
@@ -136,8 +167,10 @@ pub fn open(client: Arc<ClientInner>, callbacks: Callbacks) -> SdkResult<u64> {
         client: client.clone(),
         callbacks,
         out_tx: Mutex::new(Some(out_tx.clone())),
+        connection: connection.clone(),
         dispatch_tx: dispatch_tx.clone(),
         state: Mutex::new(ConnState::Connecting),
+        disconnect_reason: Mutex::new(None),
         state_cv: Condvar::new(),
         disconnect_fired: AtomicBool::new(false),
         closing: AtomicBool::new(false),
@@ -169,16 +202,16 @@ pub fn open(client: Arc<ClientInner>, callbacks: Callbacks) -> SdkResult<u64> {
         .map_err(|e| SdkError::new(INTERNAL, format!("cannot start bus dispatch: {e}")))?;
     *bus.dispatch_join.lock().unwrap() = Some(dispatch_join);
 
-    let weak = Arc::downgrade(&bus);
-    let channel = client.channel.clone();
+    let socket = client.socket.clone();
     let run_id = client.run_id.clone();
-    let _ = weak;
     let task = crate::runtime::runtime().spawn(bus_transport(
-        channel,
+        socket,
         run_id,
         out_rx,
+        connection,
         dispatch_tx,
         dispatch_permits,
+        bus.clone(),
     ));
     *bus.task.lock().unwrap() = Some(task);
 
@@ -200,11 +233,13 @@ pub fn open(client: Arc<ClientInner>, callbacks: Callbacks) -> SdkResult<u64> {
  * ------------------------------------------------------------------ */
 
 async fn bus_transport(
-    channel: tonic::transport::Channel,
+    socket: String,
     run_id: String,
     mut out_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    connection: Arc<BusConnection>,
     dispatch: tokio::sync::mpsc::UnboundedSender<Dispatch>,
     permits: Arc<Semaphore>,
+    bus: Arc<BusInner>,
 ) {
     let request_stream = async_stream::stream! {
         while let Some(bytes) = out_rx.recv().await {
@@ -219,33 +254,44 @@ async fn bus_transport(
     {
         Ok(path) => path,
         Err(err) => {
-            let _ = dispatch.send(Dispatch::Disconnected(FinalStatus::error(
-                INTERNAL,
-                13,
-                err.to_string(),
-            )));
+            bus.transport_disconnected(&dispatch, FinalStatus::error(
+                INTERNAL, 13, err.to_string(),
+            ));
+            return;
+        }
+    };
+    let connector = tower::service_fn(move |_| {
+        let connection = connection.clone();
+        let socket = socket.clone();
+        async move { connection.connect(&socket).await }
+    });
+    let channel = match tonic::transport::Endpoint::from_static("http://[::]:50051")
+        .connect_timeout(crate::runtime::DEFAULT_CONNECT_TIMEOUT)
+        .connect_with_connector(connector).await
+    {
+        Ok(channel) => channel,
+        Err(err) => {
+            bus.transport_disconnected(&dispatch, FinalStatus::error(
+                TRANSPORT, -1, err.to_string(),
+            ));
             return;
         }
     };
 
     let mut grpc = tonic::client::Grpc::new(channel);
     if let Err(status) = grpc.ready().await {
-        let _ = dispatch.send(Dispatch::Disconnected(FinalStatus::error(
-            TRANSPORT,
-            -1,
-            status.to_string(),
-        )));
+        bus.transport_disconnected(&dispatch, FinalStatus::error(
+            TRANSPORT, -1, status.to_string(),
+        ));
         return;
     }
 
     let response = match grpc.streaming(request, path, crate::call::RawCodec).await {
         Ok(response) => response,
         Err(status) => {
-            let _ = dispatch.send(Dispatch::Disconnected(FinalStatus::error(
-                GRPC,
-                status.code() as i32,
-                status.message().to_string(),
-            )));
+            bus.transport_disconnected(&dispatch, FinalStatus::error(
+                GRPC, status.code() as i32, status.message().to_string(),
+            ));
             return;
         }
     };
@@ -265,24 +311,21 @@ async fn bus_transport(
                 }
             }
             Ok(None) => {
-                let _ = dispatch.send(Dispatch::Disconnected(FinalStatus::error(
-                    OK,
-                    0,
-                    "bus stream closed by daemon",
-                )));
+                bus.transport_disconnected(&dispatch, FinalStatus::error(
+                    OK, 0, "bus stream closed by daemon",
+                ));
                 return;
             }
             Err(status) => {
-                let _ = dispatch.send(Dispatch::Disconnected(FinalStatus::error(
-                    GRPC,
-                    status.code() as i32,
-                    status.message().to_string(),
-                )));
+                bus.transport_disconnected(&dispatch, FinalStatus::error(
+                    GRPC, status.code() as i32, status.message().to_string(),
+                ));
                 return;
             }
         }
     }
 }
+
 
 /* ------------------------------------------------------------------ *
  * Dispatch
@@ -296,6 +339,9 @@ fn dispatch_loop(bus: Arc<BusInner>, mut rx: tokio::sync::mpsc::UnboundedReceive
             Dispatch::Inbound(bytes, permit) => {
                 bus.handle_inbound(&bytes);
                 drop(permit);
+                if bus.closing.load(Ordering::Acquire) || bus.disconnect_fired.load(Ordering::Acquire) {
+                    break;
+                }
             }
             Dispatch::Disconnected(status) => {
                 bus.finish_disconnect(status);
@@ -307,14 +353,33 @@ fn dispatch_loop(bus: Arc<BusInner>, mut rx: tokio::sync::mpsc::UnboundedReceive
             }
         }
     }
+    bus.connection.stop();
+    bus.cancel_pending("app bus session closed");
     if !bus.disconnect_fired.load(Ordering::Acquire) {
-        bus.fire_disconnect(&FinalStatus::error(OK, 0, "bus session closed"));
+        bus.finish_disconnect(FinalStatus::error(OK, 0, "bus session closed"));
     }
-    bus.set_state(ConnState::Closed);
+    let mut state = bus.state.lock().unwrap();
+    if !matches!(*state, ConnState::Failed(_)) {
+        *state = ConnState::Closed;
+    }
+    bus.state_cv.notify_all();
+    drop(state);
     crate::threads::leave();
 }
 
 impl BusInner {
+    fn transport_disconnected(
+        &self,
+        dispatch: &tokio::sync::mpsc::UnboundedSender<Dispatch>,
+        status: FinalStatus,
+    ) {
+        let status = {
+            let mut reason = self.disconnect_reason.lock().unwrap();
+            reason.get_or_insert(status).clone()
+        };
+        let _ = dispatch.send(Dispatch::Disconnected(status));
+    }
+
     fn set_state(&self, state: ConnState) {
         *self.state.lock().unwrap() = state;
         self.state_cv.notify_all();
@@ -344,7 +409,7 @@ impl BusInner {
             Ok(InboundKind::CallData { call_id, payload }) => {
                 if let Some(call) = self.lookup_call(&call_id) {
                     if let Err(err) = call.push_data(payload) {
-                        let _ = call.end(8, &err.message);
+                        let _ = call.abort(8, &err.message);
                     }
                 } else {
                     self.log(1, &format!("call data for unknown call {call_id}"));
@@ -352,7 +417,9 @@ impl BusInner {
             }
             Ok(InboundKind::CallHalfClose { call_id }) => {
                 if let Some(call) = self.lookup_call(&call_id) {
-                    let _ = call.push_end(FinalStatus::ok());
+                    if let Err(err) = call.push_end(FinalStatus::ok()) {
+                        let _ = call.abort(8, &err.message);
+                    }
                 }
             }
             Ok(InboundKind::CallCancel { call_id }) => {
@@ -402,6 +469,18 @@ impl BusInner {
             return;
         };
 
+        // Reserve a terminal slot before exposing the call to a handler. A
+        // completed call keeps its slot occupied until the transport drains it,
+        // so churn cannot create an unbounded backlog of pending terminals.
+        let terminal_out = match out.clone().try_reserve_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.reject_call(&call_id, 8, "AppBus outbound queue is full");
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+        };
+
         let weak = Arc::downgrade(self);
         let cleanup_call_id = call_id.clone();
         let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -418,6 +497,7 @@ impl BusInner {
             request_desc,
             response_desc,
             out,
+            terminal_out,
             cleanup,
         );
         let id = CALLS.insert(Arc::new(CallInner::In(call.clone())));
@@ -444,10 +524,39 @@ impl BusInner {
     }
 
     fn reject_call(&self, call_id: &str, code: i32, detail: &str) {
-        if let Ok(frame) = dynamic::app_call_reply_end(call_id, code, detail) {
-            if let Some(out) = self.out_tx.lock().unwrap().as_ref() {
-                let _ = out.try_send(frame);
+        let Ok(frame) = dynamic::app_call_reply_end(call_id, code, detail) else {
+            return;
+        };
+        self.reject_frame(frame, || {});
+    }
+
+    fn reject_frame(&self, frame: Vec<u8>, on_full: impl FnOnce()) {
+        let status = {
+            let out = self.out_tx.lock().unwrap();
+            let mut reason = self.disconnect_reason.lock().unwrap();
+            let result = out.as_ref().map(|out| out.try_send(frame));
+            if matches!(result, Some(Err(tokio::sync::mpsc::error::TrySendError::Full(_)))) {
+                on_full();
+                // The send and reason commitment share close's lock, so close
+                // cannot report success after this send observed saturation.
+                if reason.is_none() && !self.closing.load(Ordering::Acquire) {
+                    let status = FinalStatus::error(TRANSPORT, 8, "AppBus outbound queue is full");
+                    *reason = Some(status.clone());
+                    Some(status)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(status) = status {
+            self.connection.stop();
+            self.out_tx.lock().unwrap().take();
+            if let Some(task) = self.task.lock().unwrap().take() {
+                task.abort();
+            }
+            self.finish_disconnect(status);
         }
     }
 
@@ -483,7 +592,25 @@ impl BusInner {
         }
     }
 
+    fn cancel_pending(&self, detail: &str) {
+        let pending: Vec<Arc<InboundCall>> = self
+            .calls
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|weak| weak.upgrade())
+            .collect();
+        for call in pending {
+            let _ = call.push_end(FinalStatus::error(CANCELLED, 1, detail));
+        }
+    }
+
     fn finish_disconnect(&self, status: FinalStatus) {
+        let status = {
+            let mut reason = self.disconnect_reason.lock().unwrap();
+            reason.get_or_insert(status).clone()
+        };
+        self.cancel_pending("app bus disconnected");
         if status.status == OK {
             self.set_state(ConnState::Closed);
         } else {
@@ -617,22 +744,18 @@ impl BusInner {
     }
 
     pub fn close(self: &Arc<Self>) -> SdkResult<()> {
-        if self.closing.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        {
+            let mut reason = self.disconnect_reason.lock().unwrap();
+            if self.closing.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
+            reason.get_or_insert_with(|| FinalStatus::error(OK, 0, "bus closed by client"));
         }
 
         // Wake every handler before joining its worker.
-        let pending: Vec<Arc<InboundCall>> = self
-            .calls
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|weak| weak.upgrade())
-            .collect();
-        for call in pending {
-            let _ = call.push_end(FinalStatus::error(CANCELLED, 1, "bus closed by client"));
-        }
+        self.cancel_pending("bus closed by client");
 
+        self.connection.stop();
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
@@ -766,4 +889,308 @@ pub fn bus_info(handle: u64) -> Option<Vec<u8>> {
 
 pub fn cancel_all_for_client(client: &Arc<ClientInner>) -> (Vec<u64>, Vec<u64>) {
     client.take_children()
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_bus() -> (Arc<BusInner>, tokio::sync::mpsc::Receiver<Vec<u8>>, tokio::sync::mpsc::UnboundedReceiver<Dispatch>) {
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, out_rx) = tokio::sync::mpsc::channel(1);
+        let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let bus = Arc::new(BusInner {
+            handle: AtomicU64::new(0),
+            client,
+            callbacks: Callbacks::default(),
+            out_tx: Mutex::new(Some(out)),
+            connection: Arc::new(BusConnection::default()),
+            dispatch_tx,
+            state: Mutex::new(ConnState::Ready),
+            disconnect_reason: Mutex::new(None),
+            state_cv: Condvar::new(),
+            disconnect_fired: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            task: Mutex::new(None),
+            dispatch_join: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            jobs: JobQueue::new(),
+            calls: Mutex::new(HashMap::new()),
+            live_calls: AtomicUsize::new(0),
+        });
+        (bus, out_rx, dispatch_rx)
+    }
+
+    #[test]
+    fn transport_failure_detected_before_close_survives_delayed_dispatch() {
+        let _guard = crate::runtime::runtime().enter();
+        let (bus, _out_rx, dispatch_rx) = test_bus();
+        // Close while dispatch is delayed behind an inbound event. The loop
+        // exits on that event without consuming the queued disconnect.
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(bus.dispatch_tx.send(Dispatch::Inbound(Vec::new(), permit)).is_ok());
+        bus.transport_disconnected(&bus.dispatch_tx, FinalStatus::error(TRANSPORT, -1, "connection lost"));
+        bus.close().unwrap();
+        drop(_guard);
+        dispatch_loop(bus.clone(), dispatch_rx);
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Failed(err) if err.status == TRANSPORT && err.message == "connection lost"));
+        assert!(bus.disconnect_fired.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closed_outbound_queue_waits_for_transport_reason() {
+        let _guard = crate::runtime::runtime().enter();
+        let (bus, out_rx, dispatch_rx) = test_bus();
+        drop(out_rx);
+        bus.begin_call("call".into(), "caller".into(), "service".into(), "method".into(), 0);
+        bus.reject_call("rejected", 8, "full");
+        assert!(bus.disconnect_reason.lock().unwrap().is_none());
+        assert!(!bus.disconnect_fired.load(Ordering::Acquire));
+        assert!(!bus.connection.state.lock().unwrap().0);
+        bus.transport_disconnected(&bus.dispatch_tx, FinalStatus::error(GRPC, 13, "stream reset"));
+        drop(_guard);
+        dispatch_loop(bus.clone(), dispatch_rx);
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Failed(err) if err.status == GRPC && err.grpc_code == Some(13) && err.message == "stream reset"));
+    }
+
+    #[test]
+    fn saturated_rejection_records_overload_before_stopping_connection() {
+        let runtime = crate::runtime::runtime();
+        let _guard = runtime.enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, _out_rx) = tokio::sync::mpsc::channel(1);
+        out.try_send(vec![42]).unwrap();
+        let (dispatch_tx, _dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection = Arc::new(BusConnection::default());
+        let bus = BusInner {
+            handle: AtomicU64::new(0),
+            client,
+            callbacks: Callbacks::default(),
+            out_tx: Mutex::new(Some(out)),
+            connection: connection.clone(),
+            dispatch_tx,
+            state: Mutex::new(ConnState::Ready),
+            disconnect_reason: Mutex::new(None),
+            state_cv: Condvar::new(),
+            disconnect_fired: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            task: Mutex::new(None),
+            dispatch_join: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            jobs: JobQueue::new(),
+            calls: Mutex::new(HashMap::new()),
+            live_calls: AtomicUsize::new(0),
+        };
+        bus.reject_call("rejected", 8, "full");
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Failed(err) if err.status == TRANSPORT && err.grpc_code == Some(8)));
+        assert!(bus.disconnect_fired.load(Ordering::Acquire));
+        assert!(connection.state.lock().unwrap().0);
+        bus.finish_disconnect(FinalStatus::error(OK, 0, "bus closed by client"));
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Failed(err) if err.status == TRANSPORT && err.grpc_code == Some(8)));
+    }
+
+    #[test]
+    fn saturated_rejection_commits_before_concurrent_close() {
+        unsafe extern "C" fn disconnected(_: u64, status: i32, _: *const c_char, user: *mut c_void) {
+            let tx = unsafe { &*(user as *const std::sync::mpsc::Sender<i32>) };
+            tx.send(status).unwrap();
+        }
+
+        let _guard = crate::runtime::runtime().enter();
+        let (mut bus, _out_rx, dispatch_rx) = test_bus();
+        let (callback_tx, callback_rx) = std::sync::mpsc::channel::<i32>();
+        let callback_user = Arc::into_raw(Arc::new(callback_tx));
+        Arc::get_mut(&mut bus).unwrap().callbacks = Callbacks {
+            on_disconnected: Some(disconnected),
+            user_data: callback_user as usize,
+            ..Callbacks::default()
+        };
+        bus.out_tx.lock().unwrap().as_ref().unwrap().try_send(vec![42]).unwrap();
+        let dispatcher = bus.clone();
+        *bus.dispatch_join.lock().unwrap() = Some(std::thread::spawn(move || dispatch_loop(dispatcher, dispatch_rx)));
+
+        let (full_tx, full_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let rejector = bus.clone();
+        let reject = std::thread::spawn(move || {
+            let frame = dynamic::app_call_reply_end("rejected", 8, "full").unwrap();
+            rejector.reject_frame(frame, || {
+                full_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+        });
+        full_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(bus.disconnect_reason.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let closer = bus.clone();
+        let close = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            closer.close().unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume_tx.send(()).unwrap();
+        reject.join().unwrap();
+        close.join().unwrap();
+        drop(unsafe { Arc::from_raw(callback_user) });
+        assert_eq!(callback_rx.recv_timeout(Duration::from_secs(2)).unwrap(), TRANSPORT);
+        assert!(callback_rx.try_recv().is_err());
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Failed(err) if err.status == TRANSPORT && err.grpc_code == Some(8)));
+    }
+
+    #[test]
+    fn intentional_close_wins_over_later_transport_failure() {
+        let _guard = crate::runtime::runtime().enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, _out_rx) = tokio::sync::mpsc::channel(1);
+        let (dispatch_tx, _dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let bus = Arc::new(BusInner {
+            handle: AtomicU64::new(0),
+            client,
+            callbacks: Callbacks::default(),
+            out_tx: Mutex::new(Some(out)),
+            connection: Arc::new(BusConnection::default()),
+            dispatch_tx,
+            state: Mutex::new(ConnState::Ready),
+            disconnect_reason: Mutex::new(None),
+            state_cv: Condvar::new(),
+            disconnect_fired: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            task: Mutex::new(None),
+            dispatch_join: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            jobs: JobQueue::new(),
+            calls: Mutex::new(HashMap::new()),
+            live_calls: AtomicUsize::new(0),
+        });
+        bus.close().unwrap();
+        bus.finish_disconnect(FinalStatus::error(TRANSPORT, -1, "socket interrupted"));
+        assert!(matches!(&*bus.state.lock().unwrap(), ConnState::Closed));
+        assert_eq!(bus.disconnect_reason.lock().unwrap().as_ref().unwrap().detail, "bus closed by client");
+    }
+
+    #[test]
+    fn stopping_connection_interrupts_backpressured_socket() {
+        use std::io::Write;
+        let (mut writer, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let connection = BusConnection::default();
+        connection.state.lock().unwrap().1 = Some(writer.try_clone().unwrap());
+        let data = [0u8; 16384];
+        let mut backpressured = false;
+        for _ in 0..4096 {
+            match writer.write(&data) {
+                Ok(0) => panic!("socket closed before backpressure"),
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    backpressured = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected write error: {err}"),
+            }
+        }
+        assert!(backpressured, "socket did not reach backpressure");
+        connection.stop();
+        assert_eq!(writer.write(&data).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn full_request_queue_half_close_ends_with_resource_exhausted() {
+        let _guard = crate::runtime::runtime().enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, mut out_rx) = tokio::sync::mpsc::channel(2);
+        let terminal_out = out.clone().try_reserve_owned().unwrap();
+        let (dispatch_tx, _dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = InboundCall::new(
+            client.clone(), "call".into(), "service".into(), "method".into(),
+            None, None, out.clone(), terminal_out, Box::new(|| {}),
+        );
+        let bus = Arc::new(BusInner {
+            handle: AtomicU64::new(0),
+            client,
+            callbacks: Callbacks::default(),
+            out_tx: Mutex::new(Some(out.clone())),
+            connection: Arc::new(BusConnection::default()),
+            dispatch_tx,
+            state: Mutex::new(ConnState::Ready),
+            disconnect_reason: Mutex::new(None),
+            state_cv: Condvar::new(),
+            disconnect_fired: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            task: Mutex::new(None),
+            dispatch_join: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            jobs: JobQueue::new(),
+            calls: Mutex::new(HashMap::from([("call".into(), Arc::downgrade(&call))])),
+            live_calls: AtomicUsize::new(1),
+        });
+        // Saturate the ordinary slot while retaining the terminal reservation.
+        out.try_send(vec![42]).unwrap();
+        for _ in 0..32 {
+            call.push_data(vec![1]).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = call.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_cancel().unwrap_err().status).unwrap());
+        // AppInbound.call_half_close { call_id: "call" }.
+        bus.handle_inbound(b"\x1a\x06\x0a\x04call");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CANCELLED);
+        let status = call.final_status().unwrap();
+        assert_eq!(status.code, 8);
+        assert!(call.is_ended());
+        call.end(7, "late handler completion").unwrap();
+        assert_eq!(out_rx.try_recv().unwrap(), vec![42]);
+        assert_eq!(
+            out_rx.try_recv().unwrap(),
+            dynamic::app_call_reply_end("call", 8, "inbound request queue is full").unwrap()
+        );
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    use super::*;
+
+    #[test]
+    fn disconnect_cancels_pending_inbound_handler() {
+        let _guard = crate::runtime::runtime().enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, _out_rx) = tokio::sync::mpsc::channel(1);
+        let terminal_out = out.clone().try_reserve_owned().unwrap();
+        let (dispatch_tx, _dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = InboundCall::new(
+            client.clone(), "call".into(), "service".into(), "method".into(),
+            None, None, out.clone(), terminal_out, Box::new(|| {}),
+        );
+        let bus = BusInner {
+            handle: AtomicU64::new(0),
+            client,
+            callbacks: Callbacks::default(),
+            out_tx: Mutex::new(Some(out)),
+            connection: Arc::new(BusConnection::default()),
+            dispatch_tx,
+            state: Mutex::new(ConnState::Ready),
+            disconnect_reason: Mutex::new(None),
+            state_cv: Condvar::new(),
+            disconnect_fired: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            task: Mutex::new(None),
+            dispatch_join: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            jobs: JobQueue::new(),
+            calls: Mutex::new(HashMap::from([("call".into(), Arc::downgrade(&call))])),
+            live_calls: AtomicUsize::new(1),
+        };
+        call.push_end(FinalStatus::ok()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = call.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_cancel().unwrap_err().status).unwrap());
+        bus.finish_disconnect(FinalStatus::error(TRANSPORT, 0, "connection lost"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CANCELLED);
+    }
 }

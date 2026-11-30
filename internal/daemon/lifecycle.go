@@ -128,6 +128,24 @@ func (d *Daemon) Launch(appID string, args map[string]string) (runID, invocation
 	return run.RunID, rec.ID, spawned, nil
 }
 
+// restartPackage resolves and starts the currently installed package while
+// excluding replacement, removal, discovery and manual launch.
+func (d *Daemon) restartPackage(appID string, requireSelection bool) (*supervisor.Run, bool, error) {
+	d.pkgMu.Lock()
+	defer d.pkgMu.Unlock()
+	if requireSelection && !d.isSelectedDefault(appID) {
+		return nil, false, nil
+	}
+	app, ok := d.reg.Get(appID)
+	if !ok || app.Manifest.Entrypoint.Runtime == manifest.RuntimeBuiltin {
+		return nil, false, nil
+	}
+	if err := d.compatible(app.Manifest); err != nil {
+		return nil, false, err
+	}
+	return d.sup.StartIfAbsent(app.Manifest, ids.New("inv"))
+}
+
 // compatible rejects binaries that the target CPU/ABI cannot execute before
 // spawning anything. The simulator accepts host builds for development.
 func (d *Daemon) compatible(m *manifest.Manifest) error {

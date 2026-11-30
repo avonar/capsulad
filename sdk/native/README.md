@@ -103,12 +103,16 @@ The library also implements the outbound pieces apps otherwise bundle:
   stays `GRPC`.
 
 ABI v1 is minor 0 (`1.0.0`) and this tree is pre-release: the 19 networking
-function pointers are appended after `http_cancel` and
+function pointers are appended after `http_cancel`,
+`call_start_routed_run` is appended after `mdns_browse_open`, and
 `CAPSULAD_STATUS_UNSUPPORTED` (16) is appended to the status list without
 changing `CAPSULAD_ABI_MINOR` (`0`) or the runtime metadata. Earlier bindings
-still work because `capsulad_get_api` copies only their smaller table; the
-macOS current and compatibility versions are both 1.0.0. The table stays
-append-only at ABI 1.0 until the first external consumer or release.
+still work because `capsulad_get_api` copies only their smaller table; a
+binding that does not know `call_start_routed_run` keeps issuing app-scoped
+calls, while the Go SDK reports `UNSUPPORTED` for a run-bound call against a
+runtime that predates the entry. The macOS current and compatibility versions
+are both 1.0.0. The table stays append-only at ABI 1.0 until the first external
+consumer or release.
 
 `cargo test --manifest-path sdk/native/Cargo.toml` covers the primitives and URL
 parser, HTTP over real loopback sockets (content-length, chunked bodies,

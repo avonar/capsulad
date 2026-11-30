@@ -103,6 +103,7 @@ type Handlers struct {
 	MediaVoice    func()
 	MediaPrevious func()
 	MediaNext     func()
+
 	// CoordinatePanel opts into the Fat coordinate-panel recognizer. When false,
 	// coordinate reports are ignored outside full capture so the legacy/Mini
 	// path (or no recognition) applies. Daemon wiring sets this for Fat.
@@ -126,13 +127,13 @@ type Manager struct {
 	state  State
 	h      Handlers
 
-	mu      sync.Mutex
-	subs    map[string]map[int]chan backend.InputEvent
+	mu          sync.Mutex
+	subs        map[string]map[int]chan backend.InputEvent
 	contactSubs map[int]bool
-	nextSub int
-	seq     *sequence
-	lastTap uint64
-	volStop chan struct{}
+	nextSub     int
+	seq         *sequence
+	lastTap     uint64
+	volStop     chan struct{}
 	// volKey owns the active volume ramp. Releasing the other volume key must
 	// not stop it, and a duplicate press of the owning key must not step twice.
 	volKey string
@@ -181,10 +182,10 @@ type Manager struct {
 	// Fat coordinate-panel tracking (only when caps.Coordinates). fatOwner is
 	// the capture that owns the contacts in fatDown, or "" for the framework.
 	// fatTap is the tap that may still become the first half of a double tap.
-	fatDown  map[uint32]fatContact
-	fatOwner string
-	fatTap   fatTapState
-	fatMode routing.TouchMode
+	fatDown    map[uint32]fatContact
+	fatOwner   string
+	fatTap     fatTapState
+	fatMode    routing.TouchMode
 	fatSwallow map[uint32]bool
 }
 
@@ -212,7 +213,7 @@ func NewManager(parent context.Context, clock *ids.Clock, logs *logbus.Bus, caps
 	return &Manager{
 		ctx: ctx, cancel: cancel, clock: clock, logs: logs, caps: caps, state: state, h: h,
 		subs:         map[string]map[int]chan backend.InputEvent{},
-		contactSubs: map[int]bool{},
+		contactSubs:  map[int]bool{},
 		panelDown:    map[string]bool{},
 		panelSwallow: map[string]bool{},
 		panelForward: map[string]string{},
@@ -1195,4 +1196,3 @@ func (m *Manager) Close() {
 		close(volStop)
 	}
 }
-

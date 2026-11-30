@@ -253,8 +253,9 @@ type ServerCall struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 
-	mu    sync.Mutex
-	ended bool
+	mu          sync.Mutex
+	ended       bool
+	nativeEnded bool
 }
 
 func newServerCall(handle uint64, info incomingCallInfo) *ServerCall {
@@ -270,8 +271,10 @@ func newServerCall(handle uint64, info incomingCallInfo) *ServerCall {
 	}
 }
 
-// Context returns the handler context; it is cancelled after the handler
-// returns.
+// Context returns the handler context. Remote cancellation and disconnection
+// cancel it independently of Recv when the runtime supports call_wait_cancel;
+// older runtimes report cancellation through Recv. It is always cancelled
+// after the handler returns.
 func (s *ServerCall) Context() context.Context { return s.ctx }
 
 // ID is the framework call identifier.
@@ -308,9 +311,7 @@ func (s *ServerCall) Recv() ([]byte, error) {
 	case statusGRPC:
 		return nil, callTerminalError("call "+s.service+"/"+s.method, s.handle)
 	case statusCancelled:
-		if err := s.ctx.Err(); err != nil {
-			return nil, err
-		}
+		s.cancel()
 		return nil, context.Canceled
 	case statusClosed:
 		return nil, ErrClosed
@@ -337,9 +338,7 @@ func (s *ServerCall) recvJSON() ([]byte, error) {
 	case statusGRPC:
 		return nil, callTerminalError("call "+s.service+"/"+s.method, s.handle)
 	case statusCancelled:
-		if err := s.ctx.Err(); err != nil {
-			return nil, err
-		}
+		s.cancel()
 		return nil, context.Canceled
 	case statusClosed:
 		return nil, ErrClosed
@@ -369,14 +368,19 @@ func (s *ServerCall) SendJSON(v any) error {
 
 // End terminates the call with a canonical gRPC status code.
 func (s *ServerCall) End(code int32, detail string) error {
+	return s.end(code, detail, callEndNative)
+}
+
+func (s *ServerCall) end(code int32, detail string, endNative func(uint64, int32, string) error) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.ended {
-		s.mu.Unlock()
 		return nil
 	}
 	s.ended = true
-	s.mu.Unlock()
-	return callEndNative(s.handle, code, detail)
+	err := endNative(s.handle, code, detail)
+	s.nativeEnded = err == nil
+	return err
 }
 
 func (s *ServerCall) isEnded() bool {
@@ -386,9 +390,12 @@ func (s *ServerCall) isEnded() bool {
 }
 
 // finish ends an unended handler with OK, matching the previous SDK.
-func (s *ServerCall) finish() {
+func (s *ServerCall) finish() bool {
 	if !s.isEnded() {
 		_ = s.End(0, "")
 	}
 	s.cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nativeEnded
 }

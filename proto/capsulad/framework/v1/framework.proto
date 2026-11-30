@@ -1145,6 +1145,9 @@ message AppInterfaceDescription {
 // setting changes, buttons and assistant activations. SDKs decode payloads.
 // Call() is the caller's stream for one custom app RPC. The framework relays
 // frames; application processes never listen on separate sockets.
+// Callers that learned an interface from AppInterfaceService should bind the
+// call to the reported run_id so a replaced app run cannot receive a request
+// encoded against the earlier descriptor.
 service AppBusService {
   rpc Connect(stream AppOutbound) returns (stream AppInbound);
   rpc Call(stream RoutedCallRequest) returns (stream RoutedCallResponse);
@@ -1229,6 +1232,10 @@ message RoutedCallStart {
   string grpc_service = 2; // Fully-qualified protobuf service.
   string rpc_name = 3;
   uint32 timeout_ms = 4;
+  // Required only for RoutedCallRequest.run_start. The daemon routes only to
+  // this exact run of target_app_id; a stale or mismatched run ends
+  // FAILED_PRECONDITION and is never retargeted. It must be empty for start.
+  string target_run_id = 5;
 }
 message CallHalfClose {}
 message RoutedCallRequest {
@@ -1236,6 +1243,9 @@ message RoutedCallRequest {
     RoutedCallStart start = 1;
     bytes request_message = 2; // Serialized protobuf request message.
     CallHalfClose half_close = 3;
+    // A distinct oneof arm makes older daemons reject run-bound calls rather
+    // than ignore target_run_id and dispatch them to a replacement run.
+    RoutedCallStart run_start = 4;
   }
 }
 message RoutedCallResponse {

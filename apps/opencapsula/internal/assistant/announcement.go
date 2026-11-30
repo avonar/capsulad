@@ -104,6 +104,36 @@ func (t *turn) admitCommand(turnID, action string) error {
 	return nil
 }
 
+// pluginContext binds a plugin command to its started local wire turn.
+func (t *turn) pluginContext(turnID string) (context.Context, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.remote || t.wireStopped || turnID == "" || turnID != t.id || !t.started || t.completed || t.cancelSent || t.interrupted || t.ctx.Err() != nil {
+		return nil, fmt.Errorf("plugin command requires an active local turn")
+	}
+	if t.wireCtx == nil {
+		t.wireCtx, t.wireCancel = context.WithCancel(t.ctx)
+	}
+	if err := t.wireCtx.Err(); err != nil {
+		return nil, fmt.Errorf("plugin turn is no longer active: %w", err)
+	}
+	return t.wireCtx, nil
+}
+
+// fencePluginCommands atomically matches and fences one wire turn.
+func (t *turn) fencePluginCommands(turnID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if turnID != "" && turnID != t.id {
+		return false
+	}
+	t.wireStopped = true
+	if t.wireCancel != nil {
+		t.wireCancel()
+	}
+	return true
+}
+
 func (t *turn) watchAnnouncementRole() bool {
 	a := t.session.a
 	appID := a.env.AppID

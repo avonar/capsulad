@@ -75,6 +75,16 @@ const (
 	panelContactLimit = 5
 )
 
+// Captured taps are also action triggers. Keep the released-centre swipe
+// window at the chain's inter-contact budget instead of delaying every tap
+// by the longer, nonblocking uncaptured gate.
+func panelReleasedCentreWindow(mode routing.TouchMode) time.Duration {
+	if mode == routing.TouchPartial {
+		return panelInterContact
+	}
+	return panelCentreGateWindow
+}
+
 // panelDirection is the panel perimeter clockwise from north. Only the
 // full-capture shadow uses it: a closed traversal is the one advertised gesture
 // the framework resolver never needs, because outside a capture those five
@@ -220,7 +230,7 @@ func (m *Manager) schedulePanelPendingLocked() {
 	if last.key == "center" {
 		deadline = last.pressNS + uint64(panelGestureTotal)
 		if last.released {
-			deadline = last.releaseNS + uint64(panelCentreGateWindow)
+			deadline = last.releaseNS + uint64(panelReleasedCentreWindow(s.mode))
 		}
 	} else if last.key == "volume_up" || last.key == "volume_down" {
 		deadline = last.pressNS + uint64(panelFullSwipeWindow)
@@ -293,7 +303,7 @@ func panelPendingAllows(seq *panelSequence, key string, ts uint64) bool {
 			return false
 		}
 		gap := panelGapFrom(last.releaseNS, ts)
-		return gap >= 0 && gap <= panelCentreGateWindow
+		return gap >= 0 && gap <= panelReleasedCentreWindow(seq.mode)
 	}
 	if panelOppositeVolumePair(last.key, key) {
 		// A full-panel crossing is measured press-to-press with its own,
@@ -459,7 +469,7 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 		if centrePending && volumeEdge {
 			m.logs.Infof("input", "", "panel centre -> %s p+%s decision=keys tier=centre reason=%s press_gap=%s window=%dms from %s",
 				key, panelGapMS(panelGapFrom(seq.contacts[0].pressNS, ts)), reason, panelGapMS(centreGap),
-				panelCentreGateWindow/time.Millisecond, panelContactTrace(seq))
+				panelReleasedCentreWindow(seq.mode)/time.Millisecond, panelContactTrace(seq))
 		} else if oppositePair {
 			// The leading step is already applied and stays applied: a pair
 			// outside the crossing window is two deliberate steps, and no
@@ -509,8 +519,12 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 			// press-to-press distance of the two volume edges.
 			gap = panelGapFrom(seq.contacts[seq.n-2].pressNS, ts)
 		}
+		window := panelGestureWindow(tier)
+		if tier == "centre" && !heldCentre {
+			window = int64(panelReleasedCentreWindow(mode) / time.Millisecond)
+		}
 		m.logs.Infof("input", "", "panel gesture %s resolved tier=%s press_gap=%s window=%dms from %s",
-			gestureID, tier, panelGapMS(gap), panelGestureWindow(tier),
+			gestureID, tier, panelGapMS(gap), window,
 			panelContactTrace(seq))
 		if mode == routing.TouchPartial {
 			pending := m.takePanelPendingLocked()

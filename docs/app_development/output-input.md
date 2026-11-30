@@ -58,21 +58,29 @@ faces or parameters are `INVALID_ARGUMENT` and end the stream.
 
 The reusable `system.ring.assistant.ready`, `.listening`, `.thinking`,
 `.speaking` and `.error` effects are available through `ListPresets`. Listening
-and speaking accept a normalized `level` number (0–1, default 0). The Fat stock
-profile optionally reads installed `ready.json`, `listening.json`,
+and speaking accept a normalized `level` number (0–1, default 0). On RK3308
+Mini stock, the framework optionally loads the installed 12-color tables in
+logical ring order. Ready, thinking, speaking and error loop `ready.json`,
 `thinking_loop.json`, `speaking.json` and `speaking_error.json`, respectively.
-These assets are not distributed. They contain 13-color frames timed by
+Listening plays `listening_start.json` once on entry when available, then
+selects a frame from `listening.json` by `level`. That zero-duration table is
+used as a level palette, not a timed animation. Stock speaking ignores `level`.
+
+On Fat stock, the same five effects optionally loop `ready.json`,
+`listening.json`, `thinking_loop.json`, `speaking.json` and
+`speaking_error.json`, respectively. Both listening and speaking ignore `level`
+when replaying those timed tables. Fat frames contain 13 colors with either
 absolute `seconds` or per-frame `duration`; entry 8 is omitted (the separate
 indicator) and entries 0–7 and 9–12 map to logical pixels 1–8 and 10, 11, 0, 9.
-The last entry's red/green channels are swapped to match the recovered physical
-table. A fully dark listening frame is replaced by a dim teal safety frame;
-other stock states retain dark frames. For `seconds` tables the framework
-extrapolates the final interval; it loops all these files. Stock loop and
-optical parity are not established. Stock listening and speaking do not react
-to `level`; missing, malformed, or incompatible assets fall back independently
-to framework-generated effects, including level-reactive teal listening.
-Other profiles use framework-generated effects: a blue thinking chase, green
-speaking, and a red error pulse. These are not vendor animations.
+The last entry's red/green channels are swapped to match the recovered table.
+For `seconds` tables the framework extrapolates the final interval.
+
+Stock assets are not distributed. A fully dark stock listening frame is
+replaced by a dim teal safety frame; other stock states retain dark frames.
+Missing, malformed, or incompatible assets fall back independently to
+framework-generated effects: level-reactive teal listening, a blue thinking
+chase, green speaking, and a red error pulse. Other profiles always use those
+generated effects. Stock playback and optical parity are not established.
 Animations adapt to the advertised pixel count; stock replay requires 12.
 Updating arguments on the same effect preserves animation phase; changing the
 effect starts its phase anew. Publish the effect before taking the normal ring
@@ -157,6 +165,11 @@ that case. Quiet captures are rejected while a microphone capture or admission i
 and are released before microphone indication validation so they never cover the selected
 ring or display baseline. Touch and assistant-role captures cannot be quiet.
 
+On RK3308 Mini stock, physical volume changes may show a stock-table ring
+overlay below ordinary and quiet captures. The overlay yields before
+microphone admission and does not replace the segment percentage. Closing
+it restores the selected ring baseline; apps do not supply the stock files.
+
 `RoutingState` reports `resource_id`, `configured_default_app_id`, `selected_presentation_id`,
 `selected_app_id`, `captures` in acquisition order and a `revision`. It has no reason field;
 `CaptureSelectionChanged.reason` is the transition cause and is diagnostic only. Observed
@@ -235,9 +248,10 @@ Both capture modes receive key events as `KeyInput{key, pressed}`. Full capture 
 the functional wire strings `up/down/left/right/center`; partial capture also uses `play_pause`.
 
 - Delivered keys depend on device and capture mode. Mini partial capture buffers app-owned
-  `center` and `play_pause` edges while resolving gestures; a winning swipe suppresses its
-  buffered constituent edges, otherwise they are replayed in order. A short standalone centre
-  also emits a tap. Framework volume/mic handling is retained. In Fat
+  `center` and `play_pause` edges while resolving gestures. A released centre waits up to
+  250 ms for a swipe; a winning swipe suppresses its buffered constituent edges, otherwise
+  they are replayed in order. A short standalone centre also emits a tap. Framework
+  volume/mic handling is retained. In Fat
   partial capture, a delayed single tap anywhere delivers `center` and a tap; a rapid double tap
   delivers only `play_pause` edges. The framework retains circular volume.
 - In full capture, both Mini and Fat deliver cardinal and `center` key names. Mini infers

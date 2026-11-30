@@ -43,13 +43,20 @@ That retargeting and fade are framework approximations, not proven stock continu
 behavior. Mute follows the stock JSON timestamps. Optical parity has not been verified.
 Release restores the selected baseline, including when another capture obscures the indication.
 
-On Mini profiles, each physical volume step also captures the available ring
-and displays green clockwise progress from pixel 0, with a proportional leading
-pixel. This framework-generated frame does not require stock assets. The
-segment percentage remains visible at the same time when a segment display is
-available. A zero level shows an empty ring and the segment digit `0`, not a
-microphone-mute cue. Repeated steps refresh both captures for 900 ms after the
-last step; cancellation and expiry restore the selected baselines. Ring
+On Mini profiles, a physical volume step shows a ring overlay and, when
+available, a concurrent segment percentage. RK3308 Mini stock optionally
+reads the installed `volume.json` and `volume_mute.json`; neither is
+distributed. The day table has one frame per integer percent. It fills
+outward from logical pixel 6 and shifts from blue-teal through green and
+amber to red-orange. At zero, the ring plays the stock cyan volume-mute
+pulse while the display shows `0`; this is not a microphone-mute cue.
+The ring uses a 330 ms fill, 270 ms hold and 730 ms fade, or the mute
+table's timestamps. The fill, hold, fade and retargeting are framework
+approximations, not verified Mini stock timing. The night table is not used.
+Without valid stock assets, Mini uses green clockwise progress from pixel 0
+with a proportional leading pixel and an empty ring at zero. Repeated steps
+refresh the segment and fallback ring for 900 ms after the last step.
+Cancellation and expiry restore the selected baselines. Ring
 progress is below other ring captures, so a captured microphone indication
 remains selected. Mini ring progress yields before microphone admission and is
 skipped during admission and while audio input is active, to protect a
@@ -127,20 +134,23 @@ feedback.
   volume control or the administrator UI to restore sound. Assistant Bluetooth pairing is not
   exposed: the administrator's discoverability and incoming-connection preferences remain in force.
   The assistants present named framework ring states through the normal ring
-  capture. Listening remains visibly lit at zero level; where supported its
-  brightness follows measured input. Thinking and reply use blue and green,
-  and failure uses red. The Fat stock profile optionally loads installed
-  `ready.json` and `listening.json` without distributing them; the latter
-  replaces level feedback with its recorded colors only when every ring frame
-  is visible. Missing or invalid assets use the framework-generated fallback.
-  Asset sampling follows the normal output writer, and capture loss, dismissal,
-  cancellation and terminal completion release the presentation to the chosen
-  baseline. This is software behavior, not optical parity evidence.
+  capture. Listening remains visibly lit at zero level. RK3308 Mini stock
+  optionally replays the installed listening intro once, then selects a stock
+  palette frame from the reported input level. Fat stock optionally loops the
+  installed listening animation instead of following level. Both can load
+  stock ready, thinking, speaking and error tables without distributing them.
+  Missing or invalid assets use generated feedback, including level-reactive
+  teal listening, blue thinking, green reply and red failure. A dark stock
+  listening frame is replaced by a dim teal frame. Stock effects use the normal
+  output writer; capture loss, dismissal, cancellation and terminal completion
+  release the presentation to the chosen baseline. This is software behavior,
+  not optical parity evidence.
   OpenCapsula keeps a touch hold-to-talk turn open through ordinary pauses and
   ends it on the matching release (or its safety limit); release without speech
   produces the error indication. Its volume commands use the live
-  conversation-scoped framework control, not administrator credentials. Media
-  commands address a playing or paused standard player before Bluetooth.
+  conversation-scoped framework control, not administrator credentials. Its `media.control`
+  command addresses a playing or paused standard player before Bluetooth; the explicitly
+  targeted `framework_call` Bluetooth media command addresses the Bluetooth source directly.
   OpenCapsula's remote surface commands stage bounded overrides until the
   conversation releases its indication. New captures for listening and alerts
   take priority. The existing dismiss interaction stops an idle override; it
@@ -191,9 +201,10 @@ feedback.
   physical key pair distinguishable from a tap.
 
   **Mini partial capture:** app-owned `center` and `play_pause` edges are buffered for bounded
-  gesture resolution. A winning swipe suppresses its buffered constituent edges; otherwise the
-  edges are delivered in order, with a tap for a short standalone centre. Volume and microphone
-  remain framework-owned. This capture buffering does not change uncaptured key latency.
+  gesture resolution. A released centre waits up to 250 ms for a swipe. A winning swipe
+  suppresses its buffered constituent edges; otherwise the edges are delivered in order,
+  with a tap for a short standalone centre. Volume and microphone remain framework-owned.
+  Uncaptured timing is unchanged.
   **Mini full capture** forwards cardinal and centre key edges immediately and adds inferred
   gestures, suppressing framework panel effects; it never invents coordinates.
 
@@ -261,6 +272,9 @@ feedback.
   plays distinct mute and unmute cues; a Bluetooth source that connects while the speaker accepts
   inbound links (speaker mode) plays the embedded connection cue (`question.wav`) once. The startup
   jingle plays once on installation, then only when `startup_sound_enabled` is on (off by default).
+  Volume-step and microphone feedback, including the capture indication, use their authored
+  level without the additional UI-sound trim; they still follow the speaker's master volume and
+  mixer limiter. Startup and Bluetooth connection cues retain the UI-sound trim.
   The same installation/`startup_sound_enabled` decision shows the **startup ring introduction**:
   the whole ring lights in the aurora palette midpoint blue-teal, filling clockwise from the top
   pixel behind a soft leading edge, holding fully lit, then fading every pixel out together and
@@ -589,7 +603,12 @@ feedback.
   a real audio stream; event-only and control-only `SETUP` forms configure channels but do not
   take the player. Failed pairing or stream setup leaves
   the active sender, its audio, and its group unchanged. RAOP and AirPlay 2 setup replies report
-  the bound ports of the corresponding daemon-allocated audio listeners. Advertisement is what
+  the bound ports of the corresponding daemon-allocated audio listeners. Realtime `/info` format
+  capabilities include mono PCM and supported 44.1 and 48 kHz ALAC formats, but not stereo PCM
+  whose wire layout is unvalidated against the interleaved sink. The sender selects the stream
+  format; a 48 kHz stream avoids framework rate conversion on the Fat Capsula's 48 kHz output.
+  ALAC above 16 bits is reduced to S16LE before the framework sink; neither the selected sender
+  format nor an acoustic quality improvement is guaranteed. Advertisement is what
   makes the speaker
   appear in a sender's output list, so it follows the DNS-SD limits the responder enforces rather
   than the saved setting verbatim: both `_airplay._tcp` and `_raop._tcp` carry the same 32-byte
@@ -810,15 +829,16 @@ gate), `full` (the full-panel crossing of two opposite volume edges), `overlap` 
 one touch) or `keys` (individual key effects); a full-capture
 resolution logs the same fields with `in full capture` inserted after `resolved`, which is also the
 only mode that can resolve a circle. `press_gap` is the measured centre→edge or previous→newest
-press distance, `window` is the bound that applied — 700 ms for the centre gate, 400 ms for the
-full-panel crossing, 250 ms for the chain and every other shadow — and `-` means unknown (an out-of-order
-read). A reverted full-panel step logs `panel full-panel swipe reverted the leading volume step`
+press distance, `window` is the bound that applied — 250 ms for a released centre in partial
+capture, 700 ms otherwise, 400 ms for a full-panel crossing and 250 ms for the chain.
+`-` means unknown (an out-of-order read).
+A reverted full-panel step logs `panel full-panel swipe reverted the leading volume step`
 just before the gesture action. A pair outside the crossing window logs
 `panel full-panel crossing rejected tier=keys decision=keys reason=contact gap press_gap=<ms>
 window=400ms; both edges stay volume steps` and produces the two steps with no gesture and no revert.
 A centre that misses
 its bound logs `panel centre -> <key> p+<ms> decision=keys tier=centre reason=contact gap
-press_gap=<ms> window=700ms from <trace>`, and any other abandoned shadow logs `panel gesture
+press_gap=<ms> window=<bound>ms from <trace>`, and any other abandoned shadow logs `panel gesture
 rejected tier=<tier> decision=keys reason=<reason> press_gap=<ms> window=<ms>: <trace>` with its
 measured `press_gap` and the applied window. Delivery and framework action are logged separately
 (`panel gesture swipe_right delivered to capture cap-1 (mode=full_raw)`, `panel gesture swipe_right:

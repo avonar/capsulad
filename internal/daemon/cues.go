@@ -16,11 +16,9 @@ import (
 
 // --- framework UI cues ------------------------------------------------------
 
-// uiSoundTrim attenuates the authored cues before the mixer's master gain.
-// The ubuntu-sounds set peaks around -3 dBFS (the startup jingle at -1 dBFS);
-// at full master that is a near-full-scale transient, which was painful on the
-// Mini's amplifier. -8 dB keeps every cue clearly audible at mid volume without
-// making a volume step or a mute toggle startling.
+// uiSoundTrim attenuates startup and Bluetooth connection sounds before the
+// mixer's master gain. The authored startup jingle peaks around -1 dBFS;
+// the -8 dB trim keeps these unsolicited transients below full scale.
 const uiSoundTrim = 0.4
 
 // uiSoundChunk bounds one write so a long clip (the startup jingle is over ten
@@ -31,12 +29,16 @@ const uiSoundChunk = 16 << 10
 // playUISound plays one embedded cue through the mixer, so its loudness follows
 // the selected master volume. It owns no presentation and releases the
 // playback stream on every path; the caller must not block on the clip.
-func (d *Daemon) playUISound(clip sounds.Clip) { d.playUISoundWhen(clip, nil) }
+func (d *Daemon) playUISound(clip sounds.Clip) { d.playUISoundWhen(clip, nil, uiSoundTrim) }
+
+// Feedback cues use the authored level, like ordinary app playback, while
+// still following the user's master volume and the mixer's limiter.
+func (d *Daemon) playFeedbackCue(clip sounds.Clip) { d.playUISoundWhen(clip, nil, 1) }
 
 // playUISoundWhen is playUISound with an optional acknowledgement that runs
 // once the playback stream is open, so a one-shot cue is recorded as delivered
 // only after it actually reached the mixer.
-func (d *Daemon) playUISoundWhen(clip sounds.Clip, onStart func()) {
+func (d *Daemon) playUISoundWhen(clip sounds.Clip, onStart func(), trim float64) {
 	if len(clip.PCM) == 0 || d.dev.Audio() == nil {
 		return
 	}
@@ -50,7 +52,7 @@ func (d *Daemon) playUISoundWhen(clip sounds.Clip, onStart func()) {
 		if onStart != nil {
 			onStart()
 		}
-		p.SetTrim(uiSoundTrim)
+		p.SetTrim(trim)
 		defer p.CloseInput()
 		frameBytes := clip.Channels * 2
 		for off := 0; off < len(clip.PCM); off += uiSoundChunk {
@@ -69,7 +71,7 @@ func (d *Daemon) playUISoundWhen(clip sounds.Clip, onStart func()) {
 
 // playVolumeCue plays the volume-step cue, so its loudness follows the volume
 // that was just selected.
-func (d *Daemon) playVolumeCue() { d.playUISound(sounds.Volume()) }
+func (d *Daemon) playVolumeCue() { d.playFeedbackCue(sounds.Volume()) }
 
 // audibleMicIndication is the audible half of the live-microphone indication
 // for supervised application captures. It returns an error instead of letting
@@ -112,7 +114,7 @@ func (d *Daemon) playMicCue() error {
 	defer p.Close()
 	d.audio.BeginIndicationCue(p.ID())
 	defer d.audio.EndIndicationCue(p.ID())
-	p.SetTrim(uiSoundTrim)
+	p.SetTrim(1)
 	frameBytes := clip.Channels * 2
 	for off := 0; off < len(clip.PCM); off += uiSoundChunk {
 		end := off + uiSoundChunk
@@ -195,7 +197,7 @@ func (d *Daemon) maybePlayStartupCue() {
 		}
 	}
 	d.showStartupRing()
-	d.playUISoundWhen(sounds.Startup(), delivered)
+	d.playUISoundWhen(sounds.Startup(), delivered, uiSoundTrim)
 }
 
 // --- startup ring introduction ----------------------------------------------
@@ -487,12 +489,10 @@ func volumeCells(pct int) []uint16 {
 const volumeOSDTimeout = 900 * time.Millisecond
 
 // showVolumeOSD presents a transient ring progress and, where available, the
-// segment percentage. Both use normal system captures and expire together.
+// segment percentage. Both use normal system captures and expire together,
+// except that a stock Mini ring owns its own longer lifetime and the segment
+// keeps the shared timeout.
 func (d *Daemon) showVolumeOSD(pct int) {
-	if d.stockVolume != nil {
-		d.showStockVolumeOSD(pct)
-		return
-	}
 	segmentID, ringID := "", ""
 	for _, info := range d.resources {
 		switch info.Kind {
@@ -516,25 +516,29 @@ func (d *Daemon) showVolumeOSD(pct int) {
 			}
 		}
 	}
-	if ringBusy {
-		d.closeVolumeRingOSD()
-	}
-	if !ringBusy && ringID != "" && d.dev != nil && d.dev.Platform() != backend.PlatformFatCapsulaStock && d.dev.Ring() != nil {
-		count := d.dev.Ring().Caps().PixelCount
-		if count > 0 {
-			if d.osdRingPres == nil {
-				d.osdRingPres, _ = d.openAppPresentation(routing.SystemAppID, "", ringID)
-			}
-			if d.osdRingPres != nil {
-				pixels := make([]backend.RGB, count)
-				level := max(0, min(100, pct)) * count
-				for i := range pixels {
-					amount := max(0, min(100, level-i*100))
-					pixels[i] = backend.RGB{G: uint8(255 * amount / 100)}
+	if d.stockVolume != nil {
+		d.showStockVolumeRingOSD(pct, ringID, ringBusy)
+	} else {
+		if ringBusy {
+			d.closeVolumeRingOSD()
+		}
+		if !ringBusy && ringID != "" && d.dev != nil && d.dev.Platform() != backend.PlatformFatCapsulaStock && d.dev.Ring() != nil {
+			count := d.dev.Ring().Caps().PixelCount
+			if count > 0 {
+				if d.osdRingPres == nil {
+					d.osdRingPres, _ = d.openAppPresentation(routing.SystemAppID, "", ringID)
 				}
-				if d.updateAppPresentation(routing.SystemAppID, "", d.osdRingPres, presentations.RingFrame(pixels)) == nil && d.osdRingCapture == "" {
-					if cap, err := d.router.AcquireBackgroundRing(ringID, d.osdRingPres.ID); err == nil {
-						d.osdRingCapture = cap.ID
+				if d.osdRingPres != nil {
+					pixels := make([]backend.RGB, count)
+					level := max(0, min(100, pct)) * count
+					for i := range pixels {
+						amount := max(0, min(100, level-i*100))
+						pixels[i] = backend.RGB{G: uint8(255 * amount / 100)}
+					}
+					if d.updateAppPresentation(routing.SystemAppID, "", d.osdRingPres, presentations.RingFrame(pixels)) == nil && d.osdRingCapture == "" {
+						if cap, err := d.router.AcquireBackgroundRing(ringID, d.osdRingPres.ID); err == nil {
+							d.osdRingCapture = cap.ID
+						}
 					}
 				}
 			}
@@ -551,6 +555,12 @@ func (d *Daemon) showVolumeOSD(pct int) {
 		}
 	}
 	if d.osdPres == nil && d.osdRingPres == nil {
+		return
+	}
+	// Fat's stock ring has no segment display and expires through its state
+	// machine. Mini's stock ring does the same; only its segment capture needs
+	// this timer. Generic ring and segment overlays share it.
+	if d.stockVolume != nil && !(d.stockVolume.mini && d.osdPres != nil) {
 		return
 	}
 	if d.osdTimer != nil {
@@ -599,7 +609,9 @@ func (d *Daemon) expireVolumeOSD(gen uint64) {
 		return
 	}
 	d.osdTimer = nil
-	d.closeVolumeRingOSD()
+	if d.stockVolume == nil {
+		d.closeVolumeRingOSD()
+	}
 	if d.osdCapture != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.osdCapture)
 		d.osdCapture = ""

@@ -43,6 +43,8 @@ Identity comes from the connection, not from a claim:
   **App scope** means a supervised app addressing its own state. An app may address only itself.
 - `AppReady` marks the run READY; that is when `ApplicationService` reports `APP_READY` and the
   app's declared interfaces become `available`.
+  A compiled-in app reports READY only after startup succeeds and its internal endpoint is
+  registered for routing.
 
 ## Environment
 

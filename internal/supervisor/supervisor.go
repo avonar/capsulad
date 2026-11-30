@@ -158,6 +158,7 @@ type Supervisor struct {
 	// daemon uses it to keep an operator-selected provider alive after an
 	// abnormal exit or a lost framework connection.
 	restartPolicy func(appID string) bool
+	restartStart  func(appID string, requireSelection bool) (*Run, bool, error)
 	backoff       map[string]int
 	wg            sync.WaitGroup
 	// control prepares the per-run inherited control socket. It returns the
@@ -214,6 +215,15 @@ func (s *Supervisor) controlFactory() func(runID, appID string) (*os.File, func(
 func (s *Supervisor) SetRestartPolicy(fn func(appID string) bool) {
 	s.mu.Lock()
 	s.restartPolicy = fn
+	s.mu.Unlock()
+}
+
+// SetRestartStart delegates crash recovery to the package lifecycle owner.
+// The callback must resolve the current package and serialize its start with
+// package replacement. It is invoked without any supervisor lock held.
+func (s *Supervisor) SetRestartStart(fn func(string, bool) (*Run, bool, error)) {
+	s.mu.Lock()
+	s.restartStart = fn
 	s.mu.Unlock()
 }
 
@@ -550,7 +560,16 @@ func (s *Supervisor) restart(m *manifest.Manifest, requireSelection bool) {
 	// manual launches. If a launch reserved the app first, StartIfAbsent waits
 	// for its run and reports it instead of spawning a duplicate; if this
 	// recovery wins, the launch attaches its invocation to this run.
-	_, spawned, err := s.StartIfAbsent(m, ids.New("inv"))
+	s.mu.Lock()
+	start := s.restartStart
+	s.mu.Unlock()
+	var spawned bool
+	var err error
+	if start != nil {
+		_, spawned, err = start(m.ID, requireSelection)
+	} else {
+		_, spawned, err = s.StartIfAbsent(m, ids.New("inv"))
+	}
 	switch {
 	case errors.Is(err, ErrApplicationStopping):
 		s.logs.Infof("supervisor", m.ID, "restart skipped: the application is stopping")
@@ -568,20 +587,21 @@ func (s *Supervisor) restart(m *manifest.Manifest, requireSelection bool) {
 func (s *Supervisor) MarkReady(runID string) bool {
 	s.mu.Lock()
 	run, ok := s.runs[runID]
-	if ok && run.State == Starting {
-		run.State = Ready
-		run.readySinceNS = s.clock.NowNS()
-		run.readySinceSet = true
+	if !ok || (run.State != Starting && run.State != Ready) {
+		s.mu.Unlock()
+		return false
 	}
-	var snapshot Run
-	if ok {
-		snapshot = run.clone()
+	if run.State == Ready {
+		s.mu.Unlock()
+		return true
 	}
+	run.State = Ready
+	run.readySinceNS = s.clock.NowNS()
+	run.readySinceSet = true
+	snapshot := run.clone()
 	s.mu.Unlock()
-	if ok {
-		s.notifyState(snapshot)
-	}
-	return ok
+	s.notifyState(snapshot)
+	return true
 }
 
 // Get returns a run snapshot.
@@ -629,10 +649,10 @@ func (s *Supervisor) ReadyRun(appID string) (Run, bool) {
 	return Run{}, false
 }
 
-// RegisterBuiltin records a compiled-in system app as a READY run. The caller
-// supplies a stable run ID so app-bus callers keep their target across a
-// stop/start cycle. Registration is idempotent.
-func (s *Supervisor) RegisterBuiltin(m *manifest.Manifest, runID string) (Run, error) {
+// RegisterBuiltin records a compiled-in system app as a STARTING run, installing
+// its teardown hook atomically with its identity. The caller marks it ready
+// after the runtime and its endpoint have started successfully.
+func (s *Supervisor) RegisterBuiltin(m *manifest.Manifest, runID string, stop func()) (Run, error) {
 	if m == nil || m.Entrypoint.Runtime != manifest.RuntimeBuiltin {
 		return Run{}, fmt.Errorf("builtin run requires a builtin manifest")
 	}
@@ -646,7 +666,7 @@ func (s *Supervisor) RegisterBuiltin(m *manifest.Manifest, runID string) (Run, e
 		return snap, nil
 	}
 	run := &Run{
-		RunID: runID, AppID: m.ID, State: Ready, StartedNS: s.clock.NowNS(),
+		RunID: runID, AppID: m.ID, State: Starting, StartedNS: s.clock.NowNS(),
 		Runtime: manifest.RuntimeBuiltin, Sandbox: "builtin", ExitCode: -1,
 		// The virtual run executes inside the daemon process. Recording the real
 		// daemon PID lets the existing SO_PEERCRED check bind the run identity:
@@ -655,21 +675,13 @@ func (s *Supervisor) RegisterBuiltin(m *manifest.Manifest, runID string) (Run, e
 		PID: os.Getpid(), Virtual: true,
 	}
 	s.runs[runID] = run
+	s.virtual[runID] = stop
 	s.byApp[m.ID] = append(s.byApp[m.ID], runID)
 	snapshot := run.clone()
 	s.mu.Unlock()
 	s.logs.Infof("supervisor", m.ID, "started built-in run=%s", runID)
 	s.notifyState(snapshot)
 	return snapshot, nil
-}
-
-// BindBuiltinStop attaches the teardown hook invoked by Stop.
-func (s *Supervisor) BindBuiltinStop(runID string, stop func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.runs[runID]; ok {
-		s.virtual[runID] = stop
-	}
 }
 
 // Stop requests graceful termination and escalates to SIGKILL after timeout.

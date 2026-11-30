@@ -18,8 +18,8 @@ import (
 type Platform string
 
 const (
-	PlatformSimulator     Platform = "simulator"
-	PlatformRockchipStock Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
+	PlatformSimulator       Platform = "simulator"
+	PlatformRockchipStock   Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
 	PlatformFatCapsulaStock Platform = "FAT_CAPSULA_STOCK"
 	// The Amlogic A113X board family shares one wire platform per userland:
 	// the jailbroken stock Buildroot image and Alpine Linux.
@@ -226,6 +226,7 @@ type TouchDevice interface {
 	Start(ctx context.Context, emit func(InputEvent)) error
 	Close() error
 }
+
 
 type SensorInfo struct {
 	ID   string

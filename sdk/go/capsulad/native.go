@@ -227,6 +227,32 @@ func callStartRoutedNative(client uint64, targetAppID, service, method string, t
 	return uint64(handle), nil
 }
 
+// callStartRoutedRunNative binds the routed call to targetRunID. The native
+// shim reports CAPSULAD_STATUS_UNSUPPORTED when the loaded runtime predates
+// the appended ABI entry, so an older engine keeps working for app-scoped
+// calls while run-bound calls fail with a clear error.
+func callStartRoutedRunNative(client uint64, targetAppID, targetRunID, service, method string,
+	kind int32, timeoutMS uint32) (uint64, error) {
+	target, targetLen := cstr(targetAppID)
+	run, runLen := cstr(targetRunID)
+	svc, svcLen := cstr(service)
+	m, mLen := cstr(method)
+	var handle C.capsulad_handle
+	var errBuf [nativeErrSize]byte
+	ep, el := errPtr(&errBuf)
+	status := C.capsulad_shim_call_start_routed_run(C.capsulad_handle(client),
+		target, targetLen, run, runLen, svc, svcLen, m, mLen,
+		C.int32_t(kind), C.uint32_t(timeoutMS), &handle, ep, el)
+	runtime.KeepAlive(targetAppID)
+	runtime.KeepAlive(targetRunID)
+	runtime.KeepAlive(service)
+	runtime.KeepAlive(method)
+	if err := nativeError("start routed run "+service+"/"+method, status, errText(&errBuf)); err != nil {
+		return 0, err
+	}
+	return uint64(handle), nil
+}
+
 func callSendJSONNative(handle uint64, payload []byte) error {
 	data, length := cbytes(payload)
 	var errBuf [nativeErrSize]byte
@@ -292,6 +318,33 @@ func callReleaseNative(handle uint64) error {
 	ep, el := errPtr(&errBuf)
 	status := C.capsulad_shim_call_release(C.capsulad_handle(handle), ep, el)
 	return nativeError("release", status, errText(&errBuf))
+}
+
+// callTerminatedNative checks the existing ABI 1.0 status entry without
+// consuming a request. Legacy runtimes also report code 0 for a request
+// half-close, so only a non-OK gRPC status proves the call was terminated
+// before the handler was dispatched.
+func callTerminatedNative(handle uint64) (bool, error) {
+	var code C.int32_t
+	var errBuf [nativeErrSize]byte
+	ep, el := errPtr(&errBuf)
+	status := C.capsulad_shim_call_status(C.capsulad_handle(handle), &code, nil, ep, el)
+	if err := nativeError("call status", status, errText(&errBuf)); err != nil {
+		return false, err
+	}
+	return incomingCallStatusTerminated(int32(code)), nil
+}
+
+func incomingCallStatusTerminated(code int32) bool {
+	return code > 0
+}
+
+func callWaitCancelSupported() bool {
+	return C.capsulad_shim_has_call_wait_cancel() != 0
+}
+
+func callWaitCancelNative(handle uint64) int32 {
+	return int32(C.capsulad_shim_call_wait_cancel(C.capsulad_handle(handle)))
 }
 
 // callTerminalError maps a finished gRPC call to an error using call_status.

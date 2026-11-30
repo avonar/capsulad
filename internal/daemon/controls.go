@@ -174,9 +174,9 @@ func (d *Daemon) applyEffectiveMicMute() {
 		d.updateMicIndicator(effective)
 		if d.micStateInitialized && !initialResolution {
 			if effective {
-				d.playUISound(sounds.MicrophoneMuted())
+				d.playFeedbackCue(sounds.MicrophoneMuted())
 			} else {
-				d.playUISound(sounds.MicrophoneLive())
+				d.playFeedbackCue(sounds.MicrophoneLive())
 			}
 		}
 	}

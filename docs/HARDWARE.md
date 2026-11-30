@@ -106,6 +106,20 @@ Operator-reported physical alignment on both Mini and Fat places pixel 0 at 12:3
 lies between pixels 11 and 0. A logical animation reference at the top is not the physical
 center of pixel 0. This position report is not a new electrical or optical test.
 
+The recovered RK3308 Mini stock assistant tables are not the Fat tables with
+the separate indicator removed. Mini `ready.json`, `thinking_loop.json`,
+`speaking.json` and `speaking_error.json` contain 12 RGB entries per frame and
+per-frame durations. `listening_start.json` contains 33 frames at 16.6 ms;
+`listening.json` contains 51 frames with zero durations. These are firmware
+asset observations, not measurements of the stock player's output.
+
+The same Mini stock image contains a 101-frame, 12-color `volume.json` table.
+Increasing frame index fills outward from logical pixel 6 and shifts from
+blue-teal through green and amber to red-orange. `volume_night.json` is a
+separate red-purple palette. The 51-frame `volume_mute.json` matches the Fat
+44.90 file byte-for-byte, but that alone does not establish Mini's channel
+mapping or when the stock player selects each table.
+
 **Segment map.** Lighting all 30 channels produces "88:88" — four seven-segment digits plus two
 colon dots — driven entirely through `LEDS_MULTI_CTRL_IOCTL_MULTI_SET`. The driver record order is
 neither digit-major nor segment-major; the measured digit/segment → channel table
@@ -193,8 +207,9 @@ never summons the assistant; the talk key is `play_pause`.
 
 The Mini has no coordinate panel. `touch.panel.main` advertises `coordinates_available=false` and
 `full_raw_available=false`, while `full_panel_available=true` permits delivery of all five keys.
-In partial capture the app-owned centre/play-pause edges are buffered while a swipe is resolved;
-full capture forwards cardinal/centre keys immediately and suppresses system panel effects.
+In partial capture the app-owned centre/play-pause edges are buffered while a swipe is resolved,
+with a 250 ms released-centre window. Full capture forwards cardinal/centre keys immediately
+and suppresses system panel effects.
 The user's map is authoritative — east is volume up, west is volume down — and direction is not
 inverted from a single passive trace.
 

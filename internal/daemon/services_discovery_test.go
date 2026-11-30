@@ -18,6 +18,7 @@ import (
 	"capsulad/internal/ids"
 	"capsulad/internal/logbus"
 	"capsulad/internal/manifest"
+	"capsulad/internal/registry"
 	"capsulad/internal/supervisor"
 )
 
@@ -327,3 +328,45 @@ func (s *fakeBrowseStream) SendHeader(metadata.MD) error { return nil }
 func (s *fakeBrowseStream) SetTrailer(metadata.MD)       {}
 func (s *fakeBrowseStream) SendMsg(any) error            { return nil }
 func (s *fakeBrowseStream) RecvMsg(any) error            { return errors.New("not implemented") }
+
+func TestInterfaceDiscoveryDoesNotPairExitedEndpointWithDescriptor(t *testing.T) {
+	d := startEmptyDaemon(t, shortTempDir(t))
+	const appID = "test.stale.interface"
+	const service = "test.v1.Service"
+	app := &registry.App{
+		Manifest: &manifest.Manifest{
+			ID: appID, Name: "Stale interface", Version: "1.0.0",
+			Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
+		},
+		Interfaces: []registry.Interface{{
+			Service: service, Version: "2", Descriptor: []byte("replacement descriptor"),
+		}},
+	}
+	if err := d.reg.RegisterBuiltin(app); err != nil {
+		t.Fatal(err)
+	}
+	// The old endpoint has not disconnected even though the supervisor no
+	// longer owns its run and the registry now exposes replacement metadata.
+	if err := d.bus.RegisterInternal(appID, "exited-run", func(context.Context, string, string, []byte, func([]byte) error) error {
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer d.bus.UnregisterInternal(appID)
+
+	svc := &appInterfaceService{d: d}
+	desc, err := svc.DescribeInterface(context.Background(), &frameworkv1.DescribeAppInterfaceRequest{AppId: appID, GrpcService: service})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desc.GetInfo().GetAvailable() || desc.GetInfo().GetRunId() != "" || string(desc.GetFileDescriptorSet()) != "replacement descriptor" {
+		t.Fatalf("stale endpoint paired with descriptor: %+v", desc)
+	}
+	list, err := svc.ListInterfaces(context.Background(), &frameworkv1.ListAppInterfacesRequest{AppId: appID, RunningOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.GetInterfaces()) != 0 {
+		t.Fatalf("exited run advertised as running: %+v", list.GetInterfaces())
+	}
+}

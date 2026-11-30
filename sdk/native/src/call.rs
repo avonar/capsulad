@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut};
@@ -216,6 +216,9 @@ pub struct OutboundCall {
     pub service: String,
     pub method: String,
     pub target_app_id: Option<String>,
+    /// Exact target run for a run-bound routed call; empty app-scoped calls
+    /// leave it unset.
+    pub target_run_id: Option<String>,
     pub kind: i32,
     /// Validated gRPC metadata applied to the stream's request head.
     headers: Vec<(String, String)>,
@@ -238,12 +241,14 @@ pub struct OutboundCall {
 }
 
 impl OutboundCall {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Arc<ClientInner>,
         service: String,
         method: String,
         kind: i32,
         target_app_id: Option<String>,
+        target_run_id: Option<String>,
         request_desc: Option<MessageDescriptor>,
         response_desc: Option<MessageDescriptor>,
         timeout: Option<Duration>,
@@ -262,6 +267,7 @@ impl OutboundCall {
             service,
             method,
             target_app_id,
+            target_run_id,
             kind,
             headers,
             routed,
@@ -505,6 +511,7 @@ impl OutboundCall {
             "service": self.service,
             "method": self.method,
             "target_app_id": self.target_app_id.clone().unwrap_or_default(),
+            "target_run_id": self.target_run_id.clone().unwrap_or_default(),
             "routed": self.routed,
             "remote_url": self.client.remote_url.clone().unwrap_or_default(),
             "call_id": "",
@@ -714,10 +721,16 @@ pub struct InboundCall {
     request_desc: Option<MessageDescriptor>,
     response_desc: Option<MessageDescriptor>,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
+    // One queue slot is reserved for the terminal frame for the lifetime of
+    // an accepted call. The slot remains bounded even after the call is released.
+    terminal_out: Mutex<Option<tokio::sync::mpsc::OwnedPermit<Vec<u8>>>>,
     requests: Mutex<Receiver<InRequest>>,
     req_tx: SyncSender<InRequest>,
     ended: AtomicBool,
-    final_status: Mutex<Option<FinalStatus>>,
+    // The reason and status are committed together and never replaced.
+    // The boolean is true when the handler must stop as for cancellation.
+    terminal: Mutex<Option<(bool, FinalStatus)>>,
+    terminal_cv: Condvar,
     refs: AtomicUsize,
     cleanup: Mutex<Option<Cleanup>>,
 }
@@ -731,6 +744,7 @@ impl InboundCall {
         request_desc: Option<MessageDescriptor>,
         response_desc: Option<MessageDescriptor>,
         out: tokio::sync::mpsc::Sender<Vec<u8>>,
+        terminal_out: tokio::sync::mpsc::OwnedPermit<Vec<u8>>,
         cleanup: Cleanup,
     ) -> Arc<Self> {
         let (req_tx, req_rx) = std::sync::mpsc::sync_channel(32);
@@ -743,10 +757,12 @@ impl InboundCall {
             request_desc,
             response_desc,
             out,
+            terminal_out: Mutex::new(Some(terminal_out)),
             requests: Mutex::new(req_rx),
             req_tx,
             ended: AtomicBool::new(false),
-            final_status: Mutex::new(None),
+            terminal: Mutex::new(None),
+            terminal_cv: Condvar::new(),
             refs: AtomicUsize::new(1),
             cleanup: Mutex::new(Some(cleanup)),
         })
@@ -757,11 +773,16 @@ impl InboundCall {
     }
 
     pub fn push_end(&self, status: FinalStatus) -> SdkResult<()> {
-        let result = self.push(InRequest::End(status.clone()));
-        if result.is_err() {
-            *self.final_status.lock().unwrap() = Some(status);
+        if status.status == CANCELLED {
+            let mut terminal = self.terminal.lock().unwrap();
+            if terminal.is_some() {
+                return Ok(());
+            }
+            *terminal = Some((true, status.clone()));
+            self.terminal_out.lock().unwrap().take();
+            self.terminal_cv.notify_all();
         }
-        result
+        self.push(InRequest::End(status))
     }
 
     fn push(&self, request: InRequest) -> SdkResult<()> {
@@ -787,14 +808,25 @@ impl InboundCall {
         };
         let receiver = self.requests.lock().unwrap();
         let event = loop {
-            if let Some(status) = self.final_status() {
+            let status = self.final_status();
+            if let Some(status) = &status {
                 if !matches!(status.status, OK) || status.code != 0 {
                     return Err(status.to_error());
                 }
             }
-            let result = match timeout {
-                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(duration) => receiver.recv_timeout(duration),
+            // Drain frames queued before successful local completion, but do
+            // not wait for another frame after the call has ended.
+            let result = if let Some(status) = status {
+                match receiver.try_recv() {
+                    Ok(event) => Ok(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return Err(status.to_error()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                }
+            } else {
+                match timeout {
+                    None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(duration) => receiver.recv_timeout(duration),
+                }
             };
             match result {
                 Err(RecvTimeoutError::Timeout) => {
@@ -867,23 +899,52 @@ impl InboundCall {
         self.send_payload(payload)
     }
 
+    /// Wait independently of request reads for cancellation or local completion.
+    pub fn wait_cancel(&self) -> SdkResult<()> {
+        let mut terminal = self.terminal.lock().unwrap();
+        while terminal.is_none() {
+            terminal = self.terminal_cv.wait(terminal).unwrap();
+        }
+        if terminal.as_ref().unwrap().0 {
+            Err(SdkError::new(CANCELLED, "inbound call cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn end(&self, grpc_code: i32, detail: &str) -> SdkResult<()> {
-        if self.ended.swap(true, Ordering::AcqRel) {
+        self.end_with_reason(grpc_code, detail, false)
+    }
+
+    /// Abort an active handler while replying with the runtime's failure status.
+    pub fn abort(&self, grpc_code: i32, detail: &str) -> SdkResult<()> {
+        self.end_with_reason(grpc_code, detail, true)
+    }
+
+    fn end_with_reason(&self, grpc_code: i32, detail: &str, cancelled: bool) -> SdkResult<()> {
+        let mut terminal = self.terminal.lock().unwrap();
+        if self.ended.swap(true, Ordering::AcqRel) || terminal.is_some() {
             return Ok(());
         }
+        let status = if cancelled && grpc_code == 1 { CANCELLED } else if grpc_code == 0 { OK } else { GRPC };
+        *terminal = Some((cancelled, FinalStatus::error(status, grpc_code, detail)));
+        // A full queue cannot have a blocked reader; once drained, recv
+        // observes the terminal status instead of waiting for another frame.
+        let _ = self.req_tx.try_send(InRequest::End(terminal.as_ref().unwrap().1.clone()));
+        self.terminal_cv.notify_all();
         let frame = dynamic::app_call_reply_end(&self.call_id, grpc_code, detail)?;
-        let _ = self.out.try_send(frame);
-        let status = if grpc_code == 0 { OK } else { GRPC };
-        *self.final_status.lock().unwrap() = Some(FinalStatus::error(status, grpc_code, detail));
+        if let Some(permit) = self.terminal_out.lock().unwrap().take() {
+            permit.send(frame);
+        }
         Ok(())
     }
 
     pub fn cancel(&self) -> SdkResult<()> {
-        self.end(1, "call cancelled")
+        self.end_with_reason(1, "call cancelled", true)
     }
 
     pub fn final_status(&self) -> Option<FinalStatus> {
-        self.final_status.lock().unwrap().clone()
+        self.terminal.lock().unwrap().as_ref().map(|(_, status)| status.clone())
     }
 
     pub fn is_ended(&self) -> bool {
@@ -927,6 +988,7 @@ impl InboundCall {
             "service": self.service,
             "method": self.method,
             "target_app_id": "",
+            "target_run_id": "",
             "routed": true,
             "call_id": self.call_id,
             "grpc_code": status.as_ref().map(|s| s.code).unwrap_or(-1),
@@ -1067,6 +1129,7 @@ pub fn start_meta(
         method.to_string(),
         kind,
         None,
+        None,
         request_desc,
         response_desc,
         timeout,
@@ -1086,6 +1149,53 @@ pub fn start_routed(
     method: &str,
     timeout: Option<Duration>,
 ) -> SdkResult<Arc<OutboundCall>> {
+    start_routed_inner(client, target_app_id, "", service, method, None, timeout)
+}
+
+/// Start a routed `AppBusService.Call` bound to an exact target run. A distinct
+/// start frame makes older daemons reject the call rather than route it without
+/// the binding. A supporting daemon refuses a stale run, so a request encoded
+/// against an earlier descriptor cannot reach a replacement run. `kind` is
+/// UNARY/SERVER_STREAM/CLIENT_STREAM/BIDI, or -1 to
+/// derive it from the locally registered contract. When a kind is requested
+/// and the target contract is registered locally, the method's streaming kind
+/// must match; this keeps a one-shot helper from silently consuming the first
+/// message of a stream.
+pub fn start_routed_run(
+    client: Arc<ClientInner>,
+    target_app_id: &str,
+    target_run_id: &str,
+    service: &str,
+    method: &str,
+    kind: i32,
+    timeout: Option<Duration>,
+) -> SdkResult<Arc<OutboundCall>> {
+    if target_run_id.is_empty() {
+        return Err(SdkError::new(
+            INVALID_ARGUMENT,
+            "target_run_id is required for a run-bound routed call",
+        ));
+    }
+    start_routed_inner(
+        client,
+        target_app_id,
+        target_run_id,
+        service,
+        method,
+        Some(kind),
+        timeout,
+    )
+}
+
+fn start_routed_inner(
+    client: Arc<ClientInner>,
+    target_app_id: &str,
+    target_run_id: &str,
+    service: &str,
+    method: &str,
+    requested_kind: Option<i32>,
+    timeout: Option<Duration>,
+) -> SdkResult<Arc<OutboundCall>> {
     client.ensure_open()?;
     if client.is_remote() {
         return Err(SdkError::new(
@@ -1099,14 +1209,38 @@ pub fn start_routed(
             "target_app_id is required for a routed call",
         ));
     }
+    if let Some(kind) = requested_kind {
+        if kind != -1 && !(0..=3).contains(&kind) {
+            return Err(SdkError::new(
+                INVALID_ARGUMENT,
+                "call kind must be -1 (derive), UNARY, SERVER_STREAM, CLIENT_STREAM or BIDI",
+            ));
+        }
+    }
     let descriptors = client.with_pool(|pool| dynamic::resolve_method(pool, service, method).ok());
     let (kind, request_desc, response_desc) = match descriptors {
-        Some(desc) => (
-            dynamic::expected_kind(&desc),
-            Some(desc.input()),
-            Some(desc.output()),
+        Some(desc) => {
+            let expected = dynamic::expected_kind(&desc);
+            if let Some(requested) = requested_kind {
+                if requested != -1 && requested != expected {
+                    return Err(SdkError::new(
+                        INVALID_ARGUMENT,
+                        format!(
+                            "{service}/{method} has streaming kind {expected}, caller requested {requested}"
+                        ),
+                    ));
+                }
+            }
+            (expected, Some(desc.input()), Some(desc.output()))
+        }
+        None => (
+            match requested_kind {
+                Some(kind) if kind != -1 => kind,
+                _ => 3,
+            },
+            None,
+            None,
         ),
-        None => (3, None, None),
     };
 
     let (call, rx, events) = OutboundCall::new(
@@ -1115,6 +1249,11 @@ pub fn start_routed(
         method.to_string(),
         kind,
         Some(target_app_id.to_string()),
+        if target_run_id.is_empty() {
+            None
+        } else {
+            Some(target_run_id.to_string())
+        },
         request_desc,
         response_desc,
         timeout,
@@ -1123,8 +1262,9 @@ pub fn start_routed(
     let timeout_ms = timeout
         .map(|duration| duration.as_millis().min(u32::MAX as u128) as u32)
         .unwrap_or(0);
-    if let Err(err) = call.prequeue(dynamic::routed_start(
+    if let Err(err) = call.prequeue(dynamic::routed_start_run(
         target_app_id,
+        target_run_id,
         service,
         method,
         timeout_ms,
@@ -1139,6 +1279,239 @@ pub fn start_routed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_end_wakes_inbound_reader_and_preserves_first_status() {
+        let _guard = crate::runtime::runtime().enter();
+        for (code, expected) in [(0, ffi::END_OF_STREAM), (7, GRPC)] {
+            let call = inbound_for_wait_test();
+            let reader = call.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::spawn(move || {
+                tx.send(reader.recv(u32::MAX, false).unwrap_err().status).unwrap();
+            });
+            // The receiver mutex is held throughout a blocking recv.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while call.requests.try_lock().is_ok() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            call.end(code, "local").unwrap();
+            call.push_end(FinalStatus::error(CANCELLED, 1, "later")).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+            join.join().unwrap();
+            let status = call.final_status().unwrap();
+            assert_eq!((status.code, status.detail.as_str()), (code, "local"));
+        }
+    }
+
+    #[test]
+    fn explicit_inbound_cancel_wakes_reader_and_preserves_status() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        let reader = call.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            tx.send(reader.recv(u32::MAX, false).unwrap_err().status).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while call.requests.try_lock().is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        call.cancel().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CANCELLED);
+        join.join().unwrap();
+        assert_eq!(call.wait_cancel().unwrap_err().status, CANCELLED);
+        call.end(7, "late").unwrap();
+        let status = call.final_status().unwrap();
+        assert_eq!((status.status, status.code, status.detail.as_str()), (CANCELLED, 1, "call cancelled"));
+    }
+
+    #[test]
+    fn explicit_inbound_cancel_sends_canonical_terminal_once() {
+        let _guard = crate::runtime::runtime().enter();
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = ClientInner::new_remote("http://127.0.0.1:1".into(), channel);
+        let (out, mut rx) = tokio::sync::mpsc::channel(1);
+        let permit = out.clone().try_reserve_owned().unwrap();
+        let call = InboundCall::new(
+            client, "call".into(), "service".into(), "method".into(),
+            None, None, out, permit, Box::new(|| {}),
+        );
+        call.cancel().unwrap();
+        call.end(7, "late").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), dynamic::app_call_reply_end("call", 1, "call cancelled").unwrap());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn successful_local_end_drains_full_request_queue_in_order() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        for i in 0..32 {
+            call.push_data(vec![i]).unwrap();
+        }
+        call.end(0, "").unwrap();
+        for i in 0..32 {
+            assert_eq!(call.recv(u32::MAX, false).unwrap(), vec![i]);
+        }
+        assert_eq!(call.recv(u32::MAX, false).unwrap_err().status, ffi::END_OF_STREAM);
+    }
+
+
+    fn inbound_for_wait_test() -> Arc<InboundCall> {
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, _rx) = tokio::sync::mpsc::channel(1);
+        let terminal_out = out.clone().try_reserve_owned().unwrap();
+        InboundCall::new(
+            client, "call".into(), "service".into(), "method".into(),
+            None, None, out, terminal_out, Box::new(|| {}),
+        )
+    }
+
+    #[test]
+    fn inbound_terminal_reservation_is_bounded_and_cancel_releases_it() {
+        let _guard = crate::runtime::runtime().enter();
+        let origin = "http://127.0.0.1:1";
+        let channel = tonic::transport::Endpoint::from_static(origin).connect_lazy();
+        let client = ClientInner::new_remote(origin.into(), channel);
+        let (out, mut rx) = tokio::sync::mpsc::channel(2);
+        let permit = out.clone().try_reserve_owned().unwrap();
+        let call = InboundCall::new(
+            client.clone(), "first".into(), "service".into(), "method".into(),
+            None, None, out.clone(), permit, Box::new(|| {}),
+        );
+        out.try_send(vec![42]).unwrap();
+        call.abort(8, "overflow").unwrap();
+        drop(call);
+        assert!(out.clone().try_reserve_owned().is_err());
+        assert_eq!(rx.try_recv().unwrap(), vec![42]);
+        let permit = out.clone().try_reserve_owned().unwrap();
+        let call = InboundCall::new(
+            client, "second".into(), "service".into(), "method".into(),
+            None, None, out.clone(), permit, Box::new(|| {}),
+        );
+        call.push_end(FinalStatus::error(CANCELLED, 1, "cancelled")).unwrap();
+        call.end(7, "late").unwrap();
+        assert!(out.clone().try_reserve_owned().is_ok());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            dynamic::app_call_reply_end("first", 8, "overflow").unwrap()
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn inbound_wait_observes_cancel_without_reading_even_when_queue_is_full() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        for _ in 0..32 {
+            call.push_data(vec![1]).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = call.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_cancel().unwrap_err().status).unwrap());
+        assert!(call.push_end(FinalStatus::error(CANCELLED, 1, "cancelled")).is_err());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CANCELLED);
+        assert_eq!(call.recv(0, false).unwrap_err().status, CANCELLED);
+    }
+
+    #[test]
+    fn full_inbound_queue_does_not_record_half_close_as_success() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        for _ in 0..32 {
+            call.push_data(vec![1]).unwrap();
+        }
+        assert!(call.push_end(FinalStatus::ok()).is_err());
+        assert!(call.final_status().is_none());
+    }
+
+    #[test]
+    fn inbound_wait_observes_cancel_after_half_close_without_another_read() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        call.push_end(FinalStatus::ok()).unwrap();
+        assert_eq!(call.recv(0, false).unwrap_err().status, ffi::END_OF_STREAM);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = call.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_cancel().unwrap_err().status).unwrap());
+        call.push_end(FinalStatus::error(CANCELLED, 1, "cancelled")).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CANCELLED);
+    }
+
+    #[test]
+    fn inbound_wait_ignores_half_close_and_wakes_on_local_end() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        call.push_end(FinalStatus::ok()).unwrap();
+        assert!(call.terminal.lock().unwrap().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = call.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_cancel().is_ok()).unwrap());
+        call.end(0, "").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn inbound_first_terminal_status_survives_later_cancellation_and_end() {
+        let _guard = crate::runtime::runtime().enter();
+        let call = inbound_for_wait_test();
+        for _ in 0..32 {
+            call.push_data(vec![1]).unwrap();
+        }
+        call.end(7, "local failure").unwrap();
+        call.push_end(FinalStatus::error(CANCELLED, 1, "late cancellation")).unwrap();
+        call.end(8, "late end").unwrap();
+        let status = call.final_status().unwrap();
+        assert_eq!((status.status, status.code, status.detail.as_str()), (GRPC, 7, "local failure"));
+        assert!(call.wait_cancel().is_ok());
+
+        let call = inbound_for_wait_test();
+        for _ in 0..32 {
+            call.push_data(vec![1]).unwrap();
+        }
+        assert!(call.push_end(FinalStatus::error(CANCELLED, 1, "first cancellation")).is_err());
+        call.end(7, "late end").unwrap();
+        call.push_end(FinalStatus::error(CANCELLED, 1, "late cancellation")).unwrap();
+        let status = call.final_status().unwrap();
+        assert_eq!((status.status, status.code, status.detail.as_str()), (CANCELLED, 1, "first cancellation"));
+        assert_eq!(call.wait_cancel().unwrap_err().status, CANCELLED);
+    }
+
+    #[test]
+    fn inbound_concurrent_cancel_and_end_commit_one_consistent_terminal() {
+        let _guard = crate::runtime::runtime().enter();
+        for _ in 0..64 {
+            let call = inbound_for_wait_test();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let cancel_call = call.clone();
+            let cancel_barrier = barrier.clone();
+            let cancel = std::thread::spawn(move || {
+                cancel_barrier.wait();
+                let _ = cancel_call.push_end(FinalStatus::error(CANCELLED, 1, "remote"));
+            });
+            let end_call = call.clone();
+            let end_barrier = barrier.clone();
+            let end = std::thread::spawn(move || {
+                end_barrier.wait();
+                end_call.end(7, "local").unwrap();
+            });
+            barrier.wait();
+            cancel.join().unwrap();
+            end.join().unwrap();
+            let status = call.final_status().unwrap();
+            if status.status == CANCELLED {
+                assert_eq!((status.code, status.detail.as_str()), (1, "remote"));
+                assert_eq!(call.wait_cancel().unwrap_err().status, CANCELLED);
+            } else {
+                assert_eq!((status.status, status.code, status.detail.as_str()), (GRPC, 7, "local"));
+                assert!(call.wait_cancel().is_ok());
+            }
+        }
+    }
 
     #[test]
     fn byte_budget_reserves_releases_and_fails_closed() {
@@ -1182,6 +1555,7 @@ mod tests {
                     "capsulad.framework.v1.AudioService".into(),
                     method.into(),
                     1,
+                    None,
                     None,
                     None,
                     None,

@@ -108,7 +108,7 @@ func defaultRingPalette() (string, ringpalette.Gradient) {
 	return text, g
 }
 
-func (r *builtinRing) start() {
+func (r *builtinRing) start() error {
 	r.failureMu.Lock()
 	r.settingsMu.Lock()
 	r.mu.Lock()
@@ -116,7 +116,7 @@ func (r *builtinRing) start() {
 		r.mu.Unlock()
 		r.settingsMu.Unlock()
 		r.failureMu.Unlock()
-		return
+		return nil
 	}
 	r.running = true
 	r.runGen++
@@ -132,7 +132,7 @@ func (r *builtinRing) start() {
 	r.mu.Unlock()
 	r.settingsMu.Unlock()
 	r.failureMu.Unlock()
-	client.SetFailureHandler(func(err error) { r.failRun(gen, err) })
+	client.SetFailureHandler(func(err error) { go r.failRun(gen, err) })
 
 	// Opening the stream talks to the daemon's own gRPC endpoint. Doing that
 	// outside the lock keeps the output loop, which reasserts the baseline on
@@ -148,7 +148,7 @@ func (r *builtinRing) start() {
 			pres.Close()
 		}
 		client.Close()
-		return
+		return context.Canceled
 	}
 	if err == nil {
 		r.pres = pres
@@ -156,13 +156,13 @@ func (r *builtinRing) start() {
 	r.mu.Unlock()
 	if err != nil {
 		r.d.logs.Errorf(ringAppID, "", "open baseline presentation: %v", err)
-		r.failRun(gen, err)
-		return
+		return err
 	}
 	r.d.markSystemHealthy(ringAppID)
 	r.loadSettings(ctx, gen)
 	r.refreshSchedule()
 	go r.scheduleLoop(ctx)
+	return nil
 }
 
 // failRun recovers an internal stream failure by failing this run; the daemon
@@ -170,16 +170,18 @@ func (r *builtinRing) start() {
 // generation: a callback from an earlier start or a normal stop is ignored.
 func (r *builtinRing) failRun(gen uint64, err error) {
 	r.failureMu.Lock()
-	defer r.failureMu.Unlock()
 	r.mu.Lock()
 	if r.runGen != gen || !r.running || r.failedGen == gen {
 		r.mu.Unlock()
+		r.failureMu.Unlock()
 		return
 	}
 	r.failedGen = gen
+	runID := r.runID
 	r.mu.Unlock()
+	r.failureMu.Unlock()
 	r.d.logs.Errorf(ringAppID, "", "internal stream failed: %v; recovering run", err)
-	r.d.recoverSystemApp(ringAppID)
+	r.d.recoverSystemApp(ringAppID, runID)
 }
 
 func (r *builtinRing) stop() {
@@ -676,7 +678,10 @@ func (r *builtinRing) handleCall(ctx context.Context, service, rpc string, reque
 		if err := decodeRingRequest(request, req); err != nil {
 			return err
 		}
-		snap, err := r.updateSettings(req)
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		snap, err := r.updateSettings(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -720,7 +725,7 @@ func (r *builtinRing) settingsSnapshot() *ringv1.RingSettingsSnapshot {
 
 // updateSettings writes only the declared setting paths named in the request,
 // through the same CAS store and validator as the generic configuration API.
-func (r *builtinRing) updateSettings(req *ringv1.UpdateSettingsRequest) (*ringv1.RingSettingsSnapshot, error) {
+func (r *builtinRing) updateSettings(ctx context.Context, req *ringv1.UpdateSettingsRequest) (*ringv1.RingSettingsSnapshot, error) {
 	if len(req.GetUpdateFields()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "update_fields is required")
 	}
@@ -748,6 +753,9 @@ func (r *builtinRing) updateSettings(req *ringv1.UpdateSettingsRequest) (*ringv1
 		default:
 			return nil, status.Errorf(codes.InvalidArgument, "setting %q is not declared by the ring app", field)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
 	}
 	snap, rev, _, err := r.d.appCfg.Update(ringAppID, req.GetExpectedRevision(), changes)
 	if err != nil {

@@ -14,15 +14,44 @@ import (
 
 // StockRingAnimation is an optional, read-only stock frame table. The separate
 // top indicator is deliberately omitted; the framework owns only the ring.
+//
+// Two table shapes occur on the supported stock images:
+//
+//   - 12-entry Mini frames are already in logical pixel order. The backend
+//     channel map applies the physical wiring permutation.
+//   - 13-entry Fat frames carry the separate indicator at entry 8 and use the
+//     recovered Fat asset-to-pixel table.
+//
+// A table whose frame durations are all zero is a level-indexed palette, not a
+// timeline, when the caller opts into that shape: Mini listening.json has 51
+// entries and the framework selects one from the measured input level. A timed
+// table may optionally carry a one-shot intro (listening_start.json) played
+// before its own frames.
 type StockRingAnimation struct {
-	frames [][12]backend.RGB
-	times  []float64
-	period float64
+	frames       [][12]backend.RGB
+	times        []float64
+	period       float64
+	levelIndexed bool
+	intro        *StockRingAnimation
 }
 
-// LoadStockRingAnimation accepts 13-colour Fat frames with either cumulative
-// seconds or per-frame durations. Source files are never copied or bundled.
-func LoadStockRingAnimation(path string) (*StockRingAnimation, error) {
+// StockRingOptions selects the vendor layout for one profile effect. Entries is
+// the colour count of the recovered table (12 Mini, 13 Fat). AllowLevelPalette
+// permits the all-zero-duration palette shape used only by the Mini listening
+// asset; without it, zero durations remain invalid.
+type StockRingOptions struct {
+	Entries           int
+	AllowLevelPalette bool
+}
+
+// LoadStockRingAnimation loads one profile-configured stock asset with the
+// explicit vendor layout for that profile effect. The layout is required so an
+// asset from another profile, or a zero-duration non-listening asset, cannot
+// silently change acceptance. Source files are never copied or bundled.
+func LoadStockRingAnimation(path string, opts StockRingOptions) (*StockRingAnimation, error) {
+	if opts.Entries != 12 && opts.Entries != 13 {
+		return nil, fmt.Errorf("invalid entry count %d", opts.Entries)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -46,19 +75,37 @@ func LoadStockRingAnimation(path string) (*StockRingAnimation, error) {
 	if len(source) < 2 || len(source) > 4096 {
 		return nil, fmt.Errorf("invalid frame count %d", len(source))
 	}
+	entries := len(source[0].Colors)
+	if entries != opts.Entries {
+		return nil, fmt.Errorf("invalid colour count %d, want %d", entries, opts.Entries)
+	}
+	// Mini assets are 12 ring pixels in logical order. Fat assets carry a
+	// separate indicator in entry 8; that entry is omitted.
+	var mapping []int
+	switch opts.Entries {
+	case 12:
+		mapping = []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	case 13:
+		// Vendor channel table combined with the measured Fat ring
+		// calibration: entry 8 is the separate indicator, not a ring pixel.
+		mapping = []int{1, 2, 3, 4, 5, 6, 7, 8, -1, 10, 11, 0, 9}
+	}
 	a := &StockRingAnimation{frames: make([][12]backend.RGB, len(source)), times: make([]float64, len(source))}
-	// Vendor channel table combined with the measured Fat ring calibration:
-	// entry 8 is the separate indicator, not a ring pixel.
-	mapping := [...]int{1, 2, 3, 4, 5, 6, 7, 8, -1, 10, 11, 0, 9}
 	durationMode := source[0].Duration != nil
 	elapsed := 0.0
+	zeroDurations := 0
+	zeroDurationAt := -1
 	for i, frame := range source {
 		if len(frame.Colors) != len(mapping) {
 			return nil, fmt.Errorf("invalid frame %d", i)
 		}
 		if durationMode {
-			if frame.Duration == nil || frame.Seconds != nil || math.IsNaN(*frame.Duration) || math.IsInf(*frame.Duration, 0) || *frame.Duration <= 0 {
+			if frame.Duration == nil || frame.Seconds != nil || math.IsNaN(*frame.Duration) || math.IsInf(*frame.Duration, 0) || *frame.Duration < 0 {
 				return nil, fmt.Errorf("invalid duration in frame %d", i)
+			}
+			if *frame.Duration == 0 {
+				zeroDurations++
+				zeroDurationAt = i
 			}
 			a.times[i] = elapsed
 			elapsed += *frame.Duration
@@ -82,26 +129,55 @@ func LoadStockRingAnimation(path string) (*StockRingAnimation, error) {
 			}
 			if pixel := mapping[j]; pixel >= 0 {
 				r, g := uint8(v>>16), uint8(v>>8)
-				// The final vendor triplet uses physical G/R/B channel
+				// The final Fat vendor triplet uses physical G/R/B channel
 				// order instead of the usual red/green-swapped order.
-				if j == 12 {
+				if entries == 13 && j == 12 {
 					r, g = g, r
 				}
 				a.frames[i][pixel] = backend.RGB{R: r, G: g, B: uint8(v)}
 			}
 		}
 	}
-	n := len(a.times)
 	if durationMode {
-		a.period = elapsed
+		switch {
+		case zeroDurations == len(source):
+			if !opts.AllowLevelPalette {
+				return nil, fmt.Errorf("zero duration in frame %d", zeroDurationAt)
+			}
+			// Stock listening palettes use duration zero on every frame to
+			// mean "selected by level", not "zero-length timeline".
+			a.levelIndexed = true
+		case zeroDurations != 0:
+			return nil, fmt.Errorf("invalid duration in frame %d", zeroDurationAt)
+		default:
+			a.period = elapsed
+		}
 	} else {
+		n := len(a.times)
 		a.period = a.times[n-1] + (a.times[n-1] - a.times[n-2])
 	}
 	return a, nil
 }
 
+// SetIntro attaches a one-shot timed introduction played once before this
+// animation's own frames. It must be called before the animation is published
+// to a presentation manager. A level-indexed table cannot serve as an intro.
+func (a *StockRingAnimation) SetIntro(intro *StockRingAnimation) error {
+	if a == nil || intro == nil {
+		return fmt.Errorf("missing stock ring intro")
+	}
+	if intro.levelIndexed {
+		return fmt.Errorf("stock ring intro is level-indexed")
+	}
+	if intro.period <= 0 {
+		return fmt.Errorf("stock ring intro has no duration")
+	}
+	a.intro = intro
+	return nil
+}
+
 func (a *StockRingAnimation) frame(pixels int, elapsed float64) ([]backend.RGB, bool) {
-	if a == nil || pixels != 12 || elapsed < 0 {
+	if a == nil || a.levelIndexed || pixels != 12 || elapsed < 0 {
 		return nil, false
 	}
 	position := math.Mod(elapsed, a.period)
@@ -112,4 +188,35 @@ func (a *StockRingAnimation) frame(pixels int, elapsed float64) ([]backend.RGB, 
 	out := make([]backend.RGB, pixels)
 	copy(out, a.frames[i][:])
 	return out, true
+}
+
+// render resolves one frame. A level-indexed palette selects its entry from
+// level in [0,1] and otherwise ignores elapsed time, after the optional intro.
+func (a *StockRingAnimation) render(pixels int, elapsed, level float64) ([]backend.RGB, bool) {
+	if a == nil || pixels != 12 || elapsed < 0 {
+		return nil, false
+	}
+	if a.intro != nil {
+		if elapsed < a.intro.period {
+			return a.intro.frame(pixels, elapsed)
+		}
+		elapsed -= a.intro.period
+	}
+	if a.levelIndexed {
+		if math.IsNaN(level) || level < 0 {
+			level = 0
+		} else if level > 1 {
+			level = 1
+		}
+		index := int(level * float64(len(a.frames)-1))
+		if index < 0 {
+			index = 0
+		} else if index >= len(a.frames) {
+			index = len(a.frames) - 1
+		}
+		out := make([]backend.RGB, pixels)
+		copy(out, a.frames[index][:])
+		return out, true
+	}
+	return a.frame(pixels, elapsed)
 }

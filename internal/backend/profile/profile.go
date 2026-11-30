@@ -85,12 +85,25 @@ type LED struct {
 	// present on the stock image. It is not distributed with capsulad.
 	StockVolumeAnimation     string
 	StockVolumeMuteAnimation string
+	// StockVolumeFrameEntries is the colour-entry count of the vendor volume
+	// table: 12 on Mini (logical ring pixels, per-frame durations) and 13 on
+	// Fat (calibrated channel table, absolute-second timestamps). It selects
+	// the matching source-to-pixel table and rejects the other layout.
+	StockVolumeFrameEntries int
 	// Optional vendor animation files already present on the stock image.
 	StockAssistantListening string
-	StockAssistantReady     string
-	StockAssistantThinking  string
-	StockAssistantSpeaking  string
-	StockAssistantError     string
+	// StockAssistantListeningStart is the optional one-shot introduction the
+	// vendor plays before the level-indexed listening palette. Empty means the
+	// image ships only a timed listening asset.
+	StockAssistantListeningStart string
+	// StockAssistantFrameEntries is the colour-entry count of the vendor
+	// assistant frames: 12 on Mini, 13 on Fat. It selects the recovered
+	// source-to-pixel table and rejects the other layout.
+	StockAssistantFrameEntries  int
+	StockAssistantReady          string
+	StockAssistantThinking       string
+	StockAssistantSpeaking       string
+	StockAssistantError          string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -313,6 +326,24 @@ var RK3308Rev4Stock = Profile{
 		SegmentDigits:     4,
 		SegmentsPerDigit:  7,
 		Gamma:             2.2,
+		// Mini volume.json is 101 12-entry level frames (one per percent)
+		// using per-frame durations; volume_mute.json is the shared 51-frame
+		// timed asset. Entries 0-11 are logical ring pixels on Mini.
+		StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
+		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
+		StockVolumeFrameEntries:  12,
+		// volume_night.json is intentionally unbound: no recovered trigger
+		// establishes a day/night selection on Mini.
+		// Mini stock assets are 12-entry ring frames. listening.json is a
+		// level-indexed palette (all durations zero); listening_start.json is
+		// the timed introduction played once before that palette.
+		StockAssistantListening:      "/usr/share/voice-agent/led/listening.json",
+		StockAssistantListeningStart: "/usr/share/voice-agent/led/listening_start.json",
+		StockAssistantFrameEntries:   12,
+		StockAssistantReady:          "/usr/share/voice-agent/led/ready.json",
+		StockAssistantThinking:       "/usr/share/voice-agent/led/thinking_loop.json",
+		StockAssistantSpeaking:       "/usr/share/voice-agent/led/speaking.json",
+		StockAssistantError:          "/usr/share/voice-agent/led/speaking_error.json",
 	},
 	Input: Input{
 		EventDir:         "/dev/input",
@@ -418,7 +449,9 @@ var RK3308FatStock = Profile{
 		RingChannelPrefix:        "led",
 		StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
 		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
+		StockVolumeFrameEntries:  13,
 		StockAssistantListening:  "/usr/share/voice-agent/led/listening.json",
+		StockAssistantFrameEntries: 13,
 		StockAssistantReady:      "/usr/share/voice-agent/led/ready.json",
 		StockAssistantThinking:   "/usr/share/voice-agent/led/thinking_loop.json",
 		StockAssistantSpeaking:   "/usr/share/voice-agent/led/speaking.json",

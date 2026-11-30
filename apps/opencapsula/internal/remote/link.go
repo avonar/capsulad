@@ -117,6 +117,17 @@ func (l *Link) SendMessage(ctx context.Context, message *protocol.Message) error
 	return l.send(ctx, message)
 }
 
+// SendMessageIf checks a turn fence after obtaining the websocket writer.
+func (l *Link) SendMessageIf(ctx context.Context, message *protocol.Message, allow func() bool) (bool, error) {
+	payload, err := protocol.Encode(message)
+	if err != nil {
+		return false, err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	return l.conn.WriteTextIf(writeCtx, payload, allow)
+}
+
 func (l *Link) send(ctx context.Context, message *protocol.Message) error {
 	payload, err := protocol.Encode(message)
 	if err != nil {

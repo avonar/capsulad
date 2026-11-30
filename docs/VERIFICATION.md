@@ -26,6 +26,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Area | Strongest evidence | Current limit | Authoritative detail |
 |---|---|---|---|
 | Platform, sandbox, boot | Device: previous stock hook; host: canonical service, dispatcher and deploy fixtures | New stock cold boot, vendor handback and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#boot-service) |
+| CLI data directory discovery | Host CLI subprocess regression: symlinked invocation, explicit overrides, and staged-bundle fallback | ADB invocation on a speaker not exercised | [DEVELOPMENT.md](DEVELOPMENT.md#service-restart) |
 | Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
@@ -286,6 +287,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Soundboard actual integration (rebuilt host): configured 100 ms WAV, centre injected via dev-admin;
   app log `playing BEEP ... bytes=3200 ms=100`, playback opened at `S16LE/16 kHz/mono` and closed via
   successful drain. Host lifecycle evidence only.
+- Mini partial-capture regression: a standalone centre tap is delivered before
+  the former 700 ms gesture deadline; quick swipes still suppress their key
+  edges. The new release-to-resolution window is 250 ms. This is host input
+  delivery evidence, not a measured physical press-to-audio delay.
 - Browser proof (host simulator, signed-in embedded Settings): restart modal Cancel issued 0 POSTs;
   Confirm transmitted an authenticated POST and displayed the daemon's unmanaged-install rejection
   (HTTP 400). No actual device restart was exercised.
@@ -306,12 +311,26 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - The same stock image yielded the optional assistant ring tables. All 100 mapped `listening.json`
   frames have a channel at or above 254 before brightness scaling. Host render tests cover
   channel mapping, phase and fallback; they do not establish gamma or emitted light.
+- On an RK3308 Mini stock unit, read-only ADB recovery verified all 97 LED
+  JSON files against device SHA-256 hashes. The five assistant files differ
+  byte-for-byte from Capsule-14 44.90. The Mini listening intro has 33 timed
+  frames; its steady table has 51 zero-duration frames whose lit span grows
+  with index. The framework's one-shot intro and level indexing are inferred
+  from those assets, not a trace of the vendor player. Focused host race tests
+  cover Mini frame order, intro-to-palette transition, phase preservation,
+  invalid-asset fallback and Fat compatibility. Physical timing, brightness
+  and optical parity remain unverified.
 - Focused host race tests cover false-detection context and mute/enable generation, explicit
   save and replay refusal, per-model retraining input, and activation-scoped speaker commands.
   OpenCapsula has host regressions for ordered alarm snapshots, reconnect and same-origin alarm
   media, temporary output ownership, and opt-in announcement reply correlation and revocation.
-  The native application dependency check excludes a separate HTTP, TLS or gRPC stack. A live
-  OpenCapsule session and acoustic wakeword false-alarm rates remain unverified.
+  The native application dependency check excludes a separate HTTP, TLS or gRPC stack.
+  A live local OpenCapsule server, revision `a17b2e757`, accepted a probe's
+  authenticated v1 hello and issued `display_show` with `text: "1234"` after a
+  synthesized voice request. This proves model tool selection and server
+  forwarding, not a physical display write. The probe reported its lack of a
+  physical display; the model then said it had none. Client and exact-run bus
+  tests passed on the host, as did the native SDK's routed-run encoding tests.
 - Recent Rockchip logs showed the circle hold threshold being reached without a manual
   activation. The daemon's input manager had no activation handler. After reconnecting it,
   simulator integration tests with `-race` passed: a circle hold with hands-free detection
@@ -324,6 +343,15 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - AirPlay 2 host coverage includes protocol and crypto vectors, bit-exact ALAC, RTP decryption,
   session lifecycle, AAC-LC through FFmpeg and an independent pyatv loopback flow. No real sender
   or device was used; see [apps/airplay/README.md](../apps/airplay/README.md).
+- Focused AirPlay tests passed with FFmpeg enabled: `/info`, authenticated
+  realtime 48 kHz/24-bit ALAC negotiation, encrypted RTP decode and requested
+  sink rate. The app still delivers 16-bit PCM; real sender selection and
+  acoustic quality on Fat Capsula remain unverified.
+- Focused daemon race tests exercise the untrimmed microphone feedback cue at
+  the simulator mixer's digital output and the exclusive capture cue's drain.
+  This is not a loudness comparison with physical TTS playback.
+  `make app APP=soundboard LIBC=gnu` produced a single arm64 release package
+  in `build/gnu/release/apps/`.
 - MCP host coverage exercises the real HTTPS endpoint, scopes, protocol errors, staged uploads and
   session teardown. See [MCP.md](MCP.md#proof-level-and-limits).
 - Both Amlogic platforms have profile, capability, frame-encoding and panel-probe coverage plus a
@@ -452,6 +480,13 @@ device, acoustic or optical gate.
     directory (ADB detection, backup, credentials before launch, Wi-Fi, first-party apps, Marusia
     migration/token, jingle choice) and the ADB identity-mismatch abort path. The host suites and a
     read-only detect/backup run pass; no full install through the TUI is recorded.
+21. **Run-bound app calls and the OpenCapsula bridge on the unit.** With two packaged apps,
+    discover an interface, call it through `apps_call` with the reported `run_id`, then replace or
+    restart the target and confirm the old run is refused with `FAILED_PRECONDITION` and the
+    replacement receives nothing. Confirm a streaming, undeclared or descriptor-less method is
+    refused, and that the framework bridge still cannot reach install, settings, pairing or other
+    administrator methods. Host regressions cover the bus binding and bridge decisions; no
+    device inter-app call is recorded.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 
@@ -522,9 +557,17 @@ other captures, day/night selection and continuous
 adjustment parity still need device verification. The framework's retargeting
 and fade are approximations, not proven copies of stock timing.
 
-Mini volume progress is framework-generated rather than decoded from Fat's
-13-color-entry assets; Mini stock ring assets use 12 colors per frame. The
-focused race-enabled host regressions `TestMiniVolumeRingAndSegmentLifecycle`,
+RK3308 Mini stock volume uses its own 101-frame, 12-color day table rather
+than Fat's 360-frame table. The recovered 51-frame mute table matches Fat's
+file and entry 12 duplicates entry 0 in every frame; the framework drops
+the duplicate. Mini's render and timing choices are based on assets and
+host behavior, not a trace of its stock player. The framework-generated
+green/empty fallback remains available.
+Focused host race tests passed with the recovered Mini and Fat tables.
+Mini coverage includes selected backend frames, independent ring and
+segment expiry, microphone admission and restoration of the ring baseline.
+Earlier focused host regressions
+`TestMiniVolumeRingAndSegmentLifecycle`,
 `TestMiniVolumePreservesMicrophoneRingCapture`,
 `TestMiniVolumeYieldsDuringBaselineMicrophoneAdmission`, and
 `TestMiniVolumeBackendFrames` cover capture generations, captured and baseline

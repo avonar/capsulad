@@ -256,13 +256,29 @@ pub fn routed_start(
     rpc: &str,
     timeout_ms: u32,
 ) -> SdkResult<Vec<u8>> {
+    routed_start_run(target_app_id, "", service, rpc, timeout_ms)
+}
+
+/// Encode a `RoutedCallStart`. An empty `target_run_id` omits the field and
+/// keeps the app-scoped behaviour; a non-empty value binds the call to that
+/// exact run on the daemon.
+pub fn routed_start_run(
+    target_app_id: &str,
+    target_run_id: &str,
+    service: &str,
+    rpc: &str,
+    timeout_ms: u32,
+) -> SdkResult<Vec<u8>> {
     let mut start = new_msg("capsulad.framework.v1.RoutedCallStart")?;
     set_str(&mut start, "target_app_id", target_app_id);
     set_str(&mut start, "grpc_service", service);
     set_str(&mut start, "rpc_name", rpc);
     set_u32(&mut start, "timeout_ms", timeout_ms);
+    if !target_run_id.is_empty() {
+        set_str(&mut start, "target_run_id", target_run_id);
+    }
     let mut req = routed_request()?;
-    set_message(&mut req, "start", start);
+    set_message(&mut req, if target_run_id.is_empty() { "start" } else { "run_start" }, start);
     Ok(req.encode_to_vec())
 }
 
@@ -397,15 +413,42 @@ pub fn decode_inbound(bytes: &[u8]) -> SdkResult<InboundKind> {
  * descriptor registration
  * ------------------------------------------------------------------ */
 
+// Source locations and comments do not change the schema used for calls.
+fn same_schema(a: &prost_types::FileDescriptorProto, b: &prost_types::FileDescriptorProto) -> bool {
+    if a.source_code_info == b.source_code_info {
+        return a == b;
+    }
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.source_code_info = None;
+    b.source_code_info = None;
+    a == b
+}
+
 pub fn register_descriptors(pool: &mut DescriptorPool, bytes: &[u8]) -> SdkResult<()> {
     let mut set = FileDescriptorSet::decode(bytes)
         .map_err(|e| SdkError::new(INVALID_ARGUMENT, format!("invalid FileDescriptorSet: {e}")))?;
     if set.file.is_empty() {
         return Err(SdkError::new(INVALID_ARGUMENT, "empty FileDescriptorSet"));
     }
+    let mut seen = std::collections::HashMap::new();
+    for file in &set.file {
+        let name = file.name.as_deref().unwrap_or("");
+        if let Some(previous) = seen.insert(name, file) {
+            if !same_schema(previous, file) {
+                return Err(SdkError::new(INVALID_ARGUMENT, format!("conflicting descriptor file: {name}")));
+            }
+        }
+        if let Some(existing) = pool.get_file_by_name(name) {
+            if !same_schema(existing.file_descriptor_proto(), file) {
+                return Err(SdkError::new(INVALID_ARGUMENT, format!("conflicting descriptor file: {name}")));
+            }
+        }
+    }
+    let mut names = std::collections::HashSet::new();
     set.file.retain(|file| {
         let name = file.name.as_deref().unwrap_or("");
-        name.is_empty() || pool.get_file_by_name(name).is_none()
+        (name.is_empty() || pool.get_file_by_name(name).is_none()) && names.insert(name.to_owned())
     });
     if set.file.is_empty() {
         return Ok(());
@@ -468,5 +511,112 @@ mod tests {
         assert!(json_to_dynamic(&method.input(), br#"{"unknown":1}"#).is_err());
         let json = dynamic_to_json(&msg).unwrap();
         assert_eq!(json, b"{}");
+    }
+
+    #[test]
+    fn routed_start_run_encodes_the_exact_target_run() {
+        let bytes = routed_start_run(
+            "org.example.target",
+            "run_abc",
+            "org.example.v1.Service",
+            "Get",
+            250,
+        )
+        .unwrap();
+        let desc = base_message("capsulad.framework.v1.RoutedCallRequest").unwrap();
+        let msg = DynamicMessage::decode(desc, bytes.as_slice()).unwrap();
+        assert!(get_message(&msg, "start").is_none());
+        let start = get_message(&msg, "run_start").expect("run_start field");
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyRequest {
+            #[prost(bytes, optional, tag = "1")]
+            start: Option<Vec<u8>>,
+        }
+        assert!(LegacyRequest::decode(bytes.as_slice()).unwrap().start.is_none());
+        assert_eq!(get_str(&start, "target_app_id"), "org.example.target");
+        assert_eq!(get_str(&start, "target_run_id"), "run_abc");
+        assert_eq!(get_str(&start, "grpc_service"), "org.example.v1.Service");
+        assert_eq!(get_str(&start, "rpc_name"), "Get");
+    }
+
+    #[test]
+    fn app_scoped_routed_start_omits_target_run() {
+        let bytes = routed_start("org.example.target", "org.example.v1.Service", "Get", 0).unwrap();
+        let desc = base_message("capsulad.framework.v1.RoutedCallRequest").unwrap();
+        let msg = DynamicMessage::decode(desc, bytes.as_slice()).unwrap();
+        let start = get_message(&msg, "start").expect("start field");
+        assert!(get_message(&msg, "run_start").is_none());
+        assert_eq!(get_str(&start, "target_run_id"), "");
+    }
+
+    #[test]
+    fn descriptor_registration_rejects_conflicts_and_accepts_identical_files() {
+        let mut pool = BASE_POOL.clone();
+        let original = pool.files().next().unwrap().file_descriptor_proto().clone();
+        let identical = FileDescriptorSet { file: vec![original.clone()] }.encode_to_vec();
+        register_descriptors(&mut pool, &identical).unwrap();
+        let mut conflict = original.clone();
+        conflict.package = Some("different.package".into());
+        let bytes = FileDescriptorSet { file: vec![conflict.clone()] }.encode_to_vec();
+        assert!(register_descriptors(&mut pool, &bytes).is_err());
+        let duplicates = FileDescriptorSet { file: vec![original, conflict] }.encode_to_vec();
+        assert!(register_descriptors(&mut pool, &duplicates).is_err());
+    }
+
+    #[test]
+    fn descriptor_registration_ignores_source_annotations_but_not_schema_changes() {
+        let mut pool = BASE_POOL.clone();
+        let original = pool.files().next().unwrap().file_descriptor_proto().clone();
+        let mut annotated = original.clone();
+        annotated.source_code_info = Some(prost_types::SourceCodeInfo::default());
+        let mut unannotated = original.clone();
+        unannotated.source_code_info = None;
+
+        // A published service can import the embedded file with source annotations.
+        let service_file = prost_types::FileDescriptorProto {
+            name: Some("example.proto".into()),
+            package: Some("example".into()),
+            syntax: Some("proto3".into()),
+            dependency: vec![original.name.clone().unwrap()],
+            message_type: vec![prost_types::DescriptorProto {
+                name: Some("Request".into()),
+                ..Default::default()
+            }],
+            service: vec![prost_types::ServiceDescriptorProto {
+                name: Some("Service".into()),
+                method: vec![prost_types::MethodDescriptorProto {
+                    name: Some("Call".into()),
+                    input_type: Some(".example.Request".into()),
+                    output_type: Some(".example.Request".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let set = FileDescriptorSet {
+            file: vec![annotated.clone(), unannotated.clone(), service_file],
+        };
+        register_descriptors(&mut pool, &set.encode_to_vec()).unwrap();
+        resolve_method(&pool, "example.Service", "Call").unwrap();
+
+        // The inverse also works when the pool itself contains source annotations.
+        let mut set = FileDescriptorSet::decode(EMBEDDED_FDS).unwrap();
+        for file in &mut set.file {
+            if file.name == annotated.name {
+                file.source_code_info = annotated.source_code_info.clone();
+            }
+        }
+        let mut annotated_pool = DescriptorPool::new();
+        annotated_pool.add_file_descriptor_set(set).unwrap();
+        register_descriptors(
+            &mut annotated_pool,
+            &FileDescriptorSet { file: vec![unannotated.clone()] }.encode_to_vec(),
+        ).unwrap();
+
+        let mut conflict = annotated;
+        conflict.package = Some("different.package".into());
+        let set = FileDescriptorSet { file: vec![unannotated, conflict] };
+        assert!(register_descriptors(&mut pool, &set.encode_to_vec()).is_err());
     }
 }

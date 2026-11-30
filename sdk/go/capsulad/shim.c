@@ -395,6 +395,44 @@ int32_t capsulad_shim_call_start_meta(capsulad_handle client,
   return capture(status, err, err_len);
 }
 
+int32_t capsulad_shim_call_start_routed_run(
+    capsulad_handle client,
+    const char *target_app_id, size_t target_app_id_len,
+    const char *target_run_id, size_t target_run_id_len,
+    const char *service, size_t service_len,
+    const char *method, size_t method_len,
+    int32_t kind, uint32_t timeout_ms, capsulad_handle *out_call,
+    char *err, size_t err_len) {
+  if (err != NULL && err_len > 0) {
+    err[0] = '\0';
+  }
+  size_t needed = offsetof(capsulad_api, call_start_routed_run) +
+                  sizeof(api()->call_start_routed_run);
+  if (!g_loaded || api()->struct_size < needed ||
+      api()->call_start_routed_run == NULL) {
+    if (err != NULL && err_len > 0) {
+      snprintf(err, err_len,
+               "native library predates call_start_routed_run; update the "
+               "Capsulad runtime");
+    }
+    return CAPSULAD_STATUS_UNSUPPORTED;
+  }
+  int32_t status = api()->call_start_routed_run(
+      client, target_app_id, target_app_id_len, target_run_id, target_run_id_len,
+      service, service_len, method, method_len, kind, timeout_ms, out_call);
+  return capture(status, err, err_len);
+}
+
+int capsulad_shim_has_call_wait_cancel(void) {
+  size_t needed = offsetof(capsulad_api, call_wait_cancel) + sizeof(api()->call_wait_cancel);
+  return g_loaded && api()->struct_size >= needed && api()->call_wait_cancel != NULL;
+}
+
+int32_t capsulad_shim_call_wait_cancel(capsulad_handle call) {
+  if (!capsulad_shim_has_call_wait_cancel()) return CAPSULAD_STATUS_UNSUPPORTED;
+  return api()->call_wait_cancel(call);
+}
+
 int32_t capsulad_shim_base64_encode(const uint8_t *data, size_t len, int32_t flags,
                                     capsulad_buf *out, char *err, size_t err_len) {
   return capture(api()->base64_encode(data, len, flags, out), err, err_len);

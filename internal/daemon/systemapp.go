@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -34,7 +35,7 @@ type SystemApp struct {
 	Interfaces []registry.Interface
 	// Start initializes the in-process runtime and opens its baseline
 	// presentation through the normal presentations manager.
-	Start func()
+	Start func() error
 	// Stop closes the app's presentations and releases its captures.
 	Stop func()
 	// HandleCall answers AppBusService.Call routed through this app's ID.
@@ -47,8 +48,7 @@ type SystemApp struct {
 	Action func(ctx context.Context, actionID string) error
 }
 
-// systemAppRunPrefix keeps built-in run IDs stable across stop/start so bus
-// callers and routing ownership survive a UI stop followed by Launch.
+// systemAppRunPrefix identifies compiled-in runs while each start gets a fresh ID.
 const systemAppRunPrefix = "builtin:"
 
 // RegisterSystemApp publishes a compiled-in app in the registry. Call it after
@@ -83,9 +83,14 @@ func (d *Daemon) RegisterSystemApp(app SystemApp) error {
 	return nil
 }
 
-// SystemAppRunID returns the stable run ID for a registered system app.
+// SystemAppRunID returns the current run ID for a registered system app.
 func (d *Daemon) SystemAppRunID(appID string) string {
-	return systemAppRunPrefix + appID
+	for _, run := range d.sup.List(appID) {
+		if run.Virtual {
+			return run.RunID
+		}
+	}
+	return ""
 }
 
 // SystemAppInstalled reports whether appID is a compiled-in application.
@@ -144,9 +149,15 @@ func (d *Daemon) builtinNeededAtBoot(appID string) bool {
 }
 
 // startSystemApp starts a system app if it is not already running and returns
-// its stable run ID. It is used at boot and by ApplicationService.Launch after
-// an explicit Stop.
+// its run ID. It is used at boot and by ApplicationService.Launch after Stop.
 func (d *Daemon) startSystemApp(appID string) (string, error) {
+	return d.startSystemAppWithPolicy(appID, false)
+}
+
+// Recovery is selection-gated, unlike an explicit launch. Registering the run
+// before the second policy check closes the gap with provider reconciliation:
+// reconciliation either sees the run or the second check sees deselection.
+func (d *Daemon) startSystemAppWithPolicy(appID string, recovery bool) (string, error) {
 	if d.cfg.SingleApp != "" && appID != d.cfg.SingleApp {
 		return "", status.Errorf(codes.FailedPrecondition,
 			"daemon is restricted to application %s", d.cfg.SingleApp)
@@ -157,33 +168,64 @@ func (d *Daemon) startSystemApp(appID string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("application %s is not installed", appID)
 	}
-	runID := d.SystemAppRunID(appID)
-	if run, running := d.sup.Get(runID); running {
+	if recovery && !d.systemAppRecoveryAllowed(appID, app) {
+		return "", status.Errorf(codes.FailedPrecondition, "application %s is no longer needed", appID)
+	}
+	for _, run := range d.sup.List(appID) {
 		if run.State == supervisor.Stopping {
 			return "", status.Errorf(codes.FailedPrecondition, "application %s is stopping", appID)
 		}
-		return runID, nil
+		return run.RunID, nil
 	}
-	// The run and bus endpoint must exist before Start: a system app now opens
-	// presentations, captures and playback through the same public service
-	// handlers as external apps, and those handlers validate the caller run.
-	if err := d.bus.RegisterInternal(appID, runID, app.HandleCall); err != nil {
+	runID := systemAppRunPrefix + ids.New("run")
+	// The supervisor identity must exist before Start because the runtime opens
+	// presentations and captures through the public services. Do not expose its
+	// routed endpoint until Start has transferred ownership to this runtime.
+	var starting sync.Mutex
+	starting.Lock()
+	endpointRegistered := false
+	startInvoked := false
+	if _, err := d.sup.RegisterBuiltin(app.Manifest, runID, func() {
+		starting.Lock()
+		defer starting.Unlock()
+		if startInvoked {
+			d.stopSystemApp(appID, app, endpointRegistered)
+		}
+	}); err != nil {
+		starting.Unlock()
 		return "", err
 	}
-	if _, err := d.sup.RegisterBuiltin(app.Manifest, runID); err != nil {
-		d.bus.UnregisterInternal(appID)
+	if recovery && !d.systemAppRecoveryAllowed(appID, app) {
+		starting.Unlock()
+		d.sup.Stop(runID)
+		return "", status.Errorf(codes.FailedPrecondition, "application %s is no longer needed", appID)
+	}
+	startInvoked = true
+	err := app.Start()
+	if err == nil {
+		err = d.bus.RegisterInternal(appID, runID, app.HandleCall)
+		endpointRegistered = err == nil
+	}
+	starting.Unlock()
+	if err != nil {
+		if d.sup.FailBuiltin(runID, err.Error()) {
+			d.scheduleSystemRestart(appID)
+		}
 		return "", err
 	}
-	d.sup.BindBuiltinStop(runID, func() { d.stopSystemApp(appID, app) })
-	app.Start()
+	if !d.sup.MarkReady(runID) {
+		return "", status.Errorf(codes.FailedPrecondition, "application %s stopped during startup", appID)
+	}
 	return runID, nil
 }
 
 // stopSystemApp is the supervisor's teardown hook for a built-in run. The
 // supervisor owns state transitions; this only tears down the runtime and its
 // bus endpoint.
-func (d *Daemon) stopSystemApp(appID string, app *SystemApp) {
-	d.bus.UnregisterInternal(appID)
+func (d *Daemon) stopSystemApp(appID string, app *SystemApp, endpointRegistered bool) {
+	if endpointRegistered {
+		d.bus.UnregisterInternal(appID)
+	}
 	if app.Stop != nil {
 		app.Stop()
 	}
@@ -192,11 +234,26 @@ func (d *Daemon) stopSystemApp(appID string, app *SystemApp) {
 // recoverSystemApp fails a built-in run whose internal output stream died and
 // schedules a bounded restart. The next start re-registers the bus endpoint,
 // reopens presentations/captures and publishes a fresh READY run.
-func (d *Daemon) recoverSystemApp(appID string) {
-	if !d.sup.FailBuiltin(d.SystemAppRunID(appID), "internal output stream failed") {
+func (d *Daemon) recoverSystemApp(appID, runID string) {
+	// FailBuiltin removes its supervisor record before calling the teardown
+	// hook. Serialize that whole interval with replacement startup.
+	d.systemRunMu.Lock()
+	failed := d.sup.FailBuiltin(runID, "internal output stream failed")
+	d.systemRunMu.Unlock()
+	if !failed {
 		return
 	}
 	d.scheduleSystemRestart(appID)
+}
+
+func (d *Daemon) systemAppRecoveryAllowed(appID string, app *SystemApp) bool {
+	if d.shuttingDown() || d.ctx.Err() != nil {
+		return false
+	}
+	if d.cfg.SingleApp != "" {
+		return d.cfg.SingleApp == appID
+	}
+	return app.FrameworkOwned || d.isSelectedDefault(appID)
 }
 
 func (d *Daemon) scheduleSystemRestart(appID string) {
@@ -234,9 +291,8 @@ func (d *Daemon) scheduleSystemRestart(appID string) {
 		if d.ctx.Err() != nil {
 			return
 		}
-		if _, err := d.startSystemApp(appID); err != nil {
+		if _, err := d.startSystemAppWithPolicy(appID, true); err != nil {
 			d.logs.Errorf(appID, "", "system app restart failed: %v", err)
-			d.scheduleSystemRestart(appID)
 		}
 	})
 }

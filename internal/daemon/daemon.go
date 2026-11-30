@@ -500,7 +500,11 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		physicalMicKnown: !cfg.Profile.Input.PhysicalMicSwitch,
 	}
 	if cfg.Profile.LED.StockVolumeAnimation != "" {
-		d.stockVolume, err = loadStockVolumeAnimation(cfg.Profile.LED.StockVolumeAnimation, cfg.Profile.LED.StockVolumeMuteAnimation)
+		d.stockVolume, err = loadStockVolumeAnimation(
+			cfg.Profile.LED.StockVolumeAnimation,
+			cfg.Profile.LED.StockVolumeMuteAnimation,
+			cfg.Profile.LED.StockVolumeFrameEntries,
+		)
 		if err != nil {
 			logs.Warnf("daemon", "", "stock volume ring unavailable: %v", err)
 		}
@@ -587,23 +591,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.pres = presentations.NewManager(clock, logs, func(resourceID string) {
 		d.router.Recompute(resourceID, "presentation changed")
 	})
-	stockRing := make(map[string]*presentations.StockRingAnimation)
-	for id, path := range map[string]string{
-		"system.ring.assistant.listening": cfg.Profile.LED.StockAssistantListening,
-		"system.ring.assistant.ready":     cfg.Profile.LED.StockAssistantReady,
-		"system.ring.assistant.thinking":  cfg.Profile.LED.StockAssistantThinking,
-		"system.ring.assistant.speaking":  cfg.Profile.LED.StockAssistantSpeaking,
-		"system.ring.assistant.error":     cfg.Profile.LED.StockAssistantError,
-	} {
-		if path == "" {
-			continue
-		}
-		animation, err := presentations.LoadStockRingAnimation(path)
-		if err != nil {
-			logs.Warnf("daemon", "", "stock assistant ring %s unavailable: %v", id, err)
-			continue
-		}
-		stockRing[id] = animation
+	stockRing, stockRingErrs := loadStockAssistantRings(cfg.Profile.LED)
+	for _, err := range stockRingErrs {
+		logs.Warnf("daemon", "", "stock assistant ring unavailable: %v", err)
 	}
 	d.pres.SetStockRingAnimations(stockRing)
 	d.router = routing.New(clock, logs, d.pres)
@@ -641,7 +631,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	}
 	d.bus = bus.New(logs, func(runID string) (string, int, bool) {
 		run, ok := d.sup.Get(runID)
-		if !ok {
+		if !ok || (run.State != supervisor.Starting && run.State != supervisor.Ready) {
 			return "", 0, false
 		}
 		return run.AppID, run.PID, true
@@ -654,6 +644,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.bus.SetInternalAuthorizer(d.authorizeInternalBusCall)
 	d.sup.SetCallbacks(d.onRunState, d.onRunExit)
 	d.sup.SetRestartPolicy(d.isSelectedDefault)
+	d.sup.SetRestartStart(d.restartPackage)
 	// System apps share the registry, supervisor and app-bus routing table with
 	// supervised packages. They are constructed here, after those exist, and
 	// started by Run before external boot applications.
@@ -827,6 +818,7 @@ func touchCaps(t backend.TouchDevice) backend.TouchCaps {
 	}
 	return t.Caps()
 }
+
 
 // simulatorManualWakeModel is the virtual backend's manual trigger. It is a
 // framework test hook rather than an installed artifact, so it stays advertised

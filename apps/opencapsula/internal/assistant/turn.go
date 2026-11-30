@@ -108,6 +108,9 @@ type turn struct {
 	started         bool
 	ended           bool
 	completed       bool
+	wireCtx         context.Context
+	wireCancel      context.CancelFunc
+	wireStopped     bool
 	cancelSent      bool
 	failed          bool
 	playbackDropped bool
@@ -328,6 +331,11 @@ func (t *turn) followUpAllowed(followUp bool, timeout time.Duration) bool {
 
 func (t *turn) beginFollowUp() {
 	t.mu.Lock()
+	if t.wireCancel != nil {
+		t.wireCancel()
+		t.wireCtx, t.wireCancel = nil, nil
+	}
+	t.wireStopped = false
 	cfg := t.session.a.Config()
 	t.id = t.session.a.nextTurnID(cfg)
 	t.started, t.ended, t.completed = false, false, false
@@ -761,6 +769,9 @@ func (t *turn) drainPlayback() {
 
 func (t *turn) interrupt() {
 	t.mu.Lock()
+	if t.wireCancel != nil {
+		t.wireCancel()
+	}
 	t.interrupted = true
 	sink := t.sink
 	t.sink = nil
@@ -819,6 +830,10 @@ func (t *turn) sendCancel() {
 func (t *turn) takeCancel() *protocol.Message {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.wireStopped = true
+	if t.wireCancel != nil {
+		t.wireCancel()
+	}
 	if t.cancelSent || (t.completed && (t.replyTo == "" || t.id != t.replyTo)) ||
 		(!t.started && t.replyTo == "") {
 		return nil
@@ -864,9 +879,21 @@ func (t *turn) cleanup() {
 }
 
 func (t *turn) fail(format string, args ...any) {
+	// Surface commits take session.mu before checking the command context.
+	// Take the same lock first so a commit and this terminal fence have one
+	// order: a commit cannot pass its check and then land after failure.
+	t.session.mu.Lock()
 	t.mu.Lock()
+	// Fence the current wire turn at the failure decision, before deferred
+	// microphone cleanup or the error cue can block. Keep t.ctx alive so the
+	// cue and cleanup retain their normal bounded lifetime.
+	t.wireStopped = true
+	if t.wireCancel != nil {
+		t.wireCancel()
+	}
 	t.failed = true
 	t.mu.Unlock()
+	t.session.mu.Unlock()
 	t.session.log.Printf("opencapsula: "+format, args...)
 }
 
@@ -890,6 +917,9 @@ func (t *turn) markEnded() {
 
 func (t *turn) markCompleted() {
 	t.mu.Lock()
+	if t.wireCancel != nil {
+		t.wireCancel()
+	}
 	t.completed = true
 	t.mu.Unlock()
 }

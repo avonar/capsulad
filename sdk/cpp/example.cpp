@@ -20,6 +20,7 @@
 #include <capsulad/capsulad.h>
 
 #include <chrono>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -82,6 +83,13 @@ std::string default_library_path() {
   return default_soname();
 }
 
+// Only the original prefix through last_error is used by this example.
+bool compatible_table(const capsulad_api& api) {
+  constexpr size_t required_size =
+      offsetof(capsulad_api, last_error) + sizeof(api.last_error);
+  return api.abi_major == CAPSULAD_ABI_MAJOR && api.struct_size >= required_size;
+}
+
 // Owns the dlopen handle and the copied ABI table.
 class Library {
  public:
@@ -127,8 +135,7 @@ class Library {
     if (status != CAPSULAD_STATUS_OK) {
       fail(path + " rejected ABI v1: status " + std::to_string(status));
     }
-    if (library.api_.abi_major != CAPSULAD_ABI_MAJOR ||
-        library.api_.struct_size < sizeof(capsulad_api)) {
+    if (!compatible_table(library.api_)) {
       fail(path + " returned an incompatible ABI table");
     }
     require(library.api_);

@@ -47,6 +47,16 @@ func TestRK3308Rev4StockLiterals(t *testing.T) {
 			SegmentDigits:     4,
 			SegmentsPerDigit:  7,
 			Gamma:             2.2,
+			StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
+			StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
+			StockVolumeFrameEntries:  12,
+			StockAssistantListening:      "/usr/share/voice-agent/led/listening.json",
+			StockAssistantListeningStart: "/usr/share/voice-agent/led/listening_start.json",
+			StockAssistantFrameEntries:   12,
+			StockAssistantReady:          "/usr/share/voice-agent/led/ready.json",
+			StockAssistantThinking:       "/usr/share/voice-agent/led/thinking_loop.json",
+			StockAssistantSpeaking:       "/usr/share/voice-agent/led/speaking.json",
+			StockAssistantError:          "/usr/share/voice-agent/led/speaking_error.json",
 		},
 		Input: Input{
 			EventDir:         "/dev/input",
@@ -126,6 +136,54 @@ func TestBoardRevisionsAreSupportedProducts(t *testing.T) {
 		if tc.got != tc.want {
 			t.Fatalf("%s board revision = %q, want %q", tc.name, tc.got, tc.want)
 		}
+	}
+}
+
+// TestStockRingAssetsAreProfileSpecific keeps Mini's 12-entry assets and
+// Fat's 13-entry assets on their own profiles. Fat keeps its timed listening
+// asset and must not gain Mini's level-indexed intro or volume layout.
+func TestStockRingAssetsAreProfileSpecific(t *testing.T) {
+	mini := RK3308Rev4Stock.LED
+	if mini.StockAssistantListening == "" || mini.StockAssistantListeningStart == "" ||
+		mini.StockAssistantReady == "" || mini.StockAssistantThinking == "" ||
+		mini.StockAssistantSpeaking == "" || mini.StockAssistantError == "" {
+		t.Fatalf("Mini assistant ring paths = %+v", mini)
+	}
+	if mini.StockVolumeAnimation == "" || mini.StockVolumeMuteAnimation == "" {
+		t.Fatalf("Mini volume ring paths = %+v", mini)
+	}
+	if mini.StockVolumeFrameEntries != 12 {
+		t.Fatalf("Mini volume frame entries = %d, want 12", mini.StockVolumeFrameEntries)
+	}
+	if mini.StockAssistantFrameEntries != 12 {
+		t.Fatalf("Mini assistant frame entries = %d, want 12", mini.StockAssistantFrameEntries)
+	}
+	fat := RK3308FatStock.LED
+	if fat.StockVolumeAnimation == "" || fat.StockVolumeMuteAnimation == "" || fat.StockVolumeFrameEntries != 13 {
+		t.Fatalf("Fat volume ring = %+v", fat)
+	}
+	if fat.StockAssistantFrameEntries != 13 {
+		t.Fatalf("Fat assistant frame entries = %d, want 13", fat.StockAssistantFrameEntries)
+	}
+	if fat.StockAssistantListeningStart != "" {
+		t.Fatalf("Fat gained a listening intro %q", fat.StockAssistantListeningStart)
+	}
+	wantFat := map[string]string{
+		"listening": "/usr/share/voice-agent/led/listening.json",
+		"ready":     "/usr/share/voice-agent/led/ready.json",
+		"thinking":  "/usr/share/voice-agent/led/thinking_loop.json",
+		"speaking":  "/usr/share/voice-agent/led/speaking.json",
+		"error":     "/usr/share/voice-agent/led/speaking_error.json",
+	}
+	gotFat := map[string]string{
+		"listening": fat.StockAssistantListening,
+		"ready":     fat.StockAssistantReady,
+		"thinking":  fat.StockAssistantThinking,
+		"speaking":  fat.StockAssistantSpeaking,
+		"error":     fat.StockAssistantError,
+	}
+	if !reflect.DeepEqual(gotFat, wantFat) {
+		t.Fatalf("Fat assistant ring paths = %#v, want %#v", gotFat, wantFat)
 	}
 }
 

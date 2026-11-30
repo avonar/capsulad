@@ -225,7 +225,7 @@ func newBuiltinClock(d *Daemon, segmentID string) *builtinClock {
 	return c
 }
 
-func (c *builtinClock) start() {
+func (c *builtinClock) start() error {
 	c.failureMu.Lock()
 	c.settingsMu.Lock()
 	c.mu.Lock()
@@ -233,7 +233,7 @@ func (c *builtinClock) start() {
 		c.mu.Unlock()
 		c.settingsMu.Unlock()
 		c.failureMu.Unlock()
-		return
+		return nil
 	}
 	c.running = true
 	c.runGen++
@@ -275,7 +275,7 @@ func (c *builtinClock) start() {
 	c.mu.Unlock()
 	c.settingsMu.Unlock()
 	c.failureMu.Unlock()
-	client.SetFailureHandler(func(err error) { c.failRun(gen, err) })
+	client.SetFailureHandler(func(err error) { go c.failRun(gen, err) })
 
 	// Open the internal streams outside lifecycle/settings locks. A slow
 	// daemon endpoint must not block Launch/Stop, RPCs or settings updates.
@@ -289,7 +289,7 @@ func (c *builtinClock) start() {
 			pres.Close()
 		}
 		client.Close()
-		return
+		return context.Canceled
 	}
 	if pres != nil {
 		c.pres = pres
@@ -302,14 +302,14 @@ func (c *builtinClock) start() {
 	c.mu.Unlock()
 	if openErr != nil {
 		c.d.logs.Errorf(clockAppID, "", "open baseline presentation: %v", openErr)
-		c.failRun(gen, openErr)
-		return
+		return openErr
 	}
 
 	c.d.markSystemHealthy(clockAppID)
 	c.loadSettings(ctx, gen)
 	c.publish()
 	go c.loop(ctx)
+	return nil
 }
 
 // failRun recovers an internal stream failure by failing this run; the daemon
@@ -318,16 +318,18 @@ func (c *builtinClock) start() {
 // a stale stream can never fail a newer run.
 func (c *builtinClock) failRun(gen uint64, err error) {
 	c.failureMu.Lock()
-	defer c.failureMu.Unlock()
 	c.mu.Lock()
 	if c.runGen != gen || !c.running || c.failedGen == gen {
 		c.mu.Unlock()
+		c.failureMu.Unlock()
 		return
 	}
 	c.failedGen = gen
+	runID := c.runID
 	c.mu.Unlock()
+	c.failureMu.Unlock()
 	c.d.logs.Errorf(clockAppID, "", "internal stream failed: %v; recovering run", err)
-	c.d.recoverSystemApp(clockAppID)
+	c.d.recoverSystemApp(clockAppID, runID)
 }
 
 func (c *builtinClock) stop() {
@@ -1469,6 +1471,9 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		if err := decodeClockRequest(request, &clockv1.StopwatchCommandRequest{}); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
 		resp = c.stopwatchCommand(rpc)
 	case "StartTimer":
 		req := &clockv1.StartTimerRequest{}
@@ -1478,11 +1483,17 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		if req.DurationMs == 0 || req.DurationMs > maxTimerMS {
 			return status.Errorf(codes.InvalidArgument, "duration_ms must be between 1 and %d", maxTimerMS)
 		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
 		resp = c.startTimer(req.DurationMs, req.Label)
 	case "CancelTimer":
 		req := &clockv1.CancelTimerRequest{}
 		if err := decodeClockRequest(request, req); err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
 		}
 		timer, err := c.cancelTimer(req.TimerId)
 		if err != nil {
@@ -1504,7 +1515,10 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		if err := decodeClockRequest(request, req); err != nil {
 			return err
 		}
-		alarm, err := c.addAlarm(req.Schedule, req.Timezone, req.Label, req.OneShot, req.Disabled, req.ExpectedRevision)
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		alarm, err := c.addAlarm(ctx, req.Schedule, req.Timezone, req.Label, req.OneShot, req.Disabled, req.ExpectedRevision)
 		if err != nil {
 			return err
 		}
@@ -1514,7 +1528,10 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		if err := decodeClockRequest(request, req); err != nil {
 			return err
 		}
-		out, err := c.deleteAlarm(req.AlarmId, req.ExpectedRevision)
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		out, err := c.deleteAlarm(ctx, req.AlarmId, req.ExpectedRevision)
 		if err != nil {
 			return err
 		}
@@ -1524,7 +1541,10 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		if err := decodeClockRequest(request, req); err != nil {
 			return err
 		}
-		alarm, err := c.setAlarmEnabled(req.AlarmId, req.Enabled, req.ExpectedRevision)
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		alarm, err := c.setAlarmEnabled(ctx, req.AlarmId, req.Enabled, req.ExpectedRevision)
 		if err != nil {
 			return err
 		}
@@ -1533,6 +1553,9 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		req := &clockv1.DismissAlertRequest{}
 		if err := decodeClockRequest(request, req); err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
 		}
 		resp = &clockv1.DismissAlertResponse{Dismissed: c.dismissAlertCount(req.AlertId)}
 	default:
@@ -1990,7 +2013,7 @@ func (c *builtinClock) writeAlarmState(entries []dcron.Entry, labels map[string]
 // addAlarm appends one schedule to the canonical `alarms` app setting. The
 // store's normal CAS and validator decide whether the new value is accepted,
 // and the settings watcher rebuilds the running alarm table.
-func (c *builtinClock) addAlarm(schedule, zone, label string, oneShot, disabled bool, expectedRevision uint64) (*clockv1.Alarm, error) {
+func (c *builtinClock) addAlarm(ctx context.Context, schedule, zone, label string, oneShot, disabled bool, expectedRevision uint64) (*clockv1.Alarm, error) {
 	sched, err := dcron.Parse(schedule)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "schedule: %v", err)
@@ -2017,6 +2040,9 @@ func (c *builtinClock) addAlarm(schedule, zone, label string, oneShot, disabled 
 	}
 	for _, existing := range current {
 		if existing.ID() == entry.ID() {
+			if err := ctx.Err(); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
 			snap, err := c.writeAlarmState(current, labels, rev)
 			if err != nil {
 				return nil, c.d.appSettingsStatus(clockAppID, err)
@@ -2026,6 +2052,9 @@ func (c *builtinClock) addAlarm(schedule, zone, label string, oneShot, disabled 
 		}
 	}
 	next := append(append([]dcron.Entry(nil), current...), entry)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	snap, err := c.writeAlarmState(next, labels, rev)
 	if err != nil {
 		return nil, c.d.appSettingsStatus(clockAppID, err)
@@ -2037,7 +2066,7 @@ func (c *builtinClock) addAlarm(schedule, zone, label string, oneShot, disabled 
 }
 
 // deleteAlarm removes an alarm by its stable entry identity.
-func (c *builtinClock) deleteAlarm(alarmID string, expectedRevision uint64) (*clockv1.DeleteAlarmResponse, error) {
+func (c *builtinClock) deleteAlarm(ctx context.Context, alarmID string, expectedRevision uint64) (*clockv1.DeleteAlarmResponse, error) {
 	target, err := dcron.ParseEntry(alarmID)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "alarm_id: %v", err)
@@ -2066,6 +2095,9 @@ func (c *builtinClock) deleteAlarm(alarmID string, expectedRevision uint64) (*cl
 		return nil, status.Errorf(codes.NotFound, "alarm %s not found", target.ID())
 	}
 	delete(labels, target.ID())
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	snap, err := c.writeAlarmState(next, labels, rev)
 	if err != nil {
 		return nil, c.d.appSettingsStatus(clockAppID, err)
@@ -2081,7 +2113,7 @@ func (c *builtinClock) deleteAlarm(alarmID string, expectedRevision uint64) (*cl
 // setAlarmEnabled toggles the persisted disabled marker. An explicit disable
 // dismisses that alarm's active alert; the clock's own one-shot disable does
 // not, so a ringing one-shot still waits for the user's dismissal.
-func (c *builtinClock) setAlarmEnabled(alarmID string, enabled bool, expectedRevision uint64) (*clockv1.Alarm, error) {
+func (c *builtinClock) setAlarmEnabled(ctx context.Context, alarmID string, enabled bool, expectedRevision uint64) (*clockv1.Alarm, error) {
 	target, err := dcron.ParseEntry(alarmID)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "alarm_id: %v", err)
@@ -2109,6 +2141,9 @@ func (c *builtinClock) setAlarmEnabled(alarmID string, enabled bool, expectedRev
 	}
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "alarm %s not found", target.ID())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
 	}
 	snap, err := c.writeAlarmState(next, labels, rev)
 	if err != nil {

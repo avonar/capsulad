@@ -1,6 +1,6 @@
 id = "org.capsulad.soundboard"
 name = "Soundboard"
-version = "0.1.0"
+version = "0.1.1"
 description = "QuickJS soundboard: centre plays the active /assets WAV, left/right swipes switch sounds, the segment display briefly shows the active name and the ring lights the sound's configured colour. Sounds are edited as structured JSON in the custom settings UI. See README.md."
 background = false
 start_on_boot = false

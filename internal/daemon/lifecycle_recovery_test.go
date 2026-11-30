@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -9,6 +10,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/settings"
@@ -217,8 +221,8 @@ func TestDeselectedAssistantStopsAndIsNotRecovered(t *testing.T) {
 }
 
 // A compiled-in provider is a real default run too. Stopping it while it is
-// selected re-registers a ready run with the same stable ID; after the
-// operator deselects it, a stop sticks, and reselecting starts it again.
+// selected re-registers a ready run with a fresh ID; after the operator
+// deselects it, a stop sticks, and reselecting starts it again.
 func TestSelectedBuiltinStopRecoversUnlessDeselected(t *testing.T) {
 	d := startEmptyDaemon(t, shortTempDir(t))
 	waitForAppSelection(t, d, "display.segment.front", clockAppID)
@@ -231,17 +235,18 @@ func TestSelectedBuiltinStopRecoversUnlessDeselected(t *testing.T) {
 	stopOverRPC(t, d, runID)
 	var restarted supervisor.Run
 	waitFor(t, 3*time.Second, "selected built-in restarts after Stop", func() bool {
-		run, ok := d.sup.Get(runID)
-		if ok && run.State == supervisor.Ready && run.StartedNS > first.StartedNS {
+		run, ok := d.sup.ReadyRun(clockAppID)
+		if ok && run.RunID != first.RunID {
 			restarted = run
 			return true
 		}
 		return false
 	})
-	if restarted.RunID != runID || !restarted.Virtual {
-		t.Fatalf("restarted built-in = %+v, want the stable virtual run", restarted)
+	if restarted.RunID == runID || !restarted.Virtual {
+		t.Fatalf("restarted built-in = %+v, want a fresh virtual run", restarted)
 	}
 	waitForAppSelection(t, d, "display.segment.front", clockAppID)
+	runID = restarted.RunID
 
 	if err := d.writeUserSettings([]string{"default_app_by_resource"}, func(v *settings.UserSettings) {
 		v.DefaultAppByResource["display.segment.front"] = ""
@@ -266,8 +271,8 @@ func TestSelectedBuiltinStopRecoversUnlessDeselected(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, "reselected built-in starts again", func() bool {
-		run, ok := d.sup.Get(runID)
-		return ok && run.State == supervisor.Ready
+		run, ok := d.sup.ReadyRun(clockAppID)
+		return ok && run.RunID != runID
 	})
 	waitForAppSelection(t, d, "display.segment.front", clockAppID)
 }
@@ -433,7 +438,7 @@ func TestBuiltinStopDoesNotResurrectAfterDeselectionDuringTeardown(t *testing.T)
 		t.Fatal("clock Stop did not finish")
 	}
 	time.Sleep(300 * time.Millisecond)
-	if run, ok := d.sup.Get(runID); ok {
+	if run, ok := d.sup.ReadyRun(clockAppID); ok {
 		t.Fatalf("deselected built-in was resurrected during Stop: %+v", run)
 	}
 }
@@ -490,6 +495,7 @@ name = "note"
 type = "text"
 `),
 	})
+	replacement := packageArchiveForTest(t, packageDirForTest(t, appID, "2.0.0", "replacement"))
 	defer cancel()
 
 	first, _, spawned, err := d.Launch(appID, nil)
@@ -532,6 +538,16 @@ type = "text"
 		t.Fatalf("manual launch returned while the recovery held the reservation: %+v", res)
 	case <-time.After(150 * time.Millisecond):
 	}
+	install := make(chan error, 1)
+	go func() {
+		_, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement))
+		install <- err
+	}()
+	select {
+	case err := <-install:
+		t.Fatalf("replacement returned before recovery published its run: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
 
 	releaseOnce.Do(func() { close(release) })
 	var res launchResult
@@ -539,6 +555,14 @@ type = "text"
 	case res = <-manual:
 	case <-time.After(5 * time.Second):
 		t.Fatal("manual launch did not finish after the recovery published")
+	}
+	select {
+	case err := <-install:
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("replacement after recovery = %v, want running-app refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement did not complete after recovery")
 	}
 	if res.err != nil {
 		t.Fatalf("manual launch: %v", res.err)
@@ -555,5 +579,80 @@ type = "text"
 	})
 	if runs := d.sup.List(appID); len(runs) != 1 || runs[0].RunID != res.runID {
 		t.Fatalf("runs after invocation delivery = %+v, want only %s", runs, res.runID)
+	}
+}
+
+// A crash scheduled against an old manifest must start the newly installed
+// package if replacement commits before recovery acquires the lifecycle lock.
+func TestCrashRecoveryUsesReplacementPackage(t *testing.T) {
+	const appID = "test.recoveryreplacement"
+	probe := buildProbe(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	d, cancel, _ := newTestDaemonPrepared(t, func(d *Daemon) {
+		d.sup.SetRestartStart(func(id string, selected bool) (*supervisor.Run, bool, error) {
+			if id == appID {
+				close(entered)
+				<-release
+			}
+			return d.restartPackage(id, selected)
+		})
+	}, appInstall{
+		id: appID, binaryName: "probe", binaryPath: probe,
+		manifest: []byte(`
+id = "test.recoveryreplacement"
+name = "Recovery replacement"
+version = "1.0.0"
+restart_on_failure = true
+
+[entrypoint]
+runtime = "native"
+path = "probe"
+architecture = "aarch64"
+abi = "linux-musl"
+`),
+	})
+	defer cancel()
+	first, _, _, err := d.Launch(appID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "original ready", func() bool {
+		_, ok := d.sup.ReadyRun(appID)
+		return ok
+	})
+	run, ok := d.sup.Get(first)
+	if !ok {
+		t.Fatal("original run disappeared")
+	}
+	if err := syscall.Kill(run.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery was not scheduled")
+	}
+	dir := packageDirForTest(t, appID, "2.0.0", "replacement")
+	binary, err := os.ReadFile(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app"), binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := packageArchiveForTest(t, dir)
+	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive)); err != nil {
+		t.Fatalf("replace before recovery: %v", err)
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitFor(t, 5*time.Second, "replacement run ready", func() bool {
+		run, ok := d.sup.ReadyRun(appID)
+		return ok && run.RunID != first
+	})
+	app, ok := d.reg.Get(appID)
+	if !ok || app.Manifest.Version != "2.0.0" || app.Manifest.Entrypoint.Path != "app" {
+		t.Fatalf("installed package after recovery = %+v", app)
 	}
 }

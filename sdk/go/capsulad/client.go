@@ -355,7 +355,7 @@ func (c *Client) NotifyActionResult(actionInvocationID string, succeeded bool, d
 	return busNotifyActionNative(bus, actionInvocationID, succeeded, detail)
 }
 
-// Call performs one unary call and returns its first serialized response.
+// Call performs one unary call and returns its single serialized response.
 // targetAppID empty targets the framework's own services.
 func (c *Client) Call(ctx context.Context, targetAppID, service, rpc string,
 	request []byte, timeout time.Duration) ([]byte, error) {
@@ -367,24 +367,63 @@ func (c *Client) Call(ctx context.Context, targetAppID, service, rpc string,
 	if err != nil {
 		return nil, err
 	}
-	defer call.release()
+	return consumeUnaryProto(call, request)
+}
 
-	if err := call.sendProto(request); err != nil {
+// CallToRun performs one unary routed call bound to an exact target run.
+// targetRunID is the run_id reported by AppInterfaceService while the caller
+// learned the interface. The daemon refuses the call with FAILED_PRECONDITION
+// instead of routing it to a replacement run, so a request encoded against an
+// earlier descriptor never reaches a newer process. targetAppID and
+// targetRunID must both be non-empty.
+func (c *Client) CallToRun(ctx context.Context, targetAppID, targetRunID, service, rpc string,
+	request []byte, timeout time.Duration) ([]byte, error) {
+	ctx = orBackground(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	call, err := c.startCallToRun(ctx, targetAppID, targetRunID, service, rpc, callKindUnary, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return consumeUnaryProto(call, request)
+}
+
+func consumeUnaryProto(call *callHandle, request []byte) ([]byte, error) {
+	defer call.release()
+	if err := call.sendProto(request); err != nil {
+		return unarySendError(err, call.recvProto)
 	}
 	if err := call.halfClose(); err != nil {
-		return nil, err
+		return unarySendError(err, call.recvProto)
 	}
+	return receiveUnary(call.recvProto)
+}
+
+// A closed send can race with either a reply or a remote rejection.
+func unarySendError(sendErr error, recv func() ([]byte, error)) ([]byte, error) {
+	if !errors.Is(sendErr, ErrClosed) {
+		return nil, sendErr
+	}
+	return receiveUnary(recv)
+}
+
+func receiveUnary(recv func() ([]byte, error)) ([]byte, error) {
 	var first []byte
+	count := 0
 	for {
-		message, err := call.recvProto()
+		message, err := recv()
 		if err == io.EOF {
+			if count != 1 {
+				return nil, fmt.Errorf("capsulad: unary call returned %d responses, want exactly one", count)
+			}
 			return first, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		if first == nil {
+		count++
+		if count == 1 {
 			first = message
 		}
 	}
@@ -403,9 +442,31 @@ func (c *Client) CallJSON(ctx context.Context, targetAppID, service, rpc string,
 	if err != nil {
 		return err
 	}
-	defer call.release()
+	return consumeUnaryJSON(call, request, response)
+}
 
+// CallJSONToRun is CallJSON bound to an exact target run. It resolves the
+// request and response through the descriptors registered on this client;
+// register the target's published FileDescriptorSet first. The native layer
+// rejects a method whose streaming kind is not unary, so a one-shot helper
+// never silently consumes only the first message of a stream.
+func (c *Client) CallJSONToRun(ctx context.Context, targetAppID, targetRunID, service, rpc string,
+	request, response any, timeout time.Duration) error {
+	ctx = orBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	call, err := c.startCallToRun(ctx, targetAppID, targetRunID, service, rpc, callKindUnary, timeout)
+	if err != nil {
+		return err
+	}
+	return consumeUnaryJSON(call, request, response)
+}
+
+func consumeUnaryJSON(call *callHandle, request, response any) error {
+	defer call.release()
 	var payload []byte
+	var err error
 	if request != nil {
 		payload, err = marshalProtoJSON(request)
 		if err != nil {
@@ -414,26 +475,18 @@ func (c *Client) CallJSON(ctx context.Context, targetAppID, service, rpc string,
 	} else {
 		payload = []byte("{}")
 	}
-	if err := call.sendJSONNative(payload); err != nil {
-		return err
-	}
-	if err := call.halfClose(); err != nil {
-		return err
-	}
 	var first []byte
-	for {
-		message, err := call.recvJSON()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if first == nil {
-			first = message
-		}
+	if sendErr := call.sendJSONNative(payload); sendErr != nil {
+		first, err = unarySendError(sendErr, call.recvJSON)
+	} else if sendErr := call.halfClose(); sendErr != nil {
+		first, err = unarySendError(sendErr, call.recvJSON)
+	} else {
+		first, err = receiveUnary(call.recvJSON)
 	}
-	if response != nil && first != nil {
+	if err != nil {
+		return err
+	}
+	if response != nil {
 		return unmarshalProtoJSON(first, response)
 	}
 	return nil
@@ -444,6 +497,19 @@ func (c *Client) CallJSON(ctx context.Context, targetAppID, service, rpc string,
 func (c *Client) Stream(ctx context.Context, targetAppID, service, rpc string,
 	timeout time.Duration) (*RoutedCall, error) {
 	call, err := c.startCall(ctx, targetAppID, service, rpc, callKindBidi, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return &Stream{call: call}, nil
+}
+
+// StreamToRun opens a routed stream bound to an exact target run. The native
+// layer derives the stream kind (unary/server/client/bidi) from the target
+// descriptor registered on this client; without one it opens a bidi stream and
+// raw protobuf callers own the framing.
+func (c *Client) StreamToRun(ctx context.Context, targetAppID, targetRunID, service, rpc string,
+	timeout time.Duration) (*RoutedCall, error) {
+	call, err := c.startCallToRun(ctx, targetAppID, targetRunID, service, rpc, -1, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -501,6 +567,29 @@ func (c *Client) startCall(ctx context.Context, targetAppID, service, rpc string
 	} else {
 		handle, err = callStartRoutedNative(client, targetAppID, service, rpc, timeoutMS)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return newCallHandle(handle, ctx, service+"/"+rpc), nil
+}
+
+// startCallToRun opens a routed call bound to an exact run. kind -1 derives
+// the streaming kind from the locally registered target contract.
+func (c *Client) startCallToRun(ctx context.Context, targetAppID, targetRunID, service, rpc string,
+	kind int32, timeout time.Duration) (*callHandle, error) {
+	ctx = orBackground(ctx)
+	if targetAppID == "" || targetRunID == "" {
+		return nil, errors.New("capsulad: target app id and run id are required for a run-bound call")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client, err := c.clientHandle()
+	if err != nil {
+		return nil, err
+	}
+	handle, err := callStartRoutedRunNative(client, targetAppID, targetRunID, service, rpc,
+		kind, timeoutMillis(ctx, timeout))
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +745,26 @@ func (c *Client) onIncomingCall(handle uint64, infoPayload []byte) {
 			info.GRPCService, info.RPCName))
 		return
 	}
+	dispatchServerCall(call, handler, callWaitCancelSupported(), func() (bool, error) {
+		return callTerminatedNative(handle)
+	}, func() int32 {
+		return callWaitCancelNative(handle)
+	})
+}
 
+func dispatchServerCall(call *ServerCall, handler func(context.Context, *ServerCall), watchSupported bool, terminated func() (bool, error), wait func() int32) {
+	// Inspect the native terminal state before running user code: a queued call
+	// may already have been cancelled before this callback received a worker.
+	ended, err := terminated()
+	if err != nil || ended {
+		call.cancel()
+		call.finish()
+		return
+	}
+	var watchDone <-chan struct{}
+	if watchSupported {
+		watchDone = watchServerCancellation(call, wait)
+	}
 	func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -665,7 +773,21 @@ func (c *Client) onIncomingCall(handle uint64, infoPayload []byte) {
 		}()
 		handler(call.ctx, call)
 	}()
-	call.finish()
+	ended = call.finish()
+	if watchDone != nil && ended {
+		<-watchDone
+	}
+}
+
+func watchServerCancellation(call *ServerCall, wait func() int32) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if wait() != statusOK {
+			call.cancel()
+		}
+	}()
+	return done
 }
 
 func (c *Client) onBusDisconnected(status int32, detail string) {

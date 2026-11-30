@@ -582,6 +582,29 @@ func TestPartialStandalonePanelKeysReplay(t *testing.T) {
 	}
 }
 
+func TestPartialCentreTapReplaysBeforeUncapturedSwipeDeadline(t *testing.T) {
+	var mode atomic.Int32
+	mode.Store(int32(routing.TouchPartial))
+	m, _ := newPanelModeManager(t, &mode, "cap-1")
+	sub, err := m.Subscribe("cap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	ts := m.clock.NowNS()
+	panelKeyAt(m, "center", true, ts)
+	panelKeyAt(m, "center", false, ts+uint64(10*time.Millisecond))
+	select {
+	case ev := <-sub.C:
+		if ev.Key == nil || ev.Key.Key != "center" || !ev.Key.Pressed {
+			t.Fatalf("expected centre press, got %+v", ev)
+		}
+	case <-time.After(550 * time.Millisecond):
+		t.Fatal("standalone centre press still waits for the uncaptured swipe deadline")
+	}
+}
+
 func TestPartialVerticalChainSuppressesAppEdges(t *testing.T) {
 	var mode atomic.Int32
 	mode.Store(int32(routing.TouchPartial))

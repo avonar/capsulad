@@ -24,7 +24,7 @@ func TestClockAddAndDeleteAlarmThroughSettings(t *testing.T) {
 		return app.running
 	})
 
-	alarm, err := app.addAlarm("0 7 * * 1,3,5", "", "", false, false, 0)
+	alarm, err := app.addAlarm(context.Background(), "0 7 * * 1,3,5", "", "", false, false, 0)
 	if err != nil {
 		t.Fatalf("add alarm: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestClockAddAndDeleteAlarmThroughSettings(t *testing.T) {
 	})
 
 	// Re-adding the same expression is idempotent.
-	if _, err := app.addAlarm("0 7 * * 1,3,5", "", "", false, false, 0); err != nil {
+	if _, err := app.addAlarm(context.Background(), "0 7 * * 1,3,5", "", "", false, false, 0); err != nil {
 		t.Fatalf("re-add alarm: %v", err)
 	}
 	if got := len(app.state().GetAlarms()); got != 1 {
@@ -49,7 +49,7 @@ func TestClockAddAndDeleteAlarmThroughSettings(t *testing.T) {
 	}
 
 	// Disabling preserves the configured alarm and its identity.
-	disabledAlarm, err := app.setAlarmEnabled("0 7 * * 1,3,5", false, 0)
+	disabledAlarm, err := app.setAlarmEnabled(context.Background(), "0 7 * * 1,3,5", false, 0)
 	if err != nil {
 		t.Fatalf("disable alarm: %v", err)
 	}
@@ -64,29 +64,29 @@ func TestClockAddAndDeleteAlarmThroughSettings(t *testing.T) {
 		}
 		return false
 	})
-	reenabled, err := app.setAlarmEnabled("0 7 * * 1,3,5", true, 0)
+	reenabled, err := app.setAlarmEnabled(context.Background(), "0 7 * * 1,3,5", true, 0)
 	if err != nil || !reenabled.GetEnabled() {
 		t.Fatalf("re-enable alarm: %+v, %v", reenabled, err)
 	}
 
-	if _, err := app.addAlarm("61 7 * * *", "", "", false, false, 0); status.Code(err) != codes.InvalidArgument {
+	if _, err := app.addAlarm(context.Background(), "61 7 * * *", "", "", false, false, 0); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("invalid schedule code = %v", status.Code(err))
 	}
 	rev, err := d.appCfg.Revision(clockAppID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.addAlarm("0 8 * * *", "", "", false, false, rev+5); status.Code(err) != codes.Aborted {
+	if _, err := app.addAlarm(context.Background(), "0 8 * * *", "", "", false, false, rev+5); status.Code(err) != codes.Aborted {
 		t.Fatalf("stale add code = %v", status.Code(err))
 	}
 
-	if _, err := app.deleteAlarm("0 7 * * 1,3,5", 0); err != nil {
+	if _, err := app.deleteAlarm(context.Background(), "0 7 * * 1,3,5", 0); err != nil {
 		t.Fatalf("delete alarm: %v", err)
 	}
 	waitFor(t, 2*time.Second, "alarm removed from settings", func() bool {
 		return len(app.state().GetAlarms()) == 0
 	})
-	if _, err := app.deleteAlarm("0 7 * * 1,3,5", 0); status.Code(err) != codes.NotFound {
+	if _, err := app.deleteAlarm(context.Background(), "0 7 * * 1,3,5", 0); status.Code(err) != codes.NotFound {
 		t.Fatalf("second delete code = %v", status.Code(err))
 	}
 }
@@ -116,7 +116,7 @@ func TestRingUpdateSettingsValidatesAndPreservesUnrelatedFields(t *testing.T) {
 		},
 		UpdateFields: []string{"effect", "palette"},
 	}
-	snap, err := app.updateSettings(req)
+	snap, err := app.updateSettings(context.Background(), req)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestRingUpdateSettingsValidatesAndPreservesUnrelatedFields(t *testing.T) {
 		Values:           &ringv1.RingSettings{Effect: "pulse"},
 		UpdateFields:     []string{"effect"},
 	}
-	if _, err := app.updateSettings(staleReq); status.Code(err) != codes.Aborted {
+	if _, err := app.updateSettings(context.Background(), staleReq); status.Code(err) != codes.Aborted {
 		t.Fatalf("stale update code = %v", status.Code(err))
 	}
 
@@ -149,14 +149,14 @@ func TestRingUpdateSettingsValidatesAndPreservesUnrelatedFields(t *testing.T) {
 		Values:           &ringv1.RingSettings{Palette: "aurora"},
 		UpdateFields:     []string{"palette"},
 	}
-	if _, err := app.updateSettings(bad); status.Code(err) != codes.InvalidArgument {
+	if _, err := app.updateSettings(context.Background(), bad); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("invalid palette code = %v", status.Code(err))
 	}
 	unknown := &ringv1.UpdateSettingsRequest{
 		Values:       &ringv1.RingSettings{},
 		UpdateFields: []string{"nope"},
 	}
-	if _, err := app.updateSettings(unknown); status.Code(err) != codes.InvalidArgument {
+	if _, err := app.updateSettings(context.Background(), unknown); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("unknown field code = %v", status.Code(err))
 	}
 	// The rejected updates left the accepted values untouched.
@@ -173,7 +173,7 @@ func TestClockStopStartReloadsUnchangedSettings(t *testing.T) {
 		defer app.mu.Unlock()
 		return app.running && app.settingsLoaded
 	})
-	if _, err := app.addAlarm("0 7 * * *", "", "", false, false, 0); err != nil {
+	if _, err := app.addAlarm(context.Background(), "0 7 * * *", "", "", false, false, 0); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, "alarm visible", func() bool {
@@ -204,7 +204,7 @@ func TestRingStopStartReloadsUnchangedSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.updateSettings(&ringv1.UpdateSettingsRequest{
+	if _, err := app.updateSettings(context.Background(), &ringv1.UpdateSettingsRequest{
 		ExpectedRevision: rev,
 		Values:           &ringv1.RingSettings{Effect: "static"},
 		UpdateFields:     []string{"effect"},
@@ -260,7 +260,7 @@ func TestSetAlarmEnabledStaleFailureKeepsOneShotAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A failed CAS must not clear the self-disabled marker or dismiss the alert.
-	if _, err := app.setAlarmEnabled("1 9 * * *", false, rev+9); status.Code(err) != codes.Aborted {
+	if _, err := app.setAlarmEnabled(context.Background(), "1 9 * * *", false, rev+9); status.Code(err) != codes.Aborted {
 		t.Fatalf("stale enable/disable code = %v", status.Code(err))
 	}
 	if got := app.state().GetActiveAlerts(); len(got) != 1 {
@@ -342,7 +342,7 @@ func TestRingIgnoresOlderQueuedSettingsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.updateSettings(&ringv1.UpdateSettingsRequest{
+	if _, err := app.updateSettings(context.Background(), &ringv1.UpdateSettingsRequest{
 		ExpectedRevision: rev,
 		Values:           &ringv1.RingSettings{Effect: "static"},
 		UpdateFields:     []string{"effect"},

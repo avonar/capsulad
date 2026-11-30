@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -336,4 +337,223 @@ func TestLoadRealNativeLibrary(t *testing.T) {
 	if version := nativeVersion(); version == "" || version == "unloaded" {
 		t.Fatalf("version = %q", version)
 	}
+}
+
+// A run-bound call must never degrade to an app-scoped call. Both identities
+// are checked before any native handle or connection is used.
+func TestRunBoundCallsRequireTargetAppAndRun(t *testing.T) {
+	c := &Client{}
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"CallToRun", func() error {
+			_, err := c.CallToRun(ctx, "app", "", "svc", "method", nil, 0)
+			return err
+		}},
+		{"CallJSONToRun", func() error {
+			return c.CallJSONToRun(ctx, "", "run", "svc", "method", nil, nil, 0)
+		}},
+		{"StreamToRun", func() error {
+			_, err := c.StreamToRun(ctx, "app", "", "svc", "method", 0)
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		err := tc.call()
+		if err == nil || !strings.Contains(err.Error(), "target app id and run id") {
+			t.Fatalf("%s error = %v, want explicit run requirement", tc.name, err)
+		}
+	}
+}
+
+func TestUnaryResponseCount(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		messages [][]byte
+		wantErr  bool
+	}{
+		{"missing", nil, true},
+		{"empty protobuf", [][]byte{nil}, false},
+		{"single", [][]byte{[]byte("reply")}, false},
+		{"extra", [][]byte{nil, []byte("extra")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := 0
+			reply, err := receiveUnary(func() ([]byte, error) {
+				if i == len(tc.messages) {
+					return nil, io.EOF
+				}
+				m := tc.messages[i]
+				i++
+				return m, nil
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("reply=%q err=%v", reply, err)
+			}
+		})
+	}
+}
+
+func TestUnaryClosedSendPreservesTerminalStatus(t *testing.T) {
+	status := &StatusError{Code: 9, Message: "stale run"}
+	i := 0
+	_, err := unarySendError(ErrClosed, func() ([]byte, error) {
+		i++
+		if i == 1 {
+			return []byte("queued"), nil
+		}
+		return nil, status
+	})
+	if err != status {
+		t.Fatalf("got %v, want terminal status %v", err, status)
+	}
+	for _, tc := range []struct {
+		name string
+		messages [][]byte
+		wantErr bool
+	}{
+		{"reply", [][]byte{[]byte("reply")}, false},
+		{"empty reply", [][]byte{nil}, false},
+		{"missing", nil, true},
+		{"multiple", [][]byte{[]byte("one"), []byte("two")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := 0
+			reply, err := unarySendError(ErrClosed, func() ([]byte, error) {
+				if i == len(tc.messages) {
+					return nil, io.EOF
+				}
+				msg := tc.messages[i]
+				i++
+				return msg, nil
+			})
+			if (err != nil) != tc.wantErr || (!tc.wantErr && string(reply) != string(tc.messages[0])) {
+				t.Fatalf("reply=%q err=%v", reply, err)
+			}
+		})
+	}
+}
+
+func TestDispatchServerCallLegacyAndQueuedCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		supported bool
+		terminated bool
+		wantHandler bool
+	}{
+		{"legacy active", false, false, true},
+		{"legacy cancelled", false, true, false},
+		{"watcher cancelled", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := newServerCall(0, incomingCallInfo{})
+			// Avoid invoking the native end function in this isolated dispatch test.
+			call.ended = true
+			called := false
+			dispatchServerCall(call, func(ctx context.Context, _ *ServerCall) {
+				called = true
+				if err := ctx.Err(); err != nil {
+					t.Fatalf("active call context: %v", err)
+				}
+			}, tc.supported, func() (bool, error) {
+				return tc.terminated, nil
+			}, func() int32 {
+				t.Fatal("watcher started for a terminated call")
+				return statusOK
+			})
+			if called != tc.wantHandler {
+				t.Fatalf("handler called = %v, want %v", called, tc.wantHandler)
+			}
+		})
+	}
+}
+
+func TestDispatchServerCallLegacyHalfCloseStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		code        int32
+		wantHandler bool
+	}{
+		{"active", -1, true},
+		{"half-closed", 0, true},
+		{"cancelled", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := newServerCall(0, incomingCallInfo{})
+			call.ended = true // Keep this test independent of the native library.
+			called := false
+			dispatchServerCall(call, func(ctx context.Context, _ *ServerCall) {
+				called = true
+				if err := ctx.Err(); err != nil {
+					t.Fatalf("dispatched call context: %v", err)
+				}
+			}, false, func() (bool, error) {
+				return incomingCallStatusTerminated(tc.code), nil
+			}, func() int32 {
+				t.Fatal("legacy runtime must not start a cancellation watcher")
+				return statusOK
+			})
+			if called != tc.wantHandler {
+				t.Fatalf("handler called = %v, want %v", called, tc.wantHandler)
+			}
+		})
+	}
+}
+
+func TestServerCancellationWithoutRecv(t *testing.T) {
+	call := newServerCall(0, incomingCallInfo{})
+	defer call.cancel()
+	cancelled := make(chan struct{})
+	done := watchServerCancellation(call, func() int32 {
+		<-cancelled
+		return statusCancelled
+	})
+	close(cancelled)
+	select {
+	case <-call.Context().Done():
+	case <-time.After(time.Second):
+		t.Fatal("handler context not cancelled")
+	}
+	<-done
+}
+
+func TestServerCancellationWatcherStopsOnLocalEnd(t *testing.T) {
+	call := newServerCall(0, incomingCallInfo{})
+	defer call.cancel()
+	done := watchServerCancellation(call, func() int32 { return statusOK })
+	<-done
+	if err := call.Context().Err(); err != nil {
+		t.Fatalf("local end unexpectedly cancelled handler context: %v", err)
+	}
+}
+
+func TestDispatchReturnsAfterNativeEndFailure(t *testing.T) {
+	call := newServerCall(0, incomingCallInfo{})
+	waitStarted := make(chan struct{})
+	releaseWait := make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		dispatchServerCall(call, func(_ context.Context, call *ServerCall) {
+			<-waitStarted
+			err := call.end(13, "\xff", func(uint64, int32, string) error {
+				return errors.New("invalid UTF-8")
+			})
+			if err == nil {
+				t.Error("expected native end failure")
+			}
+		}, true, func() (bool, error) { return false, nil }, func() int32 {
+			close(waitStarted)
+			<-releaseWait
+			return statusOK
+		})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Error("dispatch waited for cancellation after native end failed")
+	}
+	close(releaseWait)
 }
