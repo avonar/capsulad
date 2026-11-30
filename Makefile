@@ -588,6 +588,7 @@ installer-host:
 # TLS servers. The linkext package makes darwin test binaries link externally.
 test-installer:
 	cd installer && GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) $(GO) test ./...
+	sh tools/test-local-installer.sh
 
 
 test-go:

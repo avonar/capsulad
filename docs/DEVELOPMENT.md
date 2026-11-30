@@ -100,9 +100,10 @@ for stock) and takes `PROFILE=release` (default) or `PROFILE=debug`. It requires
 Docker with `linux/arm64` support for the core and app builds, including AirPlay,
 and host Go for the installer and staging tools. On success it stages both
 manifests and their archives in a fresh directory under `build/installer-artifacts/`
-and prints the host installer command with `-artifacts`. It does not contact or
-modify a speaker. Run `make web` first if you changed Web UI sources and need to
-refresh the embedded assets.
+and prints the host installer command with `-artifacts` on stderr alongside the
+build log. This is an interactive command, not a path-returning shell interface.
+It does not contact or modify a speaker. Run `make web` first if you changed
+Web UI sources and need to refresh the embedded assets.
 
 ### Other targets and CI
 

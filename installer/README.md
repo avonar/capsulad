@@ -51,6 +51,8 @@ To update a speaker from your checkout rather than GitHub Releases, run
 Then run the printed installer command. The target builds and stages the core
 and all ten optional apps locally; it does not connect to the speaker. Select
 the apps you want to update on the installer's Apps screen.
+The build log and launch command are printed to stderr for interactive use;
+do not capture this target's output as an artifact path.
 
 ### Flags
 
