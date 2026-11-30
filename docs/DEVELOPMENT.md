@@ -330,6 +330,65 @@ capsulad-cli app stop RUN_ID
 capsulad-cli app remove APP_ID
 ```
 
+
+### Packaging one first-party app
+
+Each first-party app has a Make target. Subject to the target toolchain and
+prerequisites below, it stages one package and writes an
+`<id>-<version>.tar.gz` archive beside it under `build/apps`. There is no
+separate generic target; invoke the app's target directly.
+
+| Command | App |
+|---|---|
+| `make dumbassistant` | `org.capsulad.dumbassistant` |
+| `make marusia` | `org.capsulad.marusia` |
+| `make cadence` | `org.capsulad.cadence` |
+| `make opencapsula` | `org.capsulad.opencapsula` |
+| `make simon` | `org.capsulad.simon` |
+| `make soundboard` | `org.capsulad.soundboard` |
+| `make hardwaretest` | `org.capsulad.hardwaretest` |
+| `make pa` | `org.capsulad.pa` |
+| `make radio` | `org.capsulad.radio` |
+| `make homeassistant` | `org.capsulad.homeassistant` |
+| `make airplay` | `org.capsulad.airplay` |
+
+Script apps (`simon`, `soundboard`, `pa`) contain no native binary. Native
+host builds are development artifacts, not device packages; a device build
+must use a matching Linux architecture, libc and glibc baseline.
+
+```sh
+make capsulad-cli          # the packager; `make native` too for the native apps
+make soundboard            # build/apps/org.capsulad.soundboard-<version>.tar.gz
+```
+
+For reproducible Linux/arm64 device packages, use the pinned builder:
+
+```sh
+make apps LIBC=gnu          # stock targets, all ten release apps
+make apps LIBC=musl         # Alpine, all ten release apps
+make app APP=soundboard LIBC=gnu # one installable Linux/arm64 archive
+make app APP=airplay LIBC=musl   # one archive via the pinned FFmpeg builder
+```
+
+These archives land in `build/<libc>/<profile>/apps/`. `make app` accepts
+the app names in the table above and does not build the other apps. The individual
+development targets can also cross-build with a matching compiler, runtime and sysroot,
+but a Darwin cross build must not pass the target `CC` into the phony
+`capsulad-cli-host` build: it uses Darwin's external linker. Use the pinned
+builder unless the host and target toolchains are configured separately.
+`hardwaretest` is a development app and is not included in `make apps`.
+
+For AirPlay's single-app device build use the pinned recipe:
+
+```sh
+make airplay-target AIRPLAY_TARGET_ABI=linux-gnu
+make airplay-target AIRPLAY_TARGET_ABI=linux-musl
+```
+
+Its archives are under `build/apps/target/<abi>/`. The `make airplay`
+development target instead packages automatically when its **target** GOOS
+is Linux; a Darwin target only stages.
+
 `app install` accepts an archive and treats a package directory as a developer convenience, not
 a separate format. It validates the manifest, the settings-UI document and any `[native_sdk]`
 requirement, stages the package under `<data-dir>/apps`, and renames it into place. An

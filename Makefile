@@ -226,6 +226,11 @@ core:
 apps:
 	@sh tools/build-apps.sh "$(LIBC)" "$(PROFILE)"
 
+.PHONY: app
+app:
+	@test -n "$(APP)" || { echo 'usage: make app APP=<first-party app target>' >&2; exit 2; }
+	@sh tools/build-apps.sh "$(LIBC)" "$(PROFILE)" "$(APP)"
+
 installer:
 	@sh tools/build-installer.sh "$(PROFILE)"
 
