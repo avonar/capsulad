@@ -283,7 +283,7 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	dryRun := fs.Bool("dry-run", false, "print the plan without changing installed state")
 	stagingDir := fs.String("staging", "", "staging parent directory (default: the operating system temporary directory)")
 	timeout := fs.Duration("timeout", 45*time.Second, "time to wait for a healthy daemon after restart")
-	migrate := fs.Bool("migrate-capsdemo", false, "migrate a Rockchip Mini's reviewed /data/capsdemo and S99btctl.sh installation")
+	migrate := fs.Bool("migrate-capsdemo", false, "migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -345,7 +345,7 @@ Flags:
 	if *migrate {
 		if deployProfile.LegacyDataDir == "" || resolvedDataDir != "/data/capsulad" ||
 			filepath.Clean(*initScript) != defaultInitScript || *restartMode == "never" {
-			return fmt.Errorf("-migrate-capsdemo requires the Rockchip Mini stock service, /data/capsulad, and a live restart")
+			return fmt.Errorf("-migrate-capsdemo requires a supported stock service, /data/capsulad, and a live restart")
 		}
 		if err := refuseLegacyRoots("/data/local/capsulad"); err != nil {
 			return err

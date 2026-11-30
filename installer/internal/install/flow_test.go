@@ -198,7 +198,7 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 	args := cmd.Args
 	if len(args) == 3 && args[1] == "deploy" && args[2] == "-h" {
-		return device.Result{Stderr: []byte("  -migrate-capsdemo\n")}, nil
+		return device.Result{Stderr: []byte("  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n")}, nil
 	}
 	// cli -data-dir DIR subcommand...
 	i := 0
@@ -340,14 +340,19 @@ func TestStockBundleBootPair(t *testing.T) {
 
 func newFlowFixture(t *testing.T, withCLI bool, appIDs ...string) *flowFixture {
 	t.Helper()
+	return newPlatformFlowFixture(t, device.PlatformRockchipStock, withCLI, appIDs...)
+}
+
+func newPlatformFlowFixture(t *testing.T, platform device.Platform, withCLI bool, appIDs ...string) *flowFixture {
+	t.Helper()
 	root := t.TempDir()
 	bundleFiles := map[string]string{"capsulad": "daemon", "boot/S99capsulad.sh": "hook", "boot/S99sysmon.sh": "dispatcher"}
 	if withCLI {
 		bundleFiles["capsulad-cli"] = "cli-bytes"
 	}
-	makeBundle(t, filepath.Join(root, "rockchip-stock", "deploy-bundle.tar.gz"), bundleFiles)
+	makeBundle(t, filepath.Join(root, string(platform), "deploy-bundle.tar.gz"), bundleFiles)
 	for _, id := range appIDs {
-		makeBundle(t, filepath.Join(root, "rockchip-stock", "apps", id+"-0.1.0.tar.gz"), map[string]string{"manifest.toml": "id=\"" + id + "\""})
+		makeBundle(t, filepath.Join(root, string(platform), "apps", id+"-0.1.0.tar.gz"), map[string]string{"manifest.toml": "id=\"" + id + "\""})
 	}
 	m, err := release.DiscoverLocal(root)
 	if err != nil {
@@ -364,7 +369,7 @@ func newFlowFixture(t *testing.T, withCLI bool, appIDs ...string) *flowFixture {
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
 	dev := newFakeDevice(t, certPEM)
 	configDir := filepath.Join(t.TempDir(), "capsulad-installer")
-	inst, err := New(dev, release.NewLocalProvider(root, m), device.PlatformRockchipStock, configDir)
+	inst, err := New(dev, release.NewLocalProvider(root, m), platform, configDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +781,16 @@ func TestFakeFlowRefusesLegacyBeforeWrites(t *testing.T) {
 }
 
 func TestReviewedLegacyFlowUsesOldCredentialsAndCanonicalDeploy(t *testing.T) {
-	fx := newFlowFixture(t, true)
+	for _, platform := range []device.Platform{device.PlatformRockchipStock, device.PlatformFatCapsulaStock, device.PlatformAmlogicStock} {
+		t.Run(string(platform), func(t *testing.T) {
+			testReviewedLegacyFlow(t, platform)
+		})
+	}
+}
+
+func testReviewedLegacyFlow(t *testing.T, platform device.Platform) {
+	t.Helper()
+	fx := newPlatformFlowFixture(t, platform, true)
 	fx.dev.legacyRoot = true
 	fx.dev.authStatus = "admin password set: true\n"
 	ctx := context.Background()
@@ -795,6 +809,7 @@ func TestReviewedLegacyFlowUsesOldCredentialsAndCanonicalDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(fx.dev.deployScript, "-data-dir /data/capsulad deploy") ||
+		!strings.Contains(fx.dev.deployScript, "-platform "+string(platform)+" ") ||
 		!strings.Contains(fx.dev.deployScript, "-migrate-capsdemo") {
 		t.Fatalf("wrong detached deploy plan:\n%s", fx.dev.deployScript)
 	}

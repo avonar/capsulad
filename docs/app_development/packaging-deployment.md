@@ -260,12 +260,12 @@ binaries and boot files are restored and the previous stack is restarted; a back
 be restored keeps the staging tree, which is named in the error. These transaction backups are
 not durable; retain the device backup separately.
 
-The Rockchip Mini installer can migrate the recognised `/data/capsdemo`
+On supported stock firmware, the installer can migrate the recognized `/data/capsdemo`
 installation to `/data/capsulad` with its apps and persistent state intact.
 Migration restores the original Bluetooth script from the lower image; it does
 not merge two data roots. Install app archives after the core migration.
 Other legacy layouts, including `/data/local/capsulad`, still require the
-[backed-up manual recovery procedure](../../installer/README.md#upgrading-datacapsdemo-on-rockchip-mini).
+[backed-up manual recovery procedure](../../installer/README.md#upgrading-datacapsdemo-on-stock-firmware).
 
 `-dry-run` never executes bundle content. A real deployment runs `-version` on the bundle's own
 daemon file in place (raising its mode when needed) before installing it, and never executes it

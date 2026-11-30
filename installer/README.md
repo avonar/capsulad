@@ -274,10 +274,10 @@ supervisor is saved under `/data/capsulad/vendor-init/`. Run
 `/etc/init.d/S99capsulad.sh disable` to hand control back, or use `enable` to
 resume. Alpine instead uses its OpenRC service.
 
-### Upgrading `/data/capsdemo` on Rockchip Mini
+### Upgrading `/data/capsdemo` on stock firmware
 
-Use an installer and core bundle from a build that supports migration. The
-installer backs up the old data tree and boot files off-device before showing
+Use a current installer and the matching stock core bundle for your device.
+The installer backs up the old data tree and boot files off-device before showing
 the review. Confirm **Install capsulad** to move the existing tree to
 `/data/capsulad`, restore the exact stock `S99btctl.sh` from `/rom`, and install
 `S99sysmon.sh` and `S99capsulad.sh`. Existing applications, settings, credentials
@@ -291,8 +291,10 @@ or restoring the service cannot be confirmed, the deployer reports the uncertain
 state and keeps its recovery staging. Keep the off-device backup even after
 success. This is not a power-loss recovery mechanism.
 
-The migration refuses conflicting roots, disabled legacy installs, unknown
-hooks, and installs under `/data/local/capsulad`. For those, back up `/data` and
+Migration is based on the detected layout, not the board model. It requires the
+recognized legacy `S99btctl.sh` and original scripts under `/rom/etc/init.d`.
+It refuses conflicting roots, disabled legacy installs, unknown hooks, and
+installs under `/data/local/capsulad`. For those, back up `/data` and
 the original init scripts off-device, use the legacy service's `disable`
 command, and restore the exact original `S99btctl.sh` and `S99sysmon.sh` from a
 trusted backup or the lower image. Verify the stock assistant is running and

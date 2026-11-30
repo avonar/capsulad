@@ -156,6 +156,9 @@ func (i *Installer) ReviewStockLayout(ctx context.Context) error {
 }
 
 func (i *Installer) stockMigrationRequired(ctx context.Context) (bool, error) {
+	if !i.Platform.Stock() {
+		return false, nil
+	}
 	const probe = `
 if [ -e /data/local/capsulad ] || [ -L /data/local/capsulad ]; then
     exit 1
@@ -184,10 +187,7 @@ fi`
 	case "canonical":
 		return false, nil
 	case "migrate":
-		if i.Platform == device.PlatformRockchipStock {
-			return true, nil
-		}
-		return false, fmt.Errorf("legacy stock data root migration is supported only on Rockchip Mini")
+		return true, nil
 	default:
 		return false, fmt.Errorf("could not identify the stock installation layout")
 	}
@@ -495,8 +495,8 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	}
 	if i.Plan.MigrateCapsdemo {
 		res, err := i.run(ctx, device.Command{Args: []string{i.Plan.CLIPath, "deploy", "-h"}})
-		if err != nil || !strings.Contains(string(res.Stdout)+string(res.Stderr), "-migrate-capsdemo") {
-			return DeployResult{}, errors.New("the bundle's CLI does not support legacy migration; rebuild the stock core artifacts with the current checkout")
+		if err != nil || !strings.Contains(string(res.Stdout)+string(res.Stderr), "migrate a reviewed stock /data/capsdemo installation") {
+			return DeployResult{}, errors.New("the bundle's CLI does not support migration across stock platforms; rebuild the stock core artifacts with the current checkout")
 		}
 	}
 

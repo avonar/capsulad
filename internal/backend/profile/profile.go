@@ -489,6 +489,8 @@ var RK3308FatStock = Profile{
 	Deploy: Deploy{
 		InitScript:          "/etc/init.d/S99capsulad.sh",
 		BootHookName:        "S99capsulad.sh",
+		LegacyDataDir:       "/data/capsdemo",
+		StockInitDir:        "/rom/etc/init.d",
 		StagingReserveBytes: 26 << 20,
 		DataReserveBytes:    8 << 20,
 		ExtractionRatio:     2,

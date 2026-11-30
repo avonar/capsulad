@@ -624,13 +624,13 @@ The steps, in order:
 
 A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or a boot service
 is rejected as having no actionable payload. A stock boot payload requires both
-stock boot files; old bundle shapes are refused. For a reviewed Rockchip Mini
-with a legacy `/data/capsdemo` installation, the installer passes
+stock boot files; old bundle shapes are refused. On supported stock firmware
+with a reviewed legacy `/data/capsdemo` and `S99btctl.sh` layout, the installer passes
 `deploy -migrate-capsdemo` to the current device CLI. For manual deployment,
 first take an off-device backup and run the new CLI from staging, with
 `-data-dir /data/capsulad`, the canonical stock core bundle (no app archives),
-and `deploy -platform rockchip-stock -migrate-capsdemo`. The old and new roots
-are never merged. See the [installer guide](../installer/README.md#upgrading-datacapsdemo-on-rockchip-mini)
+and `deploy -platform <matching-stock-platform> -migrate-capsdemo`. The old and new roots
+are never merged. See the [installer guide](../installer/README.md#upgrading-datacapsdemo-on-stock-firmware)
 for the watchdog handover, rollback and unsupported layouts.
 
 ### CLI-free bundles

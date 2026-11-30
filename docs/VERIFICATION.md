@@ -26,6 +26,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Area | Strongest evidence | Current limit | Authoritative detail |
 |---|---|---|---|
 | Platform, sandbox, boot | Device: previous stock hook; host: canonical service, dispatcher and deploy fixtures | New stock cold boot, vendor handback and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#boot-service) |
+| Legacy stock `/data/capsdemo` migration | Host: installer review and deploy fixtures for Rockchip Mini, Fat Capsula and Amlogic stock; Fat rollback fixture | On-device watchdog handover and rollback not exercised | [Installer guide](../installer/README.md#upgrading-datacapsdemo-on-stock-firmware) |
 | CLI data directory discovery | Host CLI subprocess regression: symlinked invocation, explicit overrides, and staged-bundle fallback | ADB invocation on a speaker not exercised | [DEVELOPMENT.md](DEVELOPMENT.md#service-restart) |
 | Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |

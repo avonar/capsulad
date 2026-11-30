@@ -124,11 +124,23 @@ func TestStockFreshInstallStartsService(t *testing.T) {
 }
 
 func TestStockLegacyMigration(t *testing.T) {
-	for _, reject := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reject=%t", reject), func(t *testing.T) {
+	for _, tc := range []struct {
+		platform string
+		reject   bool
+	}{
+		{"rockchip-stock", false},
+		{"fat-capsula-stock", false},
+		{"amlogic-stock", false},
+		{"fat-capsula-stock", true},
+	} {
+		t.Run(fmt.Sprintf("%s/reject=%t", tc.platform, tc.reject), func(t *testing.T) {
 			sameFilesystemHook(t, false)
-			if _, err := selectDeployProfile("rockchip-stock"); err != nil {
+			p, err := selectDeployProfile(tc.platform)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if p.Deploy.LegacyDataDir != "/data/capsdemo" || p.Deploy.StockInitDir != "/rom/etc/init.d" {
+				t.Fatalf("incorrect stock layout for %s: %+v", tc.platform, p.Deploy)
 			}
 			base, bundle, initDir, lower, staging := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 			oldRoot, newRoot := filepath.Join(base, "capsdemo"), filepath.Join(base, "capsulad")
@@ -177,10 +189,10 @@ func TestStockLegacyMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := &deployment{bundlePath: bundle, staging: staging, platform: "rockchip-stock",
+			d := &deployment{bundlePath: bundle, staging: staging, platform: tc.platform,
 				dataDir: newRoot, socket: resolveSocket(newRoot, ""), initScript: newHook,
 				restart: "auto", timeout: time.Second, legacy: m}
-			if reject {
+			if tc.reject {
 				d.preAccept = func() error { return errors.New("health gate rejected the new service") }
 			}
 			if err := d.prepare(); err != nil {
@@ -189,7 +201,7 @@ func TestStockLegacyMigration(t *testing.T) {
 			defer d.close()
 			err = d.apply()
 			root := newRoot
-			if reject {
+			if tc.reject {
 				if err == nil || !strings.Contains(err.Error(), "previous legacy install was restored and is healthy") {
 					t.Fatalf("migration rollback: %v", err)
 				}
