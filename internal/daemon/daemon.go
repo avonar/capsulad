@@ -89,6 +89,11 @@ type Config struct {
 	DeviceModel     string
 	DeviceID        string
 	LogFile         string
+	// LogErrorsToDisk mirrors ERROR records to LogFile (default
+	// <data-dir>/capsulad.log). False opens no log file or archive at all.
+	// Either way every record stays in the in-memory ring that WatchLogs,
+	// `capsulad-cli logs` and the Web UI read.
+	LogErrorsToDisk bool
 	// LogArchiveDir receives rotated daemon logs. Empty means
 	// filepath.Join(os.TempDir(), "capsulad-logs").
 	LogArchiveDir  string
@@ -131,24 +136,40 @@ type Config struct {
 	DiscoveryServices discovery.ServiceManager
 }
 
+// logOptions keeps only errors on flash: routine records live in the ring.
+func logOptions(cfg Config, clock *ids.Clock) logbus.Options {
+	opts := logbus.Options{Clock: clock, MaxEntries: 6000}
+	if !cfg.LogErrorsToDisk {
+		return opts
+	}
+	opts.Path = cfg.LogFile
+	if opts.Path == "" {
+		opts.Path = filepath.Join(cfg.DataDir, "capsulad.log")
+	}
+	opts.ArchiveDir = cfg.LogArchiveDir
+	opts.FileMinLevel = logbus.Error
+	return opts
+}
+
 func DefaultConfig() Config {
 	base := ".capsulad"
 	run := filepath.Join(base, "run")
 	sim := profile.Simulator
 	return Config{
-		Profile:        &sim,
-		Platform:       "simulator",
-		DataDir:        base,
-		RunDir:         run,
-		SocketPath:     filepath.Join(run, "hal.sock"),
-		WebUIAddr:      "127.0.0.1:8443",
-		AppsDir:        filepath.Join(base, "apps"),
-		AssetsDir:      filepath.Join(base, "assets"),
-		SandboxMode:    "auto",
-		SandboxUIDBase: 20000,
-		MemLimitMB:     sim.Memory.HeapLimitMB,
-		Watchdog:       "auto",
-		DeviceModel:    sim.Model.ModelFallback,
+		Profile:         &sim,
+		Platform:        "simulator",
+		DataDir:         base,
+		RunDir:          run,
+		SocketPath:      filepath.Join(run, "hal.sock"),
+		WebUIAddr:       "127.0.0.1:8443",
+		AppsDir:         filepath.Join(base, "apps"),
+		AssetsDir:       filepath.Join(base, "assets"),
+		SandboxMode:     "auto",
+		SandboxUIDBase:  20000,
+		MemLimitMB:      sim.Memory.HeapLimitMB,
+		Watchdog:        "auto",
+		DeviceModel:     sim.Model.ModelFallback,
+		LogErrorsToDisk: true,
 	}
 }
 
@@ -457,16 +478,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		cancel()
 		return nil, fmt.Errorf("set %s mode: %w", cfg.AssetsDir, err)
 	}
-	logPath := cfg.LogFile
-	if logPath == "" {
-		logPath = filepath.Join(cfg.DataDir, "capsulad.log")
-	}
-	logs, err := logbus.Open(logbus.Options{
-		Clock:      clock,
-		MaxEntries: 6000,
-		Path:       logPath,
-		ArchiveDir: cfg.LogArchiveDir,
-	})
+	logs, err := logbus.Open(logOptions(cfg, clock))
 	if err != nil {
 		cancel()
 		return nil, err

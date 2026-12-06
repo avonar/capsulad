@@ -1,11 +1,15 @@
 // Package logbus holds the daemon's bounded structured log ring and fan-out.
 //
 // Apps never write framework files directly; supervisor stdout/stderr and the
-// structured Log RPC both land here. Records are bounded in memory and
-// optionally mirrored to a file owned by the daemon. The mirror is bounded on
-// disk too: the active file stays under 500 KiB on /data and rotated copies
-// move to a 2 MiB archive under /tmp, because the RK3308 keeps only 78.5 MiB
-// on /data and an unbounded log file has already blocked a binary deployment.
+// framework's own records both land here. Every record is kept in the bounded
+// in-memory ring and delivered to subscribers (the WatchLogs RPC, the CLI and
+// the Web UI). Records at or above Options.FileMinLevel are also mirrored to a
+// file owned by the daemon; the daemon mirrors only errors by default so
+// routine records do not wear the flash, and it can disable the file. The
+// mirror is bounded on disk too: the active file stays under 500 KiB on /data
+// and rotated copies move to a 2 MiB archive under /tmp, because the RK3308
+// keeps only 78.5 MiB on /data and an unbounded log file has already blocked a
+// binary deployment.
 package logbus
 
 import (
@@ -85,6 +89,10 @@ type Options struct {
 	MaxEntries int
 	// Path is the active log file. Empty disables file mirroring and archives.
 	Path string
+	// FileMinLevel is the lowest level mirrored to Path; the zero value
+	// (Debug) mirrors every record. The ring and subscribers always receive
+	// every record.
+	FileMinLevel Level
 	// ArchiveDir receives rotated files. Empty means
 	// filepath.Join(os.TempDir(), "capsulad-logs").
 	ArchiveDir string
@@ -103,6 +111,7 @@ type Bus struct {
 	nextID int
 	clock  *ids.Clock
 	out    *logFile
+	outMin Level
 }
 
 // New creates a bus with the default rotation layout. It is shorthand for
@@ -127,7 +136,7 @@ func Open(opts Options) (*Bus, error) {
 	if archiveMax <= 0 {
 		archiveMax = DefaultArchiveMaxBytes
 	}
-	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock}
+	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel}
 	if opts.Path == "" {
 		return b, nil
 	}
@@ -483,7 +492,7 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.appendLocked(e)
-	if b.out != nil {
+	if b.out != nil && level >= b.outMin {
 		writeEntry(b.out, now, e)
 	}
 	b.publishLocked(e)
@@ -492,7 +501,9 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	}
 	if err := b.out.takeRotateError(); err != nil {
 		// Rotation failures are surfaced once in the ring so the Log RPC and
-		// the file both show why archives stopped; appending continues.
+		// the file both show why archives stopped; appending continues. The
+		// warning describes the file itself, so it is written there whatever
+		// FileMinLevel is: it is rare and explains an oversized file.
 		w := Entry{
 			TimeNS:    b.clock.NowNS(),
 			Component: "logbus",

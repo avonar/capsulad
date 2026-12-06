@@ -201,6 +201,9 @@ Observed on the rev 4 hardware; these are integrated device outcomes, not host o
 - A sampled idle state reported 72 % CPU idle, daemon RSS 77 MiB, assistant 8.9 MiB and 17.8 MiB
   free on `/data`. The daemon log is capped at 500 KiB with older logs rotating to
   `/tmp/capsulad-logs` up to 2 MiB; wakeword recording and training refuse below 2 MiB free.
+  Since then the daemon writes only `ERROR` records to that file by default
+  (`-log-errors-to-disk`; `false` writes no file) and keeps the full log in memory; that change is
+  verified by host unit tests only, not yet observed on the device.
 
 ## Verified only on the simulator or host
 

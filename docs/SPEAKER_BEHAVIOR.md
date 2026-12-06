@@ -861,13 +861,14 @@ Animated trace on the Rockchip service:
 
 ```sh
 CAPSULAD_OUTPUT_TRACE=1 /etc/init.d/S99btctl.sh restart
-tail -f /data/capsdemo/capsulad.log
+capsulad-cli -data-dir /data/capsdemo logs -n 100000 -timeout 10m
 /etc/init.d/S99btctl.sh restart   # end high-rate tracing
 ```
 
 A direct daemon launch uses `-output-trace`. Animation samples are limited to four successful writes
-per second per resource; ownership/brightness transitions are recorded separately. The active
-daemon log is capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total.
+per second per resource; ownership/brightness transitions are recorded separately. Trace records
+stay in the daemon's in-memory log, which `capsulad-cli logs` follows; the on-disk
+`capsulad.log` keeps only `ERROR` records.
 Traces contain output/control metadata, not microphone PCM.
 
 A released ring with no baseline must be followed by a successful all-zero ring write. A countdown
