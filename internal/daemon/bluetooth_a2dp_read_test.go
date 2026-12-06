@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -18,15 +19,26 @@ import (
 type releaseCountingSink struct {
 	*bluetooth.Memory
 	releases atomic.Int32
+	mu       sync.Mutex
+	released []*bluetooth.A2DPTransport
 }
 
 func (f *releaseCountingSink) RegisterA2DPSink(context.Context) error { return nil }
 func (f *releaseCountingSink) AcquireA2DP(context.Context) (*bluetooth.A2DPTransport, error) {
 	return nil, bluetooth.ErrNoTransport
 }
-func (f *releaseCountingSink) ReleaseA2DP(context.Context) error {
+func (f *releaseCountingSink) ReleaseA2DP(_ context.Context, t *bluetooth.A2DPTransport) error {
 	f.releases.Add(1)
+	f.mu.Lock()
+	f.released = append(f.released, t)
+	f.mu.Unlock()
 	return nil
+}
+
+func (f *releaseCountingSink) releasedHandles() []*bluetooth.A2DPTransport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*bluetooth.A2DPTransport(nil), f.released...)
 }
 
 // transportPair stands in for the BlueZ media transport: a datagram socket
@@ -140,10 +152,9 @@ func TestA2DPReaderParksOnPollerAndStopsPromptly(t *testing.T) {
 	}
 }
 
-// TestA2DPReaderClosedByOwnerDoesNotStop pins the acquire path that discards a
-// stream from an older generation: it closes the file, then stops the stream
-// without releasing, because the transport now belongs to a newer stream. The
-// reader woken by that close must not stop (and release) on its own.
+// TestA2DPReaderClosedByOwnerDoesNotStop: a close by a stop path wakes the
+// reader, which leaves the teardown to that path instead of stopping (and
+// releasing) on its own; the owner's stop then releases exactly once.
 func TestA2DPReaderClosedByOwnerDoesNotStop(t *testing.T) {
 	file, _ := transportPair(t, syscall.SOCK_DGRAM, true)
 	s, sink, exited := newA2DPReadTestStream(t, file)
@@ -159,9 +170,9 @@ func TestA2DPReaderClosedByOwnerDoesNotStop(t *testing.T) {
 	if got := sink.releases.Load(); got != 0 {
 		t.Fatalf("releases = %d after an owner close, want 0", got)
 	}
-	s.stopWithoutRelease()
-	if got := sink.releases.Load(); got != 0 {
-		t.Fatalf("releases = %d after stopWithoutRelease, want 0", got)
+	s.stop()
+	if got := sink.releases.Load(); got != 1 {
+		t.Fatalf("releases = %d after the owner's stop, want 1", got)
 	}
 }
 
@@ -225,21 +236,30 @@ func TestA2DPReaderRecoversDecodePathPanic(t *testing.T) {
 	}
 }
 
-// TestA2DPReaderSelfStopOfSupersededStreamKeepsTransport: a stream whose
-// generation is no longer current stops itself on a transport error without
-// releasing, because the transport BlueZ hands out belongs to the newer
-// generation.
+// TestA2DPReaderSelfStopOfSupersededStreamKeepsTransport: a superseded stream
+// that stops itself on a transport error releases only its own handle, once,
+// and leaves the newer stream installed. The sink ignores a handle that no
+// longer owns its object, so this cannot end the newer stream's ownership.
 func TestA2DPReaderSelfStopOfSupersededStreamKeepsTransport(t *testing.T) {
 	file, peer := transportPair(t, syscall.SOCK_STREAM, true)
 	s, sink, exited := newA2DPReadTestStream(t, file)
+	newer := &a2dpStream{d: s.d, address: s.address, transport: &bluetooth.A2DPTransport{Path: "/newer"}, done: make(chan struct{})}
 	s.d.btStreamMu.Lock()
-	s.d.btStreamGen++ // a newer connection took over
+	s.d.btStreamGen++ // a newer stream took over
+	s.d.btStream = newer
 	s.d.btStreamMu.Unlock()
 	_ = syscall.Shutdown(peer, syscall.SHUT_WR)
 	waitClosed(t, exited, "reader exit after EOF")
 	waitClosed(t, s.done, "stream stop after EOF")
-	if got := sink.releases.Load(); got != 0 {
-		t.Fatalf("superseded stream released the transport %d time(s)", got)
+	released := sink.releasedHandles()
+	if len(released) != 1 || released[0] != s.transport {
+		t.Fatalf("superseded stream released %v, want exactly its own handle", released)
+	}
+	s.d.btStreamMu.Lock()
+	installed := s.d.btStream
+	s.d.btStreamMu.Unlock()
+	if installed != newer || newer.stopped() {
+		t.Fatal("the superseded stream's stop touched the newer stream")
 	}
 }
 
@@ -254,6 +274,23 @@ func TestA2DPReaderUnpolledFallback(t *testing.T) {
 	sendPacket(t, peer, notSBC)
 	waitReceipt(t, s)
 
-	s.stopWithoutRelease()
+	s.stop()
 	waitClosed(t, exited, "reader exit after stop")
+}
+
+// TestA2DPPlayAfterStopOpensNoMixerStream: the reader can still be decoding a
+// packet it read just before a stop. That PCM must not reopen a mixer stream,
+// which no stop path would ever close (this daemon has no audio manager, so an
+// attempt to open one fails the test outright).
+func TestA2DPPlayAfterStopOpensNoMixerStream(t *testing.T) {
+	file, _ := transportPair(t, syscall.SOCK_DGRAM, true)
+	s, _, exited := newA2DPReadTestStream(t, file)
+	s.stop()
+	waitClosed(t, exited, "reader exit after stop")
+	s.play(make([]byte, 512), 44100, 2)
+	s.playbackMu.Lock()
+	defer s.playbackMu.Unlock()
+	if s.playback != nil {
+		t.Fatal("a stopped stream opened a mixer stream")
+	}
 }

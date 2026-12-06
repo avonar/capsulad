@@ -372,6 +372,7 @@ type Daemon struct {
 	btStream         *a2dpStream
 	btStreamGen      uint64
 	btStreamStart    bool
+	btStreamAgain    *btAcquireRequest
 
 	touchActivation string
 	touchAssistant  string

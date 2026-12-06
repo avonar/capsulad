@@ -569,7 +569,10 @@ of `Command`: explicit `PLAY`, `PAUSE`, `NEXT` and `PREVIOUS` are applied as sen
 `observed_playing` answers the different question "is audio actually playing". It follows the
 resolved direction only when that direction is backed by this sink's packet receipts, the observed
 transport state, or `MediaPlayer1.Status`; for a backend that publishes only its exact state it
-follows `playing`. It is false when the only evidence is command memory (the daemon sent a command
+follows `playing`. Packet receipts are evidence only while the transport this sink acquired is
+still present and `active`: after the source suspends its stream, or resumes it on a new transport
+object, the published status decides until the new transport is acquired and its packets arrive,
+so a resumed source is reported as playing again rather than as paused by a transport it left. It is false when the only evidence is command memory (the daemon sent a command
 the source has not acted on) and whenever `present` is false. In particular, a stale cached
 `playing=true` after this daemon paused the source is not observed playback.
 A Now Playing surface uses this field: the Web UI overview and the MCP overview snapshot list the

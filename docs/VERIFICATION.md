@@ -285,10 +285,25 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   8-subband path on the same kind of vectors. No source has been observed choosing 4 subbands on the
   device. The A2DP reader
   is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
-  transport EOF still stops the stream, an owner's close of a superseded transport does not release
-  the newer one, a superseded stream's self-stop does not release either, a decode-path panic
-  becomes one log line and a normal stop, and an unpolled descriptor falls back to a reusable 10 ms
-  timer. Readiness wake-ups on the real L2CAP transport are not yet observed on the device.
+  transport EOF still stops the stream, an owner's close does not make the reader stop on its own,
+  a superseded stream's self-stop releases only its own transport handle and leaves the newer stream
+  installed, PCM decoded after a stop opens no new mixer stream, a decode-path panic becomes one log
+  line and a normal stop, and an unpolled descriptor falls back to a reusable 10 ms timer. Readiness
+  wake-ups on the real L2CAP transport are not yet observed on the device.
+- A2DP pause/resume is covered at host level against a fake BlueZ transport model (one owner per
+  transport object, Acquire refused while owned, a suspend that drops the owner without hanging up
+  the socket, a reconfiguration that replaces the object path), with a running simulator daemon:
+  a suspend ends the stream (queued audio drains, the handle is released once, the descriptor is
+  closed and its reader ends); a start on a new transport path, or on the same path, is acquired
+  and decoded SBC reaches the simulator output again with fresh receipt evidence; a suspend the
+  watcher never saw is converged from the following pending transport; a stale pending event for
+  the transport still owned keeps the stream; two pause/resume cycles leave exactly one stream,
+  one reader and no unreleased handle; and a shutdown during a transport swap releases both
+  handles. The manager publishes the transition to "no usable transport" as well as to a new one,
+  and packet receipts count as playback evidence only while the owned transport is present and
+  `active`, so a replaced or suspended transport falls back to `MediaPlayer1.Status`. How the
+  stock BlueZ on the device numbers transports across a source's suspend/start (same object or a
+  new one) and whether a suspended transport's descriptor ever reports hangup are not observed.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
@@ -521,7 +536,10 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
    the adapter and whether a peer that abandoned A2DP recovers on the same link after the one
    profile request; confirm PA-module removal timing around an active source; and record real
    AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
-   connection cue once on the unit at an audible level.
+   connection cue once on the unit at an audible level. Pause a playing source from the Web UI,
+   resume it from the source, and confirm the resumed transport is acquired (the daemon logs the
+   suspended transport being released and the new stream starting), playback continues past the
+   source's suspend timeout, the Web UI card returns, and no transport is released twice.
 6. **mDNS on the device.** Save a label, confirm `.local` resolution, restart Avahi through the
    device init system and confirm re-adoption; verify a real write-time collision keeps the prior
    name with a visible error, an invalid label is rejected, and a Settings GET plus restart produces

@@ -593,9 +593,11 @@ func (d *Daemon) watchBluetooth() {
 				if !d.bluetoothNative() {
 					continue
 				}
-				d.forgetBluetoothGain()
-				d.applyBluetoothGain(d.user.Get().Values.MasterVolume)
-				d.startBluetoothStream(ev.DeviceAddress)
+				if ev.TransportPath != "" {
+					d.forgetBluetoothGain()
+					d.applyBluetoothGain(d.user.Get().Values.MasterVolume)
+				}
+				d.onBluetoothTransport(ev.DeviceAddress, ev.TransportPath, ev.TransportState)
 			case bluetooth.EventMedia:
 				if ev.Media.Present {
 					if !d.bluetoothNative() {
@@ -948,6 +950,13 @@ func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
 	// guarded against a second start, so a burst of markers starts audio once.
 	if media.Present {
 		if d.bluetoothNative() {
+			// A coalesced transport event is converged from the manager's
+			// newest observation: a suspend ends the stream, a replacement or
+			// restarted transport is acquired.
+			if reporter, ok := d.bt.(bluetooth.A2DPTransportReporter); ok {
+				path, state := reporter.UsableA2DPTransport()
+				d.onBluetoothTransport(media.DeviceAddress, path, state)
+			}
 			if media.Playing {
 				d.startBluetoothStream(media.DeviceAddress)
 			}

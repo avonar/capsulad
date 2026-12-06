@@ -301,7 +301,11 @@ func a2dpEndpointProps() map[string]dbus.Variant {
 }
 
 // AcquireA2DP finds the transport belonging to our endpoint and acquires it.
+// BlueZ refuses an object that already has an owner (NotAuthorized), which is
+// reported as ErrNoTransport: the caller's installed stream still owns it.
 func (b *BlueZ) AcquireA2DP(ctx context.Context) (*A2DPTransport, error) {
+	b.ownershipMu.Lock()
+	defer b.ownershipMu.Unlock()
 	b.endpointMu.Lock()
 	endpointPath := b.endpointPath
 	endpoint := b.endpoint
@@ -341,30 +345,55 @@ func (b *BlueZ) AcquireA2DP(ctx context.Context) (*A2DPTransport, error) {
 	if file == nil {
 		return nil, fmt.Errorf("acquire A2DP transport: cannot wrap fd %d", fd)
 	}
+	t := &A2DPTransport{File: file, Path: string(path), ReadMTU: readMTU, Config: bytesProp(props, "Configuration")}
 	b.endpointMu.Lock()
+	// A new handle for the same object supersedes the old one: BlueZ only
+	// granted it because the earlier owner was dropped (a suspend).
+	if b.owners == nil {
+		b.owners = map[dbus.ObjectPath]*A2DPTransport{}
+	}
+	b.owners[path] = t
 	b.transport = path
 	b.endpointMu.Unlock()
-	return &A2DPTransport{File: file, ReadMTU: readMTU, Config: bytesProp(props, "Configuration")}, nil
+	return t, nil
 }
 
-// ReleaseA2DP releases the owned transport. The caller should close the fd
-// first; Release is a BlueZ bookkeeping call and a missing transport is not an
-// error.
-func (b *BlueZ) ReleaseA2DP(ctx context.Context) error {
-	b.endpointMu.Lock()
-	path := b.transport
-	b.transport = ""
-	b.endpointMu.Unlock()
-	if path == "" {
+// ReleaseA2DP gives back the ownership t acquired. It is a no-op for a handle
+// that no longer owns its object (released already, or superseded by a later
+// Acquire of the same object), so a late release can never end a newer
+// stream. The caller should close the fd first; Release is a BlueZ bookkeeping
+// call, and a transport BlueZ already took back (a suspend drops the owner) or
+// removed is not an error.
+func (b *BlueZ) ReleaseA2DP(ctx context.Context, t *A2DPTransport) error {
+	if t == nil || t.Path == "" {
 		return nil
 	}
+	path := dbus.ObjectPath(t.Path)
+	b.ownershipMu.Lock()
+	defer b.ownershipMu.Unlock()
+	b.endpointMu.Lock()
+	if b.owners[path] != t {
+		b.endpointMu.Unlock()
+		return nil
+	}
+	delete(b.owners, path)
+	if b.transport == path {
+		b.transport = ""
+		for other := range b.owners {
+			b.transport = other
+			break
+		}
+	}
+	b.endpointMu.Unlock()
 	err := b.conn.Object(bluezService, path).CallWithContext(ctx,
 		"org.bluez.MediaTransport1.Release", 0).Err
 	if err == nil {
 		return nil
 	}
 	var dbusErr dbus.Error
-	if errors.As(err, &dbusErr) && strings.Contains(dbusErr.Name, "NotAcquired") {
+	if errors.As(err, &dbusErr) && (strings.Contains(dbusErr.Name, "NotAcquired") ||
+		strings.Contains(dbusErr.Name, "NotAuthorized") || strings.Contains(dbusErr.Name, "UnknownObject") ||
+		strings.Contains(dbusErr.Name, "UnknownMethod")) {
 		return nil
 	}
 	return fmt.Errorf("release A2DP transport: %w", err)
@@ -428,6 +457,7 @@ func (b *BlueZ) unregisterA2DP() {
 	b.armedGen = 0
 	b.endpointGen++
 	b.transport = ""
+	b.owners = nil
 	b.endpointMu.Unlock()
 	if path == "" {
 		return
