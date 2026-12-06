@@ -371,6 +371,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
   sends the current state, each change within 100 ms, nothing while nothing changes (including a
   recompute of another resource), and converges on the latest revision after a blocked send.
+- The Fat channel ring (host, fake sysfs tree, `-race`) keeps its 36 descriptors open, writes
+  only channels whose value changed with `pwrite` at offset 0, leaves a value changed behind its
+  back until its 1 s resync rewrites every channel, and after an injected write error, `Close` or
+  a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
+  reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
+  attributes and the resulting syscall rate are not observed on a unit.
 
 ## Environmental limits and unavailable paths
 
