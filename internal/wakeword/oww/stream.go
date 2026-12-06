@@ -18,6 +18,11 @@ type streamStage struct {
 	pos   int         // output positions in one embedding window
 	c, w  int         // output channels and frequency bins
 	buf   []float32
+
+	// fused is set when post is exactly leaky-relu then clamp (every activated
+	// layer of the bundled model): one branch-free pass, see act.go.
+	fused        bool
+	alpha, floor float32
 }
 
 // streamNet is the sliding-window embedding network. It owns one reusable
@@ -83,6 +88,10 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 		}
 		n.stages = append(n.stages, st)
 	}
+	for i := range n.stages {
+		st := &n.stages[i]
+		st.alpha, st.floor, st.fused = fusesLeakyClamp(st.post)
+	}
 	if rf != WindowFrames {
 		return nil, fmt.Errorf("oww: receptive field %d does not cover the %d-frame window", rf, WindowFrames)
 	}
@@ -144,11 +153,19 @@ func (n *streamNet) compute(i, from, to int) {
 		switch l.op {
 		case "conv":
 			l.convPosition(dst, src, n.scratch, inW, st.w, p*st.ratio-l.pt)
-			for _, post := range st.post {
-				post.applyElementwise(dst[:st.c*st.w])
+			if !st.fused {
+				for _, post := range st.post {
+					post.applyElementwise(dst[:st.c*st.w])
+				}
 			}
 		case "maxpool":
 			l.poolPosition(dst, src, inW, st.w, p*st.ratio, st.c)
 		}
+	}
+	// Positions in [from, to) are contiguous and no position of this stage
+	// reads another, so the activation runs once over the whole run.
+	if st.fused {
+		size := st.c * st.w
+		leakyClamp(st.buf[from*size:to*size], st.alpha, st.floor)
 	}
 }
