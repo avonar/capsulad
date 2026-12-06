@@ -248,6 +248,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   app's ceiling survives extra streams, its fifth stream is `RESOURCE_EXHAUSTED`, the limiter holds
   the bus below 0.95 FS, the sink pin runs against a scripted `pactl`, and an architecture test
   rejects `WritePCM(` outside `mixLoop`.
+- Settings write-behind (host, controlled clock, `-race`): a 40-step volume ramp is accepted at
+  every step and written twice (one mid-ramp window, one final); an unchanged level writes nothing
+  but still advances the revision; Close flushes; a failed deferred write is retried and
+  converges; a synchronous commit carries the pending volume and a superseded timer cannot write;
+  a reopen without Close loses only the pending volume; readers and volume steps proceed while a
+  test-injected write is blocked on a barrier; `UserStore.View` makes 0 allocations. The UBIFS
+  fsync cost and a physical key ramp's write count are not measured on the unit.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
   assertion with one profile request per connection, the two-minute request window, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
@@ -495,6 +502,12 @@ device, acoustic or optical gate.
     refused, and that the framework bridge still cannot reach install, settings, pairing or other
     administrator methods. Host regressions cover the bus binding and bridge decisions; no
     device inter-app call is recorded.
+22. **Settings write-behind on flash.** On the unit, hold a volume key through a full sweep and
+    count `settings.json` replacements (e.g. `inotifywait -m` on the data directory, or the file's
+    inode/mtime sampled at 10 Hz): expect about one per second plus a final one, the file's
+    `master_volume` equal to the last level, and no output-loop or watchdog-beat stall while it
+    writes. Time one synchronous commit (file + directory fsync) on UBIFS/ext4, then `restart`
+    through the boot service right after a ramp and confirm the level survived.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 

@@ -685,15 +685,15 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.input = input.NewManager(ctx, clock, logs, touchCaps(d.dev.Touch()), d.touchState, input.Handlers{
 		VolumeUp:               func() bool { return d.adjustVolume(5) },
 		VolumeDown:             func() bool { return d.adjustVolume(-5) },
-		VolumeLevel:            func() float64 { return d.user.Get().Values.MasterVolume },
+		VolumeLevel:            func() float64 { return d.user.View().Values.MasterVolume },
 		VolumeRestore:          d.restoreVolumeAfterFullSwipe,
-		MicToggle:              func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
+		MicToggle:              func() { d.setMuted(!d.user.View().Values.MicrophoneMuted) },
 		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,
 		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
 		Activation:             func(origin string) { d.wake.Trigger(origin, "") },
 		Release:                d.sendTouchRelease,
-		HoldToTalk:             func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
+		HoldToTalk:             func() bool { return d.user.View().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:           d.dismissFrameworkAlerts,
 		DismissAssistant:       func() bool { return d.dismissAssistantTurn() },
 		PrimaryActive:          d.clockPrimaryActive,
@@ -1159,6 +1159,14 @@ func (d *Daemon) shutdown() {
 		d.resetBluetoothRoutes()
 		if d.bt != nil {
 			_ = d.bt.Close()
+		}
+		// Every volume source (input, Bluetooth, gRPC) is closed: write the
+		// pending master volume before the process exits and a restart, the
+		// deploy path or a migration reads settings.json.
+		if d.user != nil {
+			if err := d.user.Close(); err != nil {
+				d.logs.Warnf("settings", "", "could not write pending settings at shutdown: %v", err)
+			}
 		}
 		if d.wd != nil {
 			// disarm is a barrier and Wait covers an open or release that was
