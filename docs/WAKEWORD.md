@@ -54,7 +54,11 @@ error rather than reinterpreted.
   repacked once at load into an `[oc block][ic][tap][8]` layout (not duplicated); ARM64 uses NEON
   assembly with independent accumulator chains, other architectures a portable implementation.
   Both keep the original per-output accumulation order, so embeddings are bit-identical to the
-  earlier frequency-vectorised kernels.
+  earlier frequency-vectorised kernels. The leaky-relu and clamp that follow every activated
+  convolution run as one fused pass over each stage's new positions; on ARM64 it is NEON compares
+  and bit selects with no data-dependent branch. It matches the two-pass reference bit for bit for
+  all 2^32 float32 inputs (including ±0, denormals, ±Inf and NaN payloads; the exhaustive check runs
+  with `OWW_EXHAUSTIVE=1`).
 - **Head.** One 96-dimensional embedding every 80 ms, beginning after 12,512 samples. Sixteen
   embeddings form a keyword context: shared 96→24 ReLU projection, flattened 384→24 ReLU layer,
   sigmoid output. Training and runtime run the same Go forward pass. Version-3 JSON records
