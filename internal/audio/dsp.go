@@ -387,6 +387,8 @@ type noiseSuppressor struct {
 	tracking     bool
 	roomEvidence int
 	roomRunSum   float64
+	// pitch is the periodicity scratch state; see periodicity.
+	pitch periodicity
 }
 
 const (
@@ -428,6 +430,7 @@ func (n *noiseSuppressor) reset() {
 	n.tracking = false
 	n.roomEvidence = 0
 	n.roomRunSum = 0
+	n.pitch.hint = 0
 }
 
 func (n *noiseSuppressor) process(re, im *[captureDSPFrame]float64, frame *[captureDSPFrame]float64) {
@@ -469,7 +472,7 @@ func (n *noiseSuppressor) process(re, im *[captureDSPFrame]float64, frame *[capt
 			n.primeTonal++
 		}
 		n.primeFlat[n.primed] = flat
-		n.primePitch[n.primed] = framePeriodicity(frame)
+		n.primePitch[n.primed] = n.pitch.value(frame)
 		n.primed++
 		if n.primed == n.primeLimit {
 			sort.Float64s(n.primeFlat[:])
@@ -499,14 +502,18 @@ func (n *noiseSuppressor) process(re, im *[captureDSPFrame]float64, frame *[capt
 	// An unconfirmed start (tonal, or a modulated word/fricative onset) is
 	// preserved. Confirm room only after a minimal run near the learned
 	// lower-energy reference; a single speech minimum or fricative burst must
-	// not establish the floor. Periodicity is evaluated only on candidate quiet
-	// frames, so an indefinitely deferred start does not pay it every hop.
+	// not establish the floor. Periodicity is evaluated only when energy and
+	// flatness already look room-like (a pure tone stops at the flatness test).
+	// A deferred start on steady hum or voiced sound does reach it every hop;
+	// that case stops at the remembered period lag after one lag instead of
+	// scanning all 121, and a full scan uses the shared energy sums. Both give
+	// the same decision as the direct form.
 	if !n.tracking {
 		// Keep the lower-energy reference moving down while deferred.
 		if sum < n.energyFloor {
 			n.energyFloor += (sum - n.energyFloor) * 0.25
 		}
-		roomLike := sum > 0 && flat > noiseStartFlat && framePeriodicity(frame) < noiseStartPeriodicity
+		roomLike := sum > 0 && flat > noiseStartFlat && !n.pitch.atLeast(frame, noiseStartPeriodicity)
 		if roomLike {
 			n.roomEvidence++
 			n.roomRunSum += sum
@@ -585,36 +592,232 @@ func (n *noiseSuppressor) process(re, im *[captureDSPFrame]float64, frame *[capt
 	}
 }
 
-// framePeriodicity returns the strongest normalized autocorrelation for lags
-// corresponding to 100-400 Hz. It is called during the 24 priming hops and,
-// while a start is deferred, during room verification. In the deferred path the
-// energy/flatness tests short-circuit before this call, so a sustained tone
-// (low flatness) does not pay it; a confirmed stream does not call it at all.
-func framePeriodicity(frame *[captureDSPFrame]float64) float64 {
+const (
+	periodicityMinLag = 40  // 400 Hz at 16 kHz
+	periodicityMaxLag = 160 // 100 Hz
+	// periodicityMargin is the relative band around a decision in which the
+	// cheap energy estimate is not trusted and the lag is recomputed exactly.
+	// The estimate and the exact sum differ only by rounding of at most 256
+	// positive terms (relative error below 1e-13), so the band is generous.
+	periodicityMargin = 1e-9
+	// periodicityTinyDen guards the error bound: below it the product of the
+	// two energies may have lost precision to underflow, so the lag is
+	// recomputed exactly.
+	periodicityTinyDen = 1e-200
+)
+
+// periodicity evaluates the strongest normalized autocorrelation of a frame
+// for lags corresponding to 100-400 Hz:
+//
+//	r(lag) = sum a[i]a[i+lag] / sqrt(sum a[i]^2 * sum a[i+lag]^2), i+lag < N
+//
+// It returns exactly what the direct triple-accumulator form returns, bit for
+// bit, at a third of the cost or less. The cross term is accumulated per lag
+// in the original order. The leading-window energy sum a[0..N-lag) is a prefix
+// sum, which is the same sequence of additions as the direct loop, so it is
+// exact. The trailing-window energy a[lag..N) cannot share additions in the
+// original order; a suffix sum estimates it to within rounding, and only a lag
+// whose estimated r lies within periodicityMargin of the value that decides
+// the result is recomputed exactly. The scratch arrays are fixed-size state of
+// the suppressor, so the call allocates nothing.
+type periodicity struct {
+	prefix [captureDSPFrame + 1]float64
+	suffix [captureDSPFrame + 1]float64
+	approx [periodicityMaxLag + 1]float64
+	num    [periodicityMaxLag + 1]float64
+	// hint is the lag that last proved a frame periodic. A steady hum, tone or
+	// voiced sound keeps its period across hops, so testing it first lets
+	// atLeast stop after one lag. It changes only evaluation order, never
+	// the result.
+	hint int
+}
+
+// prepare computes the energy prefix/suffix sums and reports whether the frame
+// has enough energy to be evaluated at all (the direct form returns 0 below
+// 1e-12 total energy).
+func (q *periodicity) prepare(frame *[captureDSPFrame]float64) bool {
 	var energy float64
 	for _, v := range frame {
 		energy += v * v
 	}
 	if energy <= 1e-12 {
+		return false
+	}
+	q.prefix[0] = 0
+	for i, v := range frame {
+		q.prefix[i+1] = q.prefix[i] + v*v
+	}
+	q.suffix[captureDSPFrame] = 0
+	for i := captureDSPFrame - 1; i >= 0; i-- {
+		v := frame[i]
+		q.suffix[i] = q.suffix[i+1] + v*v
+	}
+	return true
+}
+
+// cross is sum a[i]a[i+lag] in the direct form's order.
+func cross(frame *[captureDSPFrame]float64, lag int) float64 {
+	var num float64
+	a := frame[:captureDSPFrame-lag]
+	b := frame[lag:]
+	for i, v := range a {
+		num += v * b[i]
+	}
+	return num
+}
+
+// cross4 computes cross for lags lag..lag+3 in one pass. Each accumulator
+// still adds its own terms in increasing i, so every result is bit-identical
+// to cross; the four independent dependency chains are what make it faster,
+// because one serial multiply-add chain is latency-bound on any core.
+func cross4(frame *[captureDSPFrame]float64, lag int, out *[4]float64) {
+	var n0, n1, n2, n3 float64
+	common := captureDSPFrame - lag - 3
+	a := frame[:common]
+	b0 := frame[lag : lag+common]
+	b1 := frame[lag+1 : lag+1+common]
+	b2 := frame[lag+2 : lag+2+common]
+	b3 := frame[lag+3 : lag+3+common]
+	for i, v := range a {
+		n0 += v * b0[i]
+		n1 += v * b1[i]
+		n2 += v * b2[i]
+		n3 += v * b3[i]
+	}
+	// Tails: lag has three more terms than lag+3, lag+1 two, lag+2 one.
+	for i := common; i < captureDSPFrame-lag; i++ {
+		n0 += frame[i] * frame[i+lag]
+	}
+	for i := common; i < captureDSPFrame-lag-1; i++ {
+		n1 += frame[i] * frame[i+lag+1]
+	}
+	for i := common; i < captureDSPFrame-lag-2; i++ {
+		n2 += frame[i] * frame[i+lag+2]
+	}
+	out[0], out[1], out[2], out[3] = n0, n1, n2, n3
+}
+
+// fillCross computes the cross terms for every lag into q.num.
+func (q *periodicity) fillCross(frame *[captureDSPFrame]float64, from, to int) {
+	lag := from
+	var block [4]float64
+	for ; lag+3 <= to; lag += 4 {
+		cross4(frame, lag, &block)
+		copy(q.num[lag:lag+4], block[:])
+	}
+	for ; lag <= to; lag++ {
+		q.num[lag] = cross(frame, lag)
+	}
+}
+
+// exact computes r(lag) with the direct form's arithmetic from the exact cross
+// term in q.num and the exact prefix energy, summing only the trailing energy
+// in its original order. ok is false where the direct form skips the lag
+// (zero denominator).
+func (q *periodicity) exact(frame *[captureDSPFrame]float64, lag int) (r float64, ok bool) {
+	var eb float64
+	for _, v := range frame[lag:] {
+		eb += v * v
+	}
+	den := math.Sqrt(q.prefix[captureDSPFrame-lag] * eb)
+	if den > 0 {
+		return q.num[lag] / den, true
+	}
+	return 0, false
+}
+
+// estimate returns r(lag) from the exact cross term and leading energy and the
+// estimated trailing energy. certain is false when the estimate is not safe to
+// compare (tiny denominator); the caller then uses exact.
+func (q *periodicity) estimate(lag int) (r float64, certain bool) {
+	den := math.Sqrt(q.prefix[captureDSPFrame-lag] * q.suffix[lag])
+	if den <= periodicityTinyDen {
+		return 0, false
+	}
+	return q.num[lag] / den, true
+}
+
+// value is the strongest correlation, identical to the direct form.
+func (q *periodicity) value(frame *[captureDSPFrame]float64) float64 {
+	if !q.prepare(frame) {
 		return 0
 	}
-	best := 0.0
-	for lag := 40; lag <= 160; lag++ {
-		var num, ea, eb float64
-		for i := 0; i+lag < captureDSPFrame; i++ {
-			a, b := frame[i], frame[i+lag]
-			num += a * b
-			ea += a * a
-			eb += b * b
+	q.fillCross(frame, periodicityMinLag, periodicityMaxLag)
+	maxApprox := 0.0
+	for lag := periodicityMinLag; lag <= periodicityMaxLag; lag++ {
+		r, certain := q.estimate(lag)
+		if !certain {
+			r = math.Inf(1) // force an exact evaluation below
+		} else if r > maxApprox {
+			maxApprox = r
 		}
-		den := math.Sqrt(ea * eb)
-		if den > 0 {
-			if r := num / den; r > best {
-				best = r
-			}
+		q.approx[lag] = r
+	}
+	// Any lag whose estimate is within the margin of the largest estimate may
+	// be the exact maximum; recompute those exactly. Lags whose estimate is
+	// not positive cannot raise best above its zero start.
+	cut := maxApprox * (1 - 2*periodicityMargin)
+	best := 0.0
+	for lag := periodicityMinLag; lag <= periodicityMaxLag; lag++ {
+		r := q.approx[lag]
+		if r <= 0 || r < cut {
+			continue
+		}
+		if exact, ok := q.exact(frame, lag); ok && exact > best {
+			best = exact
 		}
 	}
 	return best
+}
+
+// atLeast reports value(frame) >= threshold for a positive threshold without
+// computing the maximum: it stops at the first lag that certainly reaches the
+// threshold, testing first the lag that did so last time.
+func (q *periodicity) atLeast(frame *[captureDSPFrame]float64, threshold float64) bool {
+	if !q.prepare(frame) {
+		return 0 >= threshold
+	}
+	if h := q.hint; h >= periodicityMinLag && h <= periodicityMaxLag {
+		q.num[h] = cross(frame, h)
+		if q.reaches(frame, h, threshold) {
+			return true
+		}
+	}
+	for from := periodicityMinLag; from <= periodicityMaxLag; from += 4 {
+		to := min(from+3, periodicityMaxLag)
+		q.fillCross(frame, from, to)
+		for lag := from; lag <= to; lag++ {
+			if lag != q.hint && q.reaches(frame, lag, threshold) {
+				q.hint = lag
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reaches decides r(lag) >= threshold from q.num[lag], recomputing exactly
+// only inside the margin.
+func (q *periodicity) reaches(frame *[captureDSPFrame]float64, lag int, threshold float64) bool {
+	r, certain := q.estimate(lag)
+	if certain {
+		if q.num[lag] <= 0 || r < threshold*(1-periodicityMargin) {
+			return false
+		}
+		if r >= threshold*(1+periodicityMargin) {
+			return true
+		}
+	}
+	exact, ok := q.exact(frame, lag)
+	return ok && exact >= threshold
+}
+
+// framePeriodicity returns the strongest normalized autocorrelation for lags
+// corresponding to 100-400 Hz. It is the allocation-free convenience form of
+// periodicity.value for callers without suppressor state.
+func framePeriodicity(frame *[captureDSPFrame]float64) float64 {
+	var q periodicity
+	return q.value(frame)
 }
 
 // --- 256-point radix-2 FFT -------------------------------------------------
