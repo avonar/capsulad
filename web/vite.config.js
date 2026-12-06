@@ -4,7 +4,9 @@ import VueI18nPlugin from '@intlify/unplugin-vue-i18n/vite'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-// The SPA is packaged into the daemon binary by `go:embed dist`. Built assets
+// The SPA is packaged into the daemon binary by `go:embed`, as the gzip copy
+// internal/webui/distgz that `go generate ./internal/webui` derives from this
+// output (`make web` runs both). Built assets
 // are content-hashed; index.html is served no-cache so a daemon upgrade is
 // picked up on the next navigation.
 

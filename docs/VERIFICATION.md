@@ -364,6 +364,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon
   discarding (and repeating) a verification that overlapped a package swap. No `PROVENANCE=1`
   daemon has run on a unit, and no shipped boot script passes `-trusted-root`.
+- The compressed embedded Web UI bundle is host-verified against the previous `http.FileServer`
+  handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
+  identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
+  against a unit running this build has not been checked.
 
 ## Environmental limits and unavailable paths
 
