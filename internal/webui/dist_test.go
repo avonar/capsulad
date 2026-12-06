@@ -4,16 +4,22 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"strings"
 	"testing"
 )
 
+// sourceDist is the checked-in Vite bundle (dist/). The daemon embeds the
+// compressed copy in distgz/; TestEmbeddedDistMatchesSource proves the two
+// are byte-identical once decoded, so these checks hold for what ships.
+var sourceDist = os.DirFS(".")
+
 // The SPA ships a generated subset of Material Symbols Rounded. Guard the
 // embedded tree against reintroducing a full family (the bundle previously
 // carried rounded, outlined and sharp, 13 MB total) or a stale CSS/hash pair.
 func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
-	fonts, err := fs.Glob(distFS, "dist/assets/*.woff2")
+	fonts, err := fs.Glob(sourceDist, "dist/assets/*.woff2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +29,7 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 	if !strings.Contains(fonts[0], "material-symbols-rounded-subset") {
 		t.Fatalf("unexpected icon font %q", fonts[0])
 	}
-	info, err := fs.Stat(distFS, fonts[0])
+	info, err := fs.Stat(sourceDist, fonts[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +37,7 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 		t.Fatalf("icon subset is %d bytes, want at most 64 KiB", info.Size())
 	}
 
-	styles, err := fs.Glob(distFS, "dist/assets/index-*.css")
+	styles, err := fs.Glob(sourceDist, "dist/assets/index-*.css")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +46,7 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 	}
 	referenced := false
 	for _, style := range styles {
-		css, err := fs.ReadFile(distFS, style)
+		css, err := fs.ReadFile(sourceDist, style)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,11 +59,11 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 		t.Fatalf("no stylesheet references the emitted font %s", path.Base(fonts[0]))
 	}
 
-	err = fs.WalkDir(distFS, "dist", func(name string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(sourceDist, "dist", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
-		data, err := fs.ReadFile(distFS, name)
+		data, err := fs.ReadFile(sourceDist, name)
 		if err != nil {
 			return err
 		}
@@ -76,14 +82,14 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 // asset, but a released binary only carries the embedded tree, so the served
 // dist must contain the licence and a notice naming the font.
 func TestEmbeddedDistServesFontLicense(t *testing.T) {
-	license, err := fs.ReadFile(distFS, "dist/LICENSE-material-symbols.txt")
+	license, err := fs.ReadFile(sourceDist, "dist/LICENSE-material-symbols.txt")
 	if err != nil {
 		t.Fatalf("embedded dist has no font licence: %v", err)
 	}
 	if !strings.Contains(string(license), "Apache License") || !strings.Contains(string(license), "Version 2.0") {
 		t.Fatal("LICENSE-material-symbols.txt is not the Apache-2.0 text")
 	}
-	notice, err := fs.ReadFile(distFS, "dist/THIRD-PARTY.md")
+	notice, err := fs.ReadFile(sourceDist, "dist/THIRD-PARTY.md")
 	if err != nil {
 		t.Fatalf("embedded dist has no third-party notice: %v", err)
 	}
@@ -109,7 +115,7 @@ func TestEmbeddedDistServesFontLicense(t *testing.T) {
 // MIT notices, not just a package-name banner.
 func TestEmbeddedDistServesFrameworkLicenses(t *testing.T) {
 	for _, name := range []string{"LICENSE-tailwindcss.txt", "LICENSE-daisyui.txt"} {
-		text, err := fs.ReadFile(distFS, "dist/"+name)
+		text, err := fs.ReadFile(sourceDist, "dist/"+name)
 		if err != nil {
 			t.Fatalf("embedded dist has no %s: %v", name, err)
 		}
@@ -125,7 +131,7 @@ func TestEmbeddedDistServesFrameworkLicenses(t *testing.T) {
 			t.Fatalf("GET /%s = %d, served copy differs", name, recorder.Code)
 		}
 	}
-	notice, err := fs.ReadFile(distFS, "dist/THIRD-PARTY.md")
+	notice, err := fs.ReadFile(sourceDist, "dist/THIRD-PARTY.md")
 	if err != nil {
 		t.Fatal(err)
 	}

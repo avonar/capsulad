@@ -14,7 +14,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -47,12 +46,6 @@ import (
 	"capsulad/internal/websecurity"
 	"capsulad/internal/wifi"
 )
-
-// distFS is the independently built Vue SPA (web/). It contains only static
-// assets; all data arrives over /ws or the small session API.
-//
-//go:embed all:dist
-var distFS embed.FS
 
 const mediaService = "capsulad.contracts.media.v1.MediaPlayerService"
 
@@ -140,7 +133,7 @@ type authContextKey struct{}
 type csrfContextKey struct{}
 
 func New(addr string, tlsCfg *tls.Config, conn *grpc.ClientConn, logs *logbus.Bus, platform string, auth *websecurity.Store, disc discovery.Manager, changes *uichanges.Hub) (*Server, error) {
-	if _, err := fs.Stat(distFS, "dist/index.html"); err != nil {
+	if _, err := fs.Stat(distFS, distRoot+"/index.html.gz"); err != nil {
 		return nil, fmt.Errorf("webui: missing embedded SPA build: %w", err)
 	}
 	return &Server{
@@ -650,44 +643,7 @@ func (s *Server) serveCertificate(w http.ResponseWriter, filename string) {
 	_, _ = w.Write(pem)
 }
 
-// --- static SPA ------------------------------------------------------------
-
-func (s *Server) static() http.Handler {
-	sub, err := fs.Sub(distFS, "dist")
-	if err != nil {
-		panic("webui: embedded SPA: " + err.Error())
-	}
-	files := http.FileServer(http.FS(sub))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path == "" {
-			path = "index.html"
-		}
-		if info, err := fs.Stat(sub, path); err == nil && !info.IsDir() {
-			if strings.HasPrefix(path, "assets/") {
-				// Vite fingerprints asset names; they never change.
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else {
-				w.Header().Set("Cache-Control", "no-cache")
-			}
-			files.ServeHTTP(w, r)
-			return
-		}
-		// Unknown paths are SPA routes: serve the shell so a deep link works.
-		index, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
-			http.Error(w, "SPA unavailable", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(index)
-	})
-}
+// --- static SPA: see static.go ---
 
 // --- shared helpers --------------------------------------------------------
 

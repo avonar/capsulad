@@ -401,6 +401,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- The compressed embedded Web UI bundle is host-verified against the previous `http.FileServer`
+  handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
+  identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
+  against a unit running this build has not been checked.
 
 ## Environmental limits and unavailable paths
 

@@ -179,7 +179,7 @@ readelf --version-info build/lib/libcapsulad.so.1.0.0 | grep -o 'GLIBC_[0-9.]*' 
 ## Web UI
 
 ```sh
-make web        # npm ci && npm run build into internal/webui/dist
+make web        # npm ci && npm run build into internal/webui/dist, then go generate ./internal/webui
 make capsulad   # re-embed the new assets
 ```
 
@@ -198,8 +198,18 @@ the `capsulad` (light) and `capsulad-dark` themes are byte-for-byte the same tok
 outputs; add a class used by a settings document to the config's safelist when the checked-in
 build must keep emitting it.
 
-The checked-in `internal/webui/dist` is embedded with `go:embed`, so an ordinary Go build
-needs no Node toolchain. For frontend work, run Vite against a live simulator daemon; Vite
+The checked-in `internal/webui/dist` is the reviewable bundle; the daemon embeds its
+compressed copy `internal/webui/distgz` (also checked in), so an ordinary Go build needs no Node
+toolchain. `go generate ./internal/webui` (the last step of `make web`) derives `distgz` with
+Go alone: each file gzip-compressed at the best level with an empty header, or copied unchanged
+when gzip saves less than 10% (the icon font). The output is deterministic for a Go release, and
+`TestEmbeddedDistMatchesSource` fails when `distgz` does not decode to exactly `dist`, so a
+rebuilt bundle that was not regenerated is caught by `make test`. The 1,255,369-byte bundle
+embeds as 421,065 bytes. The daemon sends a stored-gzip file as-is with `Content-Encoding: gzip`
+and `Vary: Accept-Encoding` when the request accepts gzip, and decodes it while streaming for a
+client that does not; status, `Content-Type`, `Cache-Control`, the `/index.html` redirect, the
+SPA fallback and the security headers are unchanged. A `Range` request applies to the encoded
+bytes when gzip is accepted and to the decoded bytes otherwise. For frontend work, run Vite against a live simulator daemon; Vite
 serves sources and proxies `/api`, `/healthz` and `/ws` to the daemon's real HTTPS surface.
 Every user-visible string lives in `web/src/locales/en-GB.json` (the source catalogue) and
 `ru-RU.json`; add a locale by importing its catalogue, adding it to the `MESSAGES` map in

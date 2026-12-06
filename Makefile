@@ -383,8 +383,11 @@ endif
 # embedded by internal/webui and internal/appui, so run this before rebuilding
 # capsulad when their sources change. Both outputs are checked in, so ordinary
 # Go builds do not need Node.
+# The daemon embeds internal/webui/distgz, the gzip copy of the reviewable
+# dist/ bundle; regenerating it needs only Go (see internal/webui/gendist).
 web:
 	cd web && npm ci && npm run build
+	GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) $(GO) generate ./internal/webui
 
 # The Go SDK is its own module; it exposes the thin binding over libcapsulad.
 # It uses cgo, so a cross build also needs a matching C toolchain.
