@@ -3,6 +3,7 @@ package audio
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 
 	"capsulad/internal/backend"
 )
@@ -13,6 +14,12 @@ import (
 // straight from the stream's byte queue into a buffer whose capacity is fixed
 // when the stream opens. Nothing on the per-tick path allocates.
 //
+// Rates other than the mixer's go through a polyphase windowed-sinc kernel
+// (see polyphaseKernel); the same rate is a passthrough. The kernel is
+// centred on the output position, so the timeline has no delay; it reads
+// half frames ahead, which finish supplies as zero padding at end of input so
+// a half-closed stream produces every output frame exactly once.
+//
 // The input timeline is exact rational arithmetic: output frame k sits at
 // input position k*in/out, kept as an integer frame index plus a numerator
 // over den = out/gcd(in, out), so no drift accumulates and no per-sample
@@ -20,7 +27,7 @@ import (
 type resampler struct {
 	in   backend.AudioFormat
 	same bool
-	// half is the interpolation lookahead in frames; the kernel reads frames
+	// half is the kernel lookahead in frames; the kernel reads frames
 	// cur-(half-1) .. cur+half around the current position.
 	half int
 
@@ -31,6 +38,10 @@ type resampler struct {
 	den int
 	// The input advance per output frame is stepInt + stepFrac/den.
 	stepInt, stepFrac int
+
+	// kernel is the shared polyphase table; phaseMul maps q to its phase.
+	kernel   *polyphaseKernel
+	phaseMul uint64
 
 	// eof marks a half-closed stream: zero padding stands in for the missing
 	// lookahead, and outputs are produced only for positions before end.
@@ -54,7 +65,11 @@ func newResampler(in, out backend.AudioFormat, maxOut int) *resampler {
 		num := in.RateHz / g
 		r.den = out.RateHz / g
 		r.stepInt, r.stepFrac = num/r.den, num%r.den
-		r.half = 1
+		r.kernel = kernelFor(in.RateHz, out.RateHz)
+		r.half = r.kernel.taps / 2
+		// phase = q*phases/den, as a multiply and shift: exact when the
+		// table has one phase per timeline position (den <= maxPhases).
+		r.phaseMul = (uint64(r.kernel.phases) << 32) / uint64(r.den)
 		// History, a skipped frame left over from the previous pull's last
 		// step, the advance over one pull, lookahead, and the eof padding.
 		capFrames = (r.half - 1) + r.stepInt + 1 + maxOut*num/r.den + 3 + 2*r.half
@@ -147,15 +162,28 @@ func (r *resampler) pull(dst []float32) {
 		r.n -= k
 		return
 	}
+	taps := r.kernel.taps
 	i := 0
 	for ; i < nOut; i++ {
 		if r.cur+r.half >= r.n || (r.eof && r.cur >= r.end) {
 			break
 		}
-		frac := float64(r.q) / float64(r.den)
-		a := r.buf[r.cur*2:]
-		dst[i*2] = float32(float64(a[0])*(1-frac) + float64(a[2])*frac)
-		dst[i*2+1] = float32(float64(a[1])*(1-frac) + float64(a[3])*frac)
+		phase := int((uint64(r.q) * r.phaseMul) >> 32)
+		coef := r.kernel.coef[phase*taps : phase*taps+taps]
+		a := r.buf[(r.cur-r.half+1)*2 : (r.cur+r.half+1)*2]
+		// Two partial sums per channel halve the serial multiply-add chain;
+		// the order is fixed, so output stays deterministic. taps is even.
+		var l0, l1, r0, r1 float32
+		for k := 0; k+1 < len(coef); k += 2 {
+			c0, c1 := coef[k], coef[k+1]
+			x := a[2*k : 2*k+4 : 2*k+4]
+			l0 += c0 * x[0]
+			r0 += c0 * x[1]
+			l1 += c1 * x[2]
+			r1 += c1 * x[3]
+		}
+		dst[i*2] = l0 + l1
+		dst[i*2+1] = r0 + r1
 		r.q += r.stepFrac
 		r.cur += r.stepInt
 		if r.q >= r.den {
@@ -172,6 +200,126 @@ func (r *resampler) pull(dst []float32) {
 		r.cur -= drop
 		r.end -= drop
 	}
+}
+
+// Polyphase windowed-sinc kernel. Every non-48 kHz source (44.1 kHz A2DP,
+// most radio, AirPlay) passes through it, so it replaces the linear
+// interpolation whose images and high-frequency droop were audible. The
+// parameters are fixed: they define the playback sound, not a tuning knob.
+const (
+	// resampleTaps is the kernel length when upsampling; downsampling widens
+	// it in proportion to the ratio (up to resampleMaxTaps) so the transition
+	// band stays the same fraction of the output band.
+	resampleTaps    = 16
+	resampleMaxTaps = 64
+	// resampleCutoff is the -6 dB point as a fraction of the lower Nyquist
+	// rate, and resampleBeta the Kaiser window shape; see the measured
+	// comparison in resample_quality_test.go.
+	resampleCutoff = 0.90
+	resampleBeta   = 7.0
+	// resampleMaxPhases bounds the table. A ratio whose timeline needs more
+	// positions (an unusual rate such as 44101 Hz) uses the nearest-lower of
+	// this many phases, a timing error below 1/1024 frame.
+	resampleMaxPhases = 1024
+	// resampleCacheSize bounds the shared tables; streams at other rate pairs
+	// get a private table.
+	resampleCacheSize = 8
+)
+
+// polyphaseKernel holds phases x taps float32 coefficients, one contiguous
+// row per fractional position, each row normalized to unity DC gain.
+type polyphaseKernel struct {
+	taps, phases int
+	coef         []float32
+}
+
+var kernelCache struct {
+	sync.Mutex
+	tables map[[2]int]*polyphaseKernel
+}
+
+// kernelFor returns the read-only table for one rate pair, shared between
+// streams so a cue does not rebuild it on every open.
+func kernelFor(in, out int) *polyphaseKernel {
+	key := [2]int{in, out}
+	kernelCache.Lock()
+	k := kernelCache.tables[key]
+	kernelCache.Unlock()
+	if k != nil {
+		return k
+	}
+	k = buildKernel(in, out, resampleTaps, resampleCutoff, resampleBeta)
+	kernelCache.Lock()
+	defer kernelCache.Unlock()
+	if kernelCache.tables == nil {
+		kernelCache.tables = map[[2]int]*polyphaseKernel{}
+	}
+	if existing := kernelCache.tables[key]; existing != nil {
+		return existing
+	}
+	if len(kernelCache.tables) < resampleCacheSize {
+		kernelCache.tables[key] = k
+	}
+	return k
+}
+
+func buildKernel(in, out, baseTaps int, cutoff, beta float64) *polyphaseKernel {
+	ratio := float64(in) / float64(out)
+	taps := baseTaps
+	fc := cutoff * 0.5 // cycles per input sample
+	if ratio > 1 {
+		taps = int(math.Ceil(float64(baseTaps)*ratio/2)) * 2
+		fc /= ratio
+	}
+	taps = min(taps, resampleMaxTaps)
+	phases := out / gcd(in, out)
+	phases = min(phases, resampleMaxPhases)
+	k := &polyphaseKernel{taps: taps, phases: phases, coef: make([]float32, phases*taps)}
+	half := taps / 2
+	i0beta := besselI0(beta)
+	row := make([]float64, taps)
+	for p := range phases {
+		frac := float64(p) / float64(phases)
+		var sum float64
+		for j := range taps {
+			// Distance from the output position to input frame cur-(half-1)+j.
+			x := float64(j-(half-1)) - frac
+			v := 2 * fc * sinc(2*fc*x)
+			t := x / float64(half)
+			if t <= -1 || t >= 1 {
+				v = 0
+			} else {
+				v *= besselI0(beta*math.Sqrt(1-t*t)) / i0beta
+			}
+			row[j] = v
+			sum += v
+		}
+		for j := range taps {
+			k.coef[p*taps+j] = float32(row[j] / sum)
+		}
+	}
+	return k
+}
+
+func sinc(x float64) float64 {
+	if x == 0 {
+		return 1
+	}
+	return math.Sin(math.Pi*x) / (math.Pi * x)
+}
+
+// besselI0 is the zeroth-order modified Bessel function of the first kind,
+// by its power series (converges quickly for the window's arguments).
+func besselI0(x float64) float64 {
+	sum, term := 1.0, 1.0
+	for k := 1; k < 64; k++ {
+		term *= (x / (2 * float64(k))) * (x / (2 * float64(k)))
+		sum += term
+		if term < sum*1e-17 {
+			break
+		}
+	}
+	return sum
 }
 
 // decodeInto converts whole interleaved input frames to float32 stereo in

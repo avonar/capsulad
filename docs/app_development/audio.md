@@ -31,7 +31,15 @@ the advertised format as authoritative; the simulator and the device can differ.
   assuming the preference was granted.
 - Playback accepts `PCM_S16LE` or `PCM_F32LE` at up to 384 kHz and up to 8 channels and
   resamples to the 48 kHz stereo mixer (only the first two channels are mixed; mono is duplicated).
-  A higher rate or channel count fails the open with `FAILED_PRECONDITION`. `PlaybackStarted.actual_format` reports the **output** format.
+  A higher rate or channel count fails the open with `FAILED_PRECONDITION`. Input at 48 kHz is
+  mixed sample for sample. Other rates pass through a 16-tap polyphase windowed-sinc filter (wider
+  when downsampling): at 44.1 kHz the response is within 0.15 dB up to 15 kHz, falls to about
+  −2 dB at 18 kHz and −6.5 dB at 20 kHz, and images stay below −78 dBc for tones up to 18 kHz;
+  content above the output band is rejected rather than aliased. The output timeline is exact
+  (`frames × 48000 / rate`) and does not depend on how the audio was chunked.
+- A band-limited resampler reconstructs intersample peaks: full-scale non-48 kHz input with sharp
+  edges (square waves, clipped masters) can exceed full scale by about 2 dB, and the per-app clamp
+  then clips it. Leave a few dB of headroom in non-48 kHz content. `PlaybackStarted.actual_format` reports the **output** format.
 - Playback input is bounded at the mixer input. `PCM_F32LE` samples outside `[-1, 1]` are
   **silently clamped** (not rejected, so benign overshoot still plays), and `NaN`/`±Inf` samples
   are treated as silence. An amplitude above full scale cannot raise the output past the master

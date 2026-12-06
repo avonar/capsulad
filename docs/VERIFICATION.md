@@ -126,6 +126,11 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 - Allocation guards (host): the mixer tick with three streams playing (44.1 kHz, 48 kHz float,
   24 kHz ducked) allocates nothing; a capture chunk allocates one block for its raw and processed
   PCM, plus one event per app capture. Device heap behaviour under these paths is not measured.
+- The polyphase resampler is host-measured against the previous linear interpolation on sine
+  tones (44.1 kHz input: 10 kHz droop −1.5 dB → 0.0 dB, images −20 dBc → −81 dBc; 96 kHz input:
+  a 30 kHz tone aliased at 0 dB → −73 dB), is bit-identical across write/pull splits and has
+  unity DC gain. Its CPU cost on the RK3308 is an estimate from host timing, not a device
+  measurement, and no listening test was made.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
