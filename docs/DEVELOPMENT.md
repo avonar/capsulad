@@ -121,7 +121,7 @@ passes into the container) builds the daemon with `-tags=provenance`; any other 
 or `1` is rejected. The default build leaves out sigstore-go and its Rekor, TUF, OpenAPI,
 in-toto and logging dependencies (`go list -deps ./cmd/capsulad` lists none of them): a
 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` release-flag daemon (`-trimpath -ldflags '-s -w'`)
-measured 23,724,216 bytes without the verifier and 30,867,640 bytes with it. `capsulad-cli`
+measured 22,872,248 bytes without the verifier and 30,015,672 bytes with it. `capsulad-cli`
 never links the verifier. Without it, `GetBinaryProvenance` reports declared evidence as
 `PROVENANCE_UNVERIFIED` with a detail naming the build (see
 [app_development/security.md](app_development/security.md#provenance-and-trust)), and a daemon
