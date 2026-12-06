@@ -284,6 +284,25 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   its exact bytes. Linux-only parts (`PR_SET_PDEATHSIG`, per-thread nice/`SCHED_BATCH`,
   `oom_score_adj`, `/proc/self/exe`) are cross-compiled, not executed; daemon/child memory and
   training time on the RK3308 are open (see [WAKEWORD.md](WAKEWORD.md#training-process)).
+- The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
+  mode, block count, subband count, allocation method and rate at valid bitpools including the
+  edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
+  result. Over-budget bitpools (the former infinite loop, including misaligned cuts of the capture)
+  fail promptly, and the bit allocation terminates even with validation bypassed. A2DP payload
+  reassembly is covered with synthetic streams only (2, 3, 5 and 7 fragments, a lost middle
+  fragment, a duplicated start, an interleaved whole-frame packet, truncated and overlong
+  fragments, sequence wrap): reassembled frames decode bit-identically to the unfragmented stream
+  and a damaged frame is dropped without changing its neighbours. No source has yet been observed
+  fragmenting on the device. Four-subband decoding is compared with FFmpeg's decoder on FFmpeg-encoded
+  vectors (joint, stereo, mono; 4/8/12/16 blocks; 16/32/44.1/48 kHz) and on synthetic frames (SNR,
+  dual channel, bitpool 2): max 4 LSB and RMS 1.08 LSB, against max 6 LSB and RMS 1.60 LSB for the
+  8-subband path on the same kind of vectors. No source has been observed choosing 4 subbands on the
+  device. The A2DP reader
+  is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
+  transport EOF still stops the stream, an owner's close of a superseded transport does not release
+  the newer one, a superseded stream's self-stop does not release either, a decode-path panic
+  becomes one log line and a normal stop, and an unpolled descriptor falls back to a reusable 10 ms
+  timer. Readiness wake-ups on the real L2CAP transport are not yet observed on the device.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).

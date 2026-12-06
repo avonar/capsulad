@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -275,7 +276,7 @@ func (d *Daemon) startBluetoothStream(address string) {
 			_ = transport.File.Close()
 			return
 		}
-		stream := &a2dpStream{d: d, address: address, transport: transport}
+		stream := &a2dpStream{d: d, address: address, transport: transport, gen: gen}
 		if err := stream.start(); err != nil {
 			transport.File.Close()
 			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -299,8 +300,25 @@ func (d *Daemon) startBluetoothStream(address string) {
 			return
 		}
 		if d.btStream != nil {
+			// Unreachable while the generation is unchanged: a start only
+			// begins with no stream installed and btStreamStart set, which
+			// keeps every other start out, and only the goroutine holding
+			// this generation installs one. (BlueZ also refuses a second
+			// Acquire of an owned transport.) Should it ever happen, the
+			// installed stream owns the transport: discard this one
+			// without releasing it.
+			d.btStreamStart = false
 			d.btStreamMu.Unlock()
-			stream.stop()
+			stream.stopWithoutRelease()
+			return
+		}
+		if stream.stopped() {
+			// The reader already ended the stream (transport failure or a
+			// decoder panic on the first packets) and released what it
+			// owned. Installing it would leave a dead stream in the slot
+			// and block every later start until a disconnect.
+			d.btStreamStart = false
+			d.btStreamMu.Unlock()
 			return
 		}
 		d.btStream = stream
@@ -352,6 +370,10 @@ type a2dpStream struct {
 	address   string
 	transport *bluetooth.A2DPTransport
 	decoder   *sbc.Decoder
+	// assembler turns media payloads into whole frames, reassembling
+	// fragmented ones; like the decoder it belongs to this stream, so a new
+	// stream or configuration starts with no partial frame.
+	assembler sbc.A2DPAssembler
 	done      chan struct{}
 
 	// lastPacketNS is the monotonic receipt time of the newest transport read.
@@ -365,6 +387,14 @@ type a2dpStream struct {
 
 	playbackMu sync.Mutex
 	playback   *audio.Playback
+
+	// gen is the stream generation that acquired this transport.
+	gen uint64
+
+	// Reader-goroutine state: malformed-input accounting for rate-limited
+	// reporting.
+	decodeErrors   int
+	decodeErrLogNS uint64
 
 	stopOnce sync.Once
 }
@@ -414,13 +444,85 @@ func (d *Daemon) bluetoothReceivingAudio(address string) bool {
 func (s *a2dpStream) start() error {
 	s.done = make(chan struct{})
 	s.decoder = sbc.NewDecoder()
+	// The A2DP configuration's octets 2 and 3 are the bitpool range the
+	// source agreed to send; frames outside it are malformed.
+	if c := s.transport.Config; len(c) == 4 {
+		if err := s.decoder.SetBitpoolRange(int(c[2]), int(c[3])); err != nil {
+			s.d.logs.Warnf("bluetooth", "", "A2DP configuration %x: %v; only the SBC limits apply", c, err)
+		}
+	}
 	go s.readTransport()
 	return nil
 }
 
+// stopped reports whether the stream has been stopped by any path.
+func (s *a2dpStream) stopped() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// stopSelf ends the stream from its own reader: a transport failure, a
+// mixer refusal or a decoder panic. It releases the transport only while
+// this stream's generation is still current. A newer generation means the
+// stream was superseded and BlueZ's transport is no longer this stream's to
+// release; its owner stops it without releasing.
+func (s *a2dpStream) stopSelf() {
+	s.stopWithRelease(s.d.bluetoothGen(s.gen))
+}
+
+// a2dpDecodeLogInterval bounds how often malformed-packet reports are logged
+// per stream. Errors are counted, not lost: each report carries the count
+// since the previous one.
+const a2dpDecodeLogInterval = 10 * time.Second
+
+// noteDecodeError counts a malformed packet or frame and logs at most once
+// per a2dpDecodeLogInterval, using the monotonic clock.
+func (s *a2dpStream) noteDecodeError(err error) {
+	s.decodeErrors++
+	now := s.d.clock.NowNS()
+	if s.decodeErrLogNS != 0 && now-s.decodeErrLogNS < uint64(a2dpDecodeLogInterval) {
+		return
+	}
+	s.d.logs.Warnf("bluetooth", "", "A2DP from %s: %d malformed SBC packet(s) dropped; latest: %v", s.address, s.decodeErrors, err)
+	s.decodeErrors = 0
+	s.decodeErrLogNS = now
+}
+
+// a2dpUnpolledRetry is how long the reader waits before retrying a transport
+// that reported EAGAIN. That only happens when the descriptor could not be
+// registered with the runtime poller; a pollable transport parks inside Read
+// until a packet is ready, so this is a fallback, not the normal cadence.
+const a2dpUnpolledRetry = 10 * time.Millisecond
+
+// readTransport moves packets from the acquired transport to the decoder and
+// the mixer. AcquireA2DP hands over a non-blocking, poller-registered file, so
+// Read parks on the runtime poller between packets and wakes on data, error,
+// or Close. Every stop path closes the file, which ends this goroutine
+// promptly; a read failure stops the stream itself.
+//
+// A panic while decoding or handing PCM to the mixer is a bug, but one
+// source's packet must not take the daemon down: it is logged once and the
+// stream stops through the normal path, which closes the transport, ends the
+// mixer stream and releases ownership.
 func (s *a2dpStream) readTransport() {
+	defer func() {
+		if r := recover(); r != nil {
+			s.d.logs.Errorf("bluetooth", "", "A2DP stream for %s failed: %v; stopping it", s.address, r)
+			s.stopSelf()
+		}
+	}()
 	buf := make([]byte, 4096)
 	logged := false
+	var retry *time.Timer
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	for {
 		n, err := s.transport.File.Read(buf)
 		if n > 0 {
@@ -431,32 +533,56 @@ func (s *a2dpStream) readTransport() {
 			s.d.logs.Infof("bluetooth", "", "A2DP first transport packet: %d bytes head=%x", n, buf[:min(n, 16)])
 		}
 		if err != nil {
+			if errors.Is(err, os.ErrClosed) {
+				// The owner closed the transport: stopWithRelease, or the
+				// acquire path discarding a stream that lost its generation
+				// (which then stops it without releasing the newer
+				// transport). The closer owns the teardown; stopping here
+				// could release a transport this stream no longer owns.
+				return
+			}
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				// Unpolled descriptor: wait on one reusable timer.
+				if retry == nil {
+					retry = time.NewTimer(a2dpUnpolledRetry)
+				} else {
+					retry.Reset(a2dpUnpolledRetry)
+				}
 				select {
 				case <-s.done:
 					return
-				case <-time.After(10 * time.Millisecond):
+				case <-retry.C:
 				}
 				continue
 			}
 			s.d.logs.Warnf("bluetooth", "", "A2DP transport read for %s: %v", s.address, err)
-			s.stop()
+			s.stopSelf()
 			return
 		}
-		data, _ := bluetooth.A2DPSBCPayloadFrames(buf[:n])
-		if len(data) == 0 && n > 4 && buf[0] == 0x9c {
-			// Raw SBC frames: no RTP/A2DP headers.
-			data = buf[:n]
-		}
-		if len(data) == 0 {
+		var frames []byte
+		var perr error
+		if seq, payload, ok := bluetooth.A2DPMediaPayload(buf[:n]); ok {
+			frames, perr = s.assembler.Push(seq, payload)
+		} else if n > 4 && buf[0] == 0x9c {
+			// Not parseable as RTP but starting with an SBC sync word:
+			// bare frames, accepted only as whole frames from the first
+			// octet. The tail is dropped, never searched for a frame.
+			frames, perr = s.assembler.Raw(buf[:n])
+		} else {
 			continue
 		}
-		pcm, rate, channels, derr := s.decoder.Decode(data)
+		if perr != nil {
+			s.noteDecodeError(perr)
+		}
+		if len(frames) == 0 {
+			continue
+		}
+		pcm, rate, channels, derr := s.decoder.DecodeFrames(frames)
 		if len(pcm) > 0 {
 			s.play(pcm, rate, channels)
 		}
 		if derr != nil {
-			s.d.logs.Debugf("bluetooth", "", "SBC decode: %v", derr)
+			s.noteDecodeError(derr)
 		}
 	}
 }
@@ -471,7 +597,7 @@ func (s *a2dpStream) play(pcm []byte, rate, channels int) {
 		return
 	}
 	if err := p.Write(pcm); err != nil {
-		s.stop()
+		s.stopSelf()
 	}
 }
 
