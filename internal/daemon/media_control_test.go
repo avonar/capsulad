@@ -117,7 +117,7 @@ func TestBluetoothReceivingAudioUsesCurrentStreamReceipts(t *testing.T) {
 
 	// A stop clears the evidence even if the object is still referenced.
 	stream.notePacket()
-	stream.stopWithRelease(false)
+	stream.stop()
 	if d.bluetoothReceivingAudio("") {
 		t.Fatal("stopped stream still reported receiving audio")
 	}

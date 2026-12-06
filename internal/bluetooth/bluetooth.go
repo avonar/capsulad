@@ -87,9 +87,12 @@ func ValidateAdapterName(name string) (string, error) {
 
 // A2DPTransport is an acquired A2DP media transport. The caller owns File and
 // must close it to release the stream; Config is the negotiated SBC media
-// configuration.
+// configuration. Path is the MediaTransport1 object the handle was acquired
+// from: a source that closes or reconfigures its stream gets a new object, so
+// the path tells the owner whether a usable transport is still the one it reads.
 type A2DPTransport struct {
 	File    *os.File
+	Path    string
 	ReadMTU uint16
 	Config  []byte
 }
@@ -113,9 +116,19 @@ type A2DPSink interface {
 	// AcquireA2DP acquires the configured transport. It returns ErrNoTransport
 	// until BlueZ has created one.
 	AcquireA2DP(ctx context.Context) (*A2DPTransport, error)
-	// ReleaseA2DP releases the current transport. It is safe to call when none
-	// is acquired.
-	ReleaseA2DP(ctx context.Context) error
+	// ReleaseA2DP gives back the ownership t acquired. It is a no-op for a
+	// handle that no longer owns its transport (released already, taken back
+	// by BlueZ on a suspend, or superseded by a later Acquire of the same
+	// object), so a late release can never end a newer stream.
+	ReleaseA2DP(ctx context.Context, t *A2DPTransport) error
+}
+
+// A2DPTransportReporter is optionally implemented by an A2DPSink that tracks
+// the usable transport. UsableA2DPTransport reports the newest observation,
+// the one its latest EventTransport carried (an empty path when none is
+// usable), so a consumer that lost that event to a full queue can converge.
+type A2DPTransportReporter interface {
+	UsableA2DPTransport() (path, state string)
 }
 
 // A2DPRegistrar is optionally implemented by a manager that can report whether
@@ -265,9 +278,11 @@ const (
 	// It is emitted only when the level actually changes, so the framework
 	// mirroring it cannot loop back into another change.
 	EventVolume
-	// EventTransport reports an A2DP transport that became usable (pending or
-	// active). Callers acquire the stream when they see it instead of polling
-	// for the transport.
+	// EventTransport reports a change of the usable A2DP transport: one that
+	// became usable (pending or active), or none usable any more (the source
+	// suspended or removed it; TransportPath is empty). Callers acquire the
+	// stream when one becomes usable instead of polling for the transport, and
+	// end a stream whose transport is no longer usable.
 	EventTransport
 	// EventResync reports that the watcher fell behind and at least one
 	// lifecycle event was coalesced away. Media is the newest snapshot the
@@ -306,6 +321,13 @@ type Event struct {
 	// Detail is a short explanation for a diagnostic event
 	// (EventVolumeUnavailable). It is never playback state.
 	Detail string
+	// TransportPath and TransportState describe EventTransport: the A2DP
+	// transport a stream can be acquired from now and its state ("pending"
+	// or "active"). An empty TransportPath reports that no transport is
+	// usable any more: the source suspended its stream, or the transport
+	// object was removed.
+	TransportPath  string
+	TransportState string
 }
 
 // watchEventBuffer is the per-subscriber queue depth. A watcher can fall behind
@@ -764,6 +786,24 @@ func (m *Memory) SimulateDisconnect(address string) {
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventDisconnected, DeviceAddress: address, Media: m.media}
+	m.mu.Unlock()
+	m.broadcast(event)
+}
+
+// SimulateTransport publishes an A2DP transport transition for the displayed
+// source: path and state of the transport that became usable, or an empty path
+// when none is usable any more. The simulator itself owns no transport; this
+// is for sinks layered on top of it.
+func (m *Memory) SimulateTransport(path, state string) {
+	m.mu.Lock()
+	event := Event{
+		Kind: EventTransport, Media: m.media,
+		DeviceAddress: m.media.DeviceAddress, DeviceName: m.media.DeviceName,
+		TransportPath: path, TransportState: state,
+	}
+	if path == "" {
+		event.TransportState = ""
+	}
 	m.mu.Unlock()
 	m.broadcast(event)
 }

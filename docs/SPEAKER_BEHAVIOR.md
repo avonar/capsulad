@@ -256,8 +256,9 @@ feedback.
   through its public `MediaControl1`. A toggle's direction comes from the strongest available
   evidence, in this order: a direction this daemon commanded in the last two seconds (the next
   toggle inverts it, because the peer's notification has not arrived yet), then — while this daemon
-  owns the acquired A2DP transport — the sink's own 500 ms packet-receipt freshness (a fresh receipt
-  is playing, no receipt while the transport is owned is paused), then `MediaPlayer1.Status`, then
+  owns the acquired A2DP transport and that transport is still present and `active` — the sink's own
+  500 ms packet-receipt freshness (a fresh receipt is playing, no receipt while the transport is
+  owned is paused), then `MediaPlayer1.Status`, then
   the A2DP transport `active` state, then receipts again. Explicit Play/Pause/Next/Previous never
   consult that memory. The direction and the evidence (`memory|receipt|status|transport`) are logged
   at Debug; a failed AVRCP call is logged at Warn. That evidence is read-only, per connection, reset
@@ -427,7 +428,13 @@ feedback.
   UUID `0000110a`) once per connection — it never disconnects the source to renegotiate, so a peer
   that will not bring A2DP up keeps its link and its verdict; a second verdict inside the same
   connection is refused, bounded by a two-minute window, and a newer connection or a disconnect
-  cancels a pending verdict. Incoming connections
+  cancels a pending verdict. A source's pause and resume follow its A2DP transport: when the source
+  suspends (or removes) the transport, the native stream ends — decoded audio already queued drains,
+  the transport handle is released once and its descriptor closed — and the source stays paused;
+  when it starts again, on the same transport object or on a new one it configured, that transport
+  is acquired and playback resumes, and the Web UI card returns as soon as playback is observed.
+  An installed stream whose transport was replaced is swapped for the new one even when the
+  suspend itself was not observed. Incoming connections
   or discoverability are refused while the audio profile is not advertised. **Incoming connections**
   off denies new inbound BR/EDR links, including from paired devices, with the adapter and BLE radio
   still powered and existing links left alone; **Discoverable** on implies incoming connections, and

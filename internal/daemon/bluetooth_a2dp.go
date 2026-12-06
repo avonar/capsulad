@@ -237,18 +237,95 @@ func (d *Daemon) unloadPulseBluetoothModules() {
 	}
 }
 
-// startBluetoothStream acquires the A2DP transport BlueZ just made usable and
-// hands it to the framework mixer: RTP -> SBC decode -> mixer. A single
-// attempt is made per transport event; ErrNoTransport means the source is not
-// streaming yet and the next transport event will try again, so no timer or
-// retry loop is involved.
+// startBluetoothStream acquires the A2DP transport when no stream is installed:
+// a source connected, reported playback, or was reconciled after a coalesced
+// event. A single attempt is made; ErrNoTransport means the source is not
+// streaming yet and its transport event will try again, so no timer or retry
+// loop is involved. An installed stream is left alone here; only a transport
+// event can say that its transport stopped being the one the source streams on.
 func (d *Daemon) startBluetoothStream(address string) {
+	d.acquireBluetoothStream(address, "", "")
+}
+
+// onBluetoothTransport applies one usable-transport transition from the
+// manager (EventTransport).
+//
+//   - No usable transport (path empty): the source suspended its stream or the
+//     transport object was removed. BlueZ has already dropped this sink's
+//     ownership, so the installed stream is ended: its descriptor is closed,
+//     which wakes and ends its reader, queued audio drains, and its handle is
+//     released. The source stays paused until it starts again.
+//   - A usable transport: acquired when nothing is installed. An installed
+//     stream on another path, or on the same path that is pending again (a
+//     suspend and restart the watcher saw only the end of), no longer carries
+//     the source; the new transport is acquired and replaces it.
+func (d *Daemon) onBluetoothTransport(address, path, state string) {
+	if path == "" {
+		d.endSuspendedBluetoothStream()
+		return
+	}
+	d.acquireBluetoothStream(address, path, state)
+}
+
+// endSuspendedBluetoothStream ends the installed stream after its transport
+// stopped being usable. It does not advance the stream generation: an acquire
+// already in flight is for a transport that became usable since and stays
+// valid.
+func (d *Daemon) endSuspendedBluetoothStream() {
+	d.btStreamMu.Lock()
+	stream := d.btStream
+	d.btStream = nil
+	d.btStreamMu.Unlock()
+	if stream == nil {
+		return
+	}
+	d.logs.Infof("bluetooth", "", "A2DP transport %s for %s is no longer streaming; releasing it", stream.transportPath(), stream.address)
+	stream.stop()
+}
+
+// btAcquireRequest is a transport event that arrived while an acquire was in
+// flight. It is replayed once that acquire settles, so a transport that became
+// usable after the in-flight lookup is not lost.
+type btAcquireRequest struct {
+	address, path, state string
+}
+
+// supersededBy reports whether a usable-transport event means this stream no
+// longer reads the transport the source streams on. An empty path is not a
+// transport event and never displaces a stream. A pending transport with this
+// stream's own path is BlueZ waiting for an Acquire, which it only does after
+// dropping the previous owner; should the event be stale, BlueZ refuses the
+// Acquire and the stream is kept.
+func (s *a2dpStream) supersededBy(path, state string) bool {
+	if path == "" {
+		return false
+	}
+	return path != s.transportPath() || state == "pending"
+}
+
+// transportPath is the object path of the acquired transport, empty when unknown.
+func (s *a2dpStream) transportPath() string {
+	if s.transport == nil {
+		return ""
+	}
+	return s.transport.Path
+}
+
+func (d *Daemon) acquireBluetoothStream(address, path, state string) {
 	sink, ok := d.bt.(bluetooth.A2DPSink)
 	if !ok {
 		return
 	}
 	d.btStreamMu.Lock()
-	if d.btStream != nil || d.btStreamStart {
+	if d.btStreamStart {
+		if path != "" {
+			d.btStreamAgain = &btAcquireRequest{address: address, path: path, state: state}
+		}
+		d.btStreamMu.Unlock()
+		return
+	}
+	old := d.btStream
+	if old != nil && !old.supersededBy(path, state) {
 		d.btStreamMu.Unlock()
 		return
 	}
@@ -259,73 +336,83 @@ func (d *Daemon) startBluetoothStream(address string) {
 
 	go func() {
 		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
-		defer cancel()
 		transport, err := sink.AcquireA2DP(ctx)
+		cancel()
 		if err != nil {
-			if !errors.Is(err, bluetooth.ErrNoTransport) {
+			switch {
+			case old != nil && errors.Is(err, bluetooth.ErrNoTransport):
+				d.logs.Debugf("bluetooth", "", "A2DP transport %s is still owned by the installed stream; keeping it", old.transportPath())
+			case !errors.Is(err, bluetooth.ErrNoTransport):
 				d.logs.Debugf("bluetooth", "", "A2DP acquire: %v", err)
 			}
-			d.btStreamMu.Lock()
-			if d.btStreamGen == gen {
-				d.btStreamStart = false
-			}
-			d.btStreamMu.Unlock()
+			d.settleBluetoothAcquire(gen)
 			return
 		}
+		stream := &a2dpStream{d: d, address: address, transport: transport, done: make(chan struct{})}
 		if !d.bluetoothGen(gen) {
-			_ = transport.File.Close()
+			// A disconnect or shutdown superseded this acquire while BlueZ
+			// answered. The handle is this goroutine's: give it back.
+			stream.stop()
+			d.settleBluetoothAcquire(gen)
 			return
 		}
-		stream := &a2dpStream{d: d, address: address, transport: transport, gen: gen}
 		if err := stream.start(); err != nil {
-			transport.File.Close()
-			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = sink.ReleaseA2DP(relCtx)
-			relCancel()
-			d.btStreamMu.Lock()
-			if d.btStreamGen == gen {
-				d.btStreamStart = false
-			}
-			d.btStreamMu.Unlock()
+			stream.stop()
 			d.logs.Warnf("bluetooth", "", "A2DP stream for %s: %v", address, err)
+			d.settleBluetoothAcquire(gen)
 			return
 		}
 		d.btStreamMu.Lock()
 		if d.btStreamGen != gen {
 			d.btStreamMu.Unlock()
-			// This acquire belongs to an older connection; close it without
-			// releasing whatever transport the current stream owns.
-			_ = transport.File.Close()
-			stream.stopWithoutRelease()
-			return
-		}
-		if d.btStream != nil {
-			// Unreachable while the generation is unchanged: a start only
-			// begins with no stream installed and btStreamStart set, which
-			// keeps every other start out, and only the goroutine holding
-			// this generation installs one. (BlueZ also refuses a second
-			// Acquire of an owned transport.) Should it ever happen, the
-			// installed stream owns the transport: discard this one
-			// without releasing it.
-			d.btStreamStart = false
-			d.btStreamMu.Unlock()
-			stream.stopWithoutRelease()
+			// Superseded after the reader started: stop it and release this
+			// handle. The release is scoped to the handle, so it cannot end
+			// whatever a newer generation acquired.
+			stream.stop()
+			d.settleBluetoothAcquire(gen)
 			return
 		}
 		if stream.stopped() {
 			// The reader already ended the stream (transport failure or a
 			// decoder panic on the first packets) and released what it
-			// owned. Installing it would leave a dead stream in the slot
-			// and block every later start until a disconnect.
-			d.btStreamStart = false
+			// owned. Installing it would leave a dead stream in the slot.
 			d.btStreamMu.Unlock()
+			d.settleBluetoothAcquire(gen)
 			return
 		}
+		replaced := d.btStream
 		d.btStream = stream
-		d.btStreamStart = false
 		d.btStreamMu.Unlock()
-		d.logs.Infof("bluetooth", "", "A2DP stream started for %s (fd mtu=%d config=%x)", address, transport.ReadMTU, transport.Config)
+		if replaced != nil {
+			// Only this goroutine installs for this generation, so the
+			// replaced stream is ended exactly once here (its own stop paths
+			// share the same once). Its release is scoped to its handle: when
+			// the new handle is for the same object, the old one no longer
+			// owns it and nothing is sent to BlueZ for it.
+			d.logs.Infof("bluetooth", "", "A2DP transport %s replaces %s for %s", transport.Path, replaced.transportPath(), address)
+			replaced.stop()
+		}
+		d.logs.Infof("bluetooth", "", "A2DP stream started for %s on %s (fd mtu=%d config=%x)", address, transport.Path, transport.ReadMTU, transport.Config)
+		d.settleBluetoothAcquire(gen)
 	}()
+}
+
+// settleBluetoothAcquire ends the acquire of generation gen and replays a
+// transport event that arrived while it was in flight.
+func (d *Daemon) settleBluetoothAcquire(gen uint64) {
+	d.btStreamMu.Lock()
+	if d.btStreamGen != gen {
+		// A disconnect or shutdown took over; it already cleared the flag.
+		d.btStreamMu.Unlock()
+		return
+	}
+	d.btStreamStart = false
+	again := d.btStreamAgain
+	d.btStreamAgain = nil
+	d.btStreamMu.Unlock()
+	if again != nil && d.ctx.Err() == nil {
+		d.acquireBluetoothStream(again.address, again.path, again.state)
+	}
 }
 
 func (d *Daemon) bluetoothGen(gen uint64) bool {
@@ -353,6 +440,7 @@ func (d *Daemon) stopBluetoothStreamFor(address string) {
 	d.btStream = nil
 	d.btStreamGen++
 	d.btStreamStart = false
+	d.btStreamAgain = nil
 	d.btStreamMu.Unlock()
 	if stream != nil {
 		stream.stop()
@@ -387,9 +475,10 @@ type a2dpStream struct {
 
 	playbackMu sync.Mutex
 	playback   *audio.Playback
-
-	// gen is the stream generation that acquired this transport.
-	gen uint64
+	// playbackEnded is set by stop under playbackMu. A reader still decoding
+	// a packet it read before the stop must not open a fresh mixer stream
+	// that no stop path would ever close.
+	playbackEnded bool
 
 	// Reader-goroutine state: malformed-input accounting for rate-limited
 	// reporting.
@@ -442,7 +531,9 @@ func (d *Daemon) bluetoothReceivingAudio(address string) bool {
 }
 
 func (s *a2dpStream) start() error {
-	s.done = make(chan struct{})
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
 	s.decoder = sbc.NewDecoder()
 	// The A2DP configuration's octets 2 and 3 are the bitpool range the
 	// source agreed to send; frames outside it are malformed.
@@ -466,12 +557,11 @@ func (s *a2dpStream) stopped() bool {
 }
 
 // stopSelf ends the stream from its own reader: a transport failure, a
-// mixer refusal or a decoder panic. It releases the transport only while
-// this stream's generation is still current. A newer generation means the
-// stream was superseded and BlueZ's transport is no longer this stream's to
-// release; its owner stops it without releasing.
+// mixer refusal or a decoder panic. It is the ordinary stop: the release is
+// scoped to this stream's own handle, so a stream that was already superseded
+// cannot end the newer stream's ownership, even on the same object.
 func (s *a2dpStream) stopSelf() {
-	s.stopWithRelease(s.d.bluetoothGen(s.gen))
+	s.stop()
 }
 
 // a2dpDecodeLogInterval bounds how often malformed-packet reports are logged
@@ -534,11 +624,9 @@ func (s *a2dpStream) readTransport() {
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrClosed) {
-				// The owner closed the transport: stopWithRelease, or the
-				// acquire path discarding a stream that lost its generation
-				// (which then stops it without releasing the newer
-				// transport). The closer owns the teardown; stopping here
-				// could release a transport this stream no longer owns.
+				// A stop path closed the transport and owns the teardown
+				// (release, mixer stream, slot); there is nothing left for
+				// the reader to do.
 				return
 			}
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
@@ -593,7 +681,9 @@ func (s *a2dpStream) play(pcm []byte, rate, channels int) {
 	}
 	p, err := s.ensurePlayback(rate, channels)
 	if err != nil {
-		s.d.logs.Warnf("bluetooth", "", "A2DP playback: %v", err)
+		if !errors.Is(err, errA2DPStreamStopped) {
+			s.d.logs.Warnf("bluetooth", "", "A2DP playback: %v", err)
+		}
 		return
 	}
 	if err := p.Write(pcm); err != nil {
@@ -601,9 +691,15 @@ func (s *a2dpStream) play(pcm []byte, rate, channels int) {
 	}
 }
 
+// errA2DPStreamStopped reports PCM decoded after the stream was stopped.
+var errA2DPStreamStopped = errors.New("A2DP stream stopped")
+
 func (s *a2dpStream) ensurePlayback(rate, channels int) (*audio.Playback, error) {
 	s.playbackMu.Lock()
 	defer s.playbackMu.Unlock()
+	if s.playbackEnded {
+		return nil, errA2DPStreamStopped
+	}
 	if s.playback != nil {
 		return s.playback, nil
 	}
@@ -617,15 +713,15 @@ func (s *a2dpStream) ensurePlayback(rate, channels int) (*audio.Playback, error)
 	return p, nil
 }
 
+// stop ends the stream exactly once, whichever path gets there first: an
+// owner (disconnect, suspend, replacement, shutdown) or the reader itself.
+// Closing the descriptor wakes a reader parked on the poller, so nothing stays
+// parked on a transport BlueZ no longer serves; the mixer stream is
+// half-closed, so audio already decoded drains instead of being cut; and the
+// handle this stream acquired is released. The release is handle-scoped: if
+// the same object was acquired again by a newer stream, BlueZ is not asked to
+// release it.
 func (s *a2dpStream) stop() {
-	s.stopWithRelease(true)
-}
-
-func (s *a2dpStream) stopWithoutRelease() {
-	s.stopWithRelease(false)
-}
-
-func (s *a2dpStream) stopWithRelease(release bool) {
 	s.stopOnce.Do(func() {
 		// A stopped or failed stream has no receipt evidence; a later stream
 		// must not inherit it.
@@ -637,16 +733,17 @@ func (s *a2dpStream) stopWithRelease(release bool) {
 		s.playbackMu.Lock()
 		p := s.playback
 		s.playback = nil
+		s.playbackEnded = true
 		s.playbackMu.Unlock()
 		if p != nil {
 			p.CloseInput()
 		}
-		if release {
-			if sink, ok := s.d.bt.(bluetooth.A2DPSink); ok {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = sink.ReleaseA2DP(ctx)
-				cancel()
+		if sink, ok := s.d.bt.(bluetooth.A2DPSink); ok && s.transport != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := sink.ReleaseA2DP(ctx, s.transport); err != nil {
+				s.d.logs.Debugf("bluetooth", "", "A2DP release %s: %v", s.transport.Path, err)
 			}
+			cancel()
 		}
 		s.d.btStreamMu.Lock()
 		if s.d.btStream == s {
