@@ -8,6 +8,7 @@ package presentations
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"capsulad/internal/backend"
@@ -221,20 +222,46 @@ func (p *Presentation) RenderSegment(caps backend.SegmentCaps) ([]uint16, bool, 
 	}
 }
 
+// RingSchedule says when a rendered ring frame can next differ from the one
+// just rendered without a content update. The zero value means never: the
+// frame is fixed until the presentation's content or selection changes.
+type RingSchedule struct {
+	// Continuous content changes with every instant (a framework effect such
+	// as breathe); the writer samples it at its frame rate.
+	Continuous bool
+	// NextNS is the monotonic time of the next discrete change of a timed
+	// table, or zero when there is none.
+	NextNS uint64
+}
+
 // RenderRing resolves ring content at nowNS. Built-in effects are rendered by
 // the framework so apps do not stream every animation frame.
 func (p *Presentation) RenderRing(caps backend.RingCaps, nowNS uint64) ([]backend.RGB, bool) {
+	px, ok, _ := p.RenderRingScheduled(caps, nowNS)
+	return px, ok
+}
+
+// RenderRingScheduled is RenderRing plus the time the rendered frame can next
+// change on its own, so the physical writer need not wake while it cannot.
+// Rendering stays a pure function of content and nowNS: the schedule only
+// tells the caller when sampling again can produce something different.
+func (p *Presentation) RenderRingScheduled(caps backend.RingCaps, nowNS uint64) ([]backend.RGB, bool, RingSchedule) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.hasContent || p.closed {
-		return nil, false
+		return nil, false, RingSchedule{}
 	}
 	switch p.content.Type {
 	case ContentRingFrame:
-		return fitPixels(p.content.Pixels, caps.PixelCount), true
+		return fitPixels(p.content.Pixels, caps.PixelCount), true, RingSchedule{}
 	case ContentRingEffect:
 		t := float64(nowNS-p.effectStart) / 1e9
-		if px, ok := p.stockRing[p.content.PresetID].render(caps.PixelCount, t, stockRingLevel(p.content.Params)); ok {
+		stock := p.stockRing[p.content.PresetID]
+		if px, ok := stock.render(caps.PixelCount, t, stockRingLevel(p.content.Params)); ok {
+			var schedule RingSchedule
+			if wait, timed := stock.nextChange(t); timed {
+				schedule.NextNS = nowNS + uint64(math.Ceil(wait*1e9))
+			}
 			if p.content.PresetID == "system.ring.assistant.listening" {
 				visible := false
 				for _, pixel := range px {
@@ -246,17 +273,18 @@ func (p *Presentation) RenderRing(caps backend.RingCaps, nowNS uint64) ([]backen
 					}
 				}
 			}
-			return px, true
+			return px, true, schedule
 		}
 		px, err := presets.RingFrame(p.content.PresetID, p.content.Params, caps.PixelCount, t)
 		if err != nil {
-			return make([]backend.RGB, caps.PixelCount), true
+			return make([]backend.RGB, caps.PixelCount), true, RingSchedule{}
 		}
-		return px, true
+		settle := presets.RingEffectSettle(p.content.PresetID, p.content.Params)
+		return px, true, RingSchedule{Continuous: settle < 0 || t < settle}
 	case ContentBlank:
-		return make([]backend.RGB, caps.PixelCount), true
+		return make([]backend.RGB, caps.PixelCount), true, RingSchedule{}
 	default:
-		return nil, false
+		return nil, false, RingSchedule{}
 	}
 }
 
@@ -307,6 +335,7 @@ type Manager struct {
 	byRes     map[string][]*Presentation
 	stockRing map[string]*StockRingAnimation
 	onChange  func(resourceID string)
+	onUpdate  func(resourceID string)
 }
 
 func NewManager(clock *ids.Clock, logs *logbus.Bus, onChange func(resourceID string)) *Manager {
@@ -326,6 +355,11 @@ func (m *Manager) SetStockRingAnimations(animations map[string]*StockRingAnimati
 // OnChange replaces the eligibility/removal callback. Used during wiring so the
 // router and manager can reference each other safely.
 func (m *Manager) OnChange(fn func(resourceID string)) { m.onChange = fn }
+
+// OnUpdate sets a callback run after every accepted content update, once the
+// new content is visible to renderers. The physical writer uses it to wake
+// instead of polling presentations. It is set during wiring, before use.
+func (m *Manager) OnUpdate(fn func(resourceID string)) { m.onUpdate = fn }
 
 func (m *Manager) Open(resourceID, appID, runID string, kind Kind) *Presentation {
 	p := &Presentation{
@@ -384,6 +418,9 @@ func (m *Manager) Update(p *Presentation, c Content) error {
 		p.mu.Unlock()
 	}
 	m.checkBaselineContract(p)
+	if m.onUpdate != nil {
+		m.onUpdate(p.ResourceID)
+	}
 	return nil
 }
 

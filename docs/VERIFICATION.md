@@ -428,6 +428,24 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- Physical writer pacing (host, simulator backend, `-race`): a scripted sequence on a manual
+  clock writes the same backend frames as the previous per-tick writer (explicit blanks with no
+  selection and after release, static frames once, brightness changes, effect samples equal to
+  the effect at its elapsed time); effect phase is unchanged across 16.6 ms, 33 ms and 1 s step
+  gaps; the real loop takes no step for 300 ms of static output, writes a content, settings
+  brightness or release change within 250 ms, samples an animation at about 30 steps/s, retries a
+  failed write without another event, and keeps the liveness gauge fresh at a quarter of a 400 ms
+  stall window with and without a presentation. Timed stock tables report their exact frame
+  boundaries. Wakeup rates on a device and physical frame timing under load are not measured.
+- `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
+  sends the current state, each change within 100 ms, nothing while nothing changes (including a
+  recompute of another resource), and converges on the latest revision after a blocked send.
+- The Fat channel ring (host, fake sysfs tree, `-race`) keeps its 36 descriptors open, writes
+  only channels whose value changed with `pwrite` at offset 0, leaves a value changed behind its
+  back until its 1 s resync rewrites every channel, and after an injected write error, `Close` or
+  a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
+  reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
+  attributes and the resulting syscall rate are not observed on a unit.
 - App provenance: host tests cover the default (verifier-less) build reporting declared evidence
   as `PROVENANCE_UNVERIFIED` with the executable digest, the `-tags provenance` build verifying a
   genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon

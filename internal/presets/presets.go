@@ -454,6 +454,39 @@ func RingFrame(presetID string, params Params, pixels int, t float64) ([]backend
 	return out, nil
 }
 
+// RingEffectSettle reports how long RingFrame's output for this effect keeps
+// changing with t alone: a negative value means for as long as the effect
+// runs (breathe, spinner, …), zero means the frame never changes with time,
+// and a positive value is the time in seconds after which it stays fixed (an
+// indicator fade-in). It mirrors RingFrame case by case so the output writer
+// can stop sampling content that cannot change. Unknown effects and invalid
+// parameters render a fixed blank frame and report zero.
+func RingEffectSettle(presetID string, params Params) float64 {
+	switch presetID {
+	case "system.ring.assistant.ready", "system.ring.assistant.listening", "system.ring.assistant.speaking",
+		"system.ring.static":
+		return 0
+	case "system.ring.indicator":
+		info, ok := Lookup(presetID)
+		if !ok {
+			return 0
+		}
+		vals, err := ValidateParams(*info, params)
+		if err != nil {
+			return 0
+		}
+		if fade := paramFloat(vals, "fade_in"); fade > 0 {
+			return fade
+		}
+		return 0
+	default:
+		if info, ok := Lookup(presetID); !ok || info.Kind != KindRingEffect {
+			return 0
+		}
+		return -1
+	}
+}
+
 // SegmentMask returns digit masks for a face at a segment geometry. Faces are
 // mapped onto the available digit cells; extra cells stay dark. Unsupported
 // faces fail rather than drawing a misleading approximation.

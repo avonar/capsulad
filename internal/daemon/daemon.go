@@ -191,6 +191,10 @@ type Daemon struct {
 	resOrder  []string
 	// ringSubmission is published without holding a lock across hardware I/O.
 	ringSubmission ringSubmissionState
+	// output wakes the physical writer on state changes (output.go).
+	output outputSignal
+	// autoWake wakes the auto-brightness loop on a brightness-mode change.
+	autoWake wakeSignal
 
 	pres     *presentations.Manager
 	builtins *builtinProviders
@@ -606,6 +610,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.pres = presentations.NewManager(clock, logs, func(resourceID string) {
 		d.router.Recompute(resourceID, "presentation changed")
 	})
+	d.pres.OnUpdate(func(string) { d.output.kick() })
 	stockRing, stockRingErrs := loadStockAssistantRings(cfg.Profile.LED)
 	for _, err := range stockRingErrs {
 		logs.Warnf("daemon", "", "stock assistant ring unavailable: %v", err)

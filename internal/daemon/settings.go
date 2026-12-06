@@ -590,7 +590,14 @@ func (d *Daemon) setMuted(muted bool) {
 // The app owns its content and reasserts it only when the rendered signature
 // changed; explicit captures still take priority while held.
 func (d *Daemon) updateSystemRing() {
-	if d.builtins != nil && d.builtins.ring != nil {
-		d.builtins.ring.reassert()
+	if ring := d.systemRing(); ring != nil {
+		ring.reassert()
 	}
+}
+
+func (d *Daemon) systemRing() *builtinRing {
+	if d.builtins == nil {
+		return nil
+	}
+	return d.builtins.ring
 }

@@ -1,0 +1,96 @@
+package daemon
+
+import (
+	"testing"
+	"time"
+
+	"capsulad/internal/backend"
+	"capsulad/internal/backend/profile"
+	"capsulad/internal/ids"
+	"capsulad/internal/settings"
+)
+
+type fixedLux struct {
+	lux   float64
+	reads int
+}
+
+func (s *fixedLux) List() []backend.SensorInfo { return nil }
+func (s *fixedLux) Read(string) (float64, bool) {
+	s.reads++
+	return s.lux, true
+}
+func (s *fixedLux) Close() error { return nil }
+
+func drainWake(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// The auto-brightness loop needs its 100 ms tick only while a level fades
+// toward its target. A step reports that, wakes the writer for every level it
+// moves, and samples the sensor no more often than the poll interval.
+func TestAutoBrightnessStepReportsFadeAndWakesWriter(t *testing.T) {
+	d, _, _ := pacingDaemon(t, ids.NewClock())
+	d.autoLvl = map[string]float64{}
+	if err := d.writeUserSettings([]string{"brightness_mode"}, func(v *settings.UserSettings) {
+		v.BrightnessMode = map[string]string{pacingRing: settings.BrightnessAuto}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	curve := profile.RK3308Rev4Stock.Brightness
+	sensor := &fixedLux{lux: 40000} // above MaxLux: target 1
+	st := autoBrightnessState{targets: map[string]float64{}}
+	wake := d.output.wait()
+	now := time.Unix(100, 0)
+
+	// The first sample applies immediately and is already at its target.
+	if animating := d.autoBrightnessStep(&st, curve, sensor, true, now); animating {
+		t.Fatal("first sample reported a fade")
+	}
+	if !drainWake(wake) || d.autoLvl[pacingRing] != 1 {
+		t.Fatalf("first sample: level %v, writer not woken", d.autoLvl[pacingRing])
+	}
+	// Nothing to do until the next sample: no writer wake, no sensor read.
+	if animating := d.autoBrightnessStep(&st, curve, sensor, true, now.Add(curve.Tick)); animating || drainWake(wake) || sensor.reads != 1 {
+		t.Fatalf("settled step: animating=%v reads=%d", animating, sensor.reads)
+	}
+	// A darker room fades down one step per tick, waking the writer each time,
+	// and reports the fade until it reaches the target.
+	sensor.lux = 0
+	now = now.Add(curve.PollInterval)
+	steps := 0
+	for animating := true; animating; steps++ {
+		animating = d.autoBrightnessStep(&st, curve, sensor, true, now)
+		if !drainWake(wake) {
+			t.Fatalf("fade step %d did not wake the writer", steps)
+		}
+		now = now.Add(curve.Tick)
+		if steps > 40 {
+			t.Fatal("fade never settled")
+		}
+	}
+	if got := d.autoLvl[pacingRing]; got != curve.AutoFloor && got != 0 {
+		// ambientBrightness(0 lux) is 0; the auto floor is applied on read.
+		t.Fatalf("faded level = %v", got)
+	}
+	if steps < 10 {
+		t.Fatalf("fade took %d steps, want a gradual fade", steps)
+	}
+
+	// A mode change drops the cached level and wakes the brightness loop so
+	// the target is re-adopted at once, not at the next sample.
+	autoWake := d.autoWake.wait()
+	drainWake(autoWake)
+	prev := d.user.Get().Values
+	next := d.user.Get().Values
+	next.BrightnessMode = map[string]string{}
+	d.resetAutoLevels(&prev, &next)
+	if !drainWake(autoWake) {
+		t.Fatal("mode change did not wake the brightness loop")
+	}
+}

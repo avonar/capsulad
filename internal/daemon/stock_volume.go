@@ -297,6 +297,9 @@ func (d *Daemon) showStockVolumeRingOSD(pct int, ringID string, ringBusy bool) {
 			}
 		}
 		d.stockVolumeState.set(d.stockVolume, pct, time.Now())
+		// A repeated step keeps the same capture, so no routing change wakes
+		// the writer; the new step must start advancing now.
+		d.output.kick()
 		return
 	}
 	// Fat keeps its existing full ring capture; it has no segment display, so
@@ -320,23 +323,26 @@ func (d *Daemon) showStockVolumeRingOSD(pct int, ringID string, ringBusy bool) {
 		}
 	}
 	d.stockVolumeState.set(d.stockVolume, pct, time.Now())
+	d.output.kick()
 }
 
-// advanceStockVolume runs once per physical output tick, including while
+// advanceStockVolume runs once per physical output step, including while
 // another capture obscures the volume indication, so its ownership expires.
-func (d *Daemon) advanceStockVolume(now time.Time) {
+// It reports whether the indication is still active: the output loop steps at
+// the tables' 16.6 ms cadence only while it is.
+func (d *Daemon) advanceStockVolume(now time.Time) bool {
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()
 	if d.stockVolume == nil || !d.stockVolumeState.active {
-		return
+		return false
 	}
 	if _, active := d.stockVolumeState.sample(d.stockVolume, now); active {
-		return
+		return true
 	}
 	d.stockVolumeState = stockVolumeState{}
 	if d.stockVolume.mini {
 		d.closeVolumeRingOSD()
-		return
+		return false
 	}
 	if d.osdCapture != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.osdCapture)
@@ -347,6 +353,7 @@ func (d *Daemon) advanceStockVolume(now time.Time) {
 		d.closeAppPresentation(routing.SystemAppID, "", d.osdPres)
 		d.osdPres = nil
 	}
+	return false
 }
 
 func (d *Daemon) stockVolumePixels(presentation string, out *[12]backend.RGB) bool {

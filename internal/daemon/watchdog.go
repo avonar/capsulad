@@ -463,6 +463,18 @@ func (s *watchdogSupervisor) failDetail(detail string) {
 	}
 }
 
+// livenessWindow is the stall window the supervisor currently gates feeding
+// on. The output loop paces its idle beat from it. A nil or disabled
+// supervisor reports the ceiling, which never applies a gate.
+func (s *watchdogSupervisor) livenessWindow() time.Duration {
+	if s == nil {
+		return watchdogLivenessCeiling
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.window
+}
+
 func (s *watchdogSupervisor) State() watchdogState {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -58,6 +59,11 @@ type builtinRing struct {
 	wake            chan struct{}
 
 	applied string
+	// retry is set while the last baseline push failed. The output loop
+	// retries such a push at its frame interval; otherwise every change to
+	// the frame's inputs pushes it directly (refreshSchedule, settings,
+	// timezone) and the loop only re-checks on its liveness beat.
+	retry atomic.Bool
 
 	// settingsRevision mirrors the app-settings store revision. Watchers use
 	// it for compare-and-swap and convergence; an older queued snapshot must
@@ -406,6 +412,7 @@ func (r *builtinRing) reassert() {
 	r.mu.Lock()
 	if !r.running {
 		r.mu.Unlock()
+		r.retry.Store(false)
 		return
 	}
 	frame, sig := r.frameLocked()
@@ -413,26 +420,34 @@ func (r *builtinRing) reassert() {
 	if pres == nil {
 		// The baseline stream is not attached yet (startup) or is being torn
 		// down. Recording the signature here would make the first reassert
-		// after attachment believe the frame was already written.
+		// after attachment believe the frame was already written; start()
+		// pushes again once the stream is attached.
 		r.mu.Unlock()
 		return
 	}
 	if sig == r.applied {
 		r.mu.Unlock()
+		r.retry.Store(false)
 		return
 	}
 	r.mu.Unlock()
 	if err := pres.UpdateFrame(frame); err != nil {
 		if r.d.ctx.Err() == nil {
+			r.retry.Store(true)
 			r.d.logs.Debugf(ringAppID, "", "baseline: %v", err)
 		}
 		return
 	}
+	r.retry.Store(false)
 	r.mu.Lock()
 	r.applied = sig
 	r.mu.Unlock()
 	r.notifyState()
 }
+
+// retryPending reports that the last baseline push failed and the output loop
+// should retry it promptly.
+func (r *builtinRing) retryPending() bool { return r.retry.Load() }
 
 // frameLocked builds the baseline frame for the current state. A closed active
 // window yields an explicit blank frame: the presentation stays owned and
