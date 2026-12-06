@@ -359,6 +359,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- App provenance: host tests cover the default (verifier-less) build reporting declared evidence
+  as `PROVENANCE_UNVERIFIED` with the executable digest, the `-tags provenance` build verifying a
+  genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon
+  discarding (and repeating) a verification that overlapped a package swap. No `PROVENANCE=1`
+  daemon has run on a unit, and no shipped boot script passes `-trusted-root`.
 
 ## Environmental limits and unavailable paths
 

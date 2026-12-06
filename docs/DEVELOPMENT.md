@@ -37,7 +37,7 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/artifact`, `internal/manifest`, `internal/registry` | package format, manifest schema, installation |
 | `internal/assets` | shared read-only asset store |
 | `internal/websecurity` | self-signed TLS, Argon2id password, API keys, sessions |
-| `internal/provenance` | Sigstore/GitHub attestation verification |
+| `internal/provenance` | Sigstore/GitHub attestation verification (verifier only with `-tags provenance`) |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |
 | `sdk/native` | Rust shared engine behind the C ABI: UDS gRPC, HTTP/TLS, remote gRPC, primitives, header and C example |
@@ -114,6 +114,20 @@ They are not part of the release interface and are not used by CI.
 `make test` and `make test-apps` run on the host and are not device builds. `make web`
 rebuilds the checked-in Web UI assets. Go targets whose `GOOS` is `darwin` still use
 `-linkmode=external`, and the CLI still builds with `-tags=grpcnotrace`.
+
+The daemon's Sigstore verifier for app provenance is a build option, off by default.
+`make capsulad PROVENANCE=1` (or `PROVENANCE=1 make core …`, which `tools/build-core.sh`
+passes into the container) builds the daemon with `-tags=provenance`; any other value than `0`
+or `1` is rejected. The default build leaves out sigstore-go and its Rekor, TUF, OpenAPI,
+in-toto and logging dependencies (`go list -deps ./cmd/capsulad` lists none of them): a
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64` release-flag daemon (`-trimpath -ldflags '-s -w'`)
+measured 23,724,216 bytes without the verifier and 30,867,640 bytes with it. `capsulad-cli`
+never links the verifier. Without it, `GetBinaryProvenance` reports declared evidence as
+`PROVENANCE_UNVERIFIED` with a detail naming the build (see
+[app_development/security.md](app_development/security.md#provenance-and-trust)), and a daemon
+started with `-trusted-root` logs one warning that the flag is ignored. `make test-go` also runs
+`go test -tags provenance ./internal/provenance/...`, so the verifier stays tested; the module
+keeps the sigstore requirement because `go mod tidy` considers every build tag.
 
 CI is split the same way:
 
@@ -846,7 +860,8 @@ simulator accepts no injected input.
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
 `-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
-`-wakeword-trace`, `-watchdog`.
+`-wakeword-trace`, `-watchdog`, `-trusted-root FILE` (offline Sigstore root; effective only in a
+`PROVENANCE=1` build).
 
 `-single-app <app-id>` is a launch policy for a dedicated speaker deployment: the daemon
 starts that application at boot — even when its manifest does not set `start_on_boot` or

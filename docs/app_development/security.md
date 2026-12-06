@@ -359,12 +359,18 @@ reports it through `ApplicationService.GetBinaryProvenance` / `capsulad-cli app 
 |---|---|
 | `PROVENANCE_NOT_PROVIDED` | No declaration in the manifest. |
 | `PROVENANCE_VERIFIED` | The executable digest, DSSE signature, certificate chain, transparency-log inclusion, timestamp and repository/workflow identity all verified against the configured offline Sigstore trusted root. |
-| `PROVENANCE_VERIFICATION_FAILED` | Evidence exists but does not verify: bad bundle, digest mismatch, wrong repository/workflow, or no trusted root. |
-| `PROVENANCE_UNVERIFIED` | A declaration exists but no trusted root is configured, so the evidence cannot be evaluated. |
+| `PROVENANCE_VERIFICATION_FAILED` | Evidence exists but does not verify: unsafe or unreadable subject path, bad bundle, digest mismatch, wrong repository/workflow, or an unusable trusted root. |
+| `PROVENANCE_UNVERIFIED` | A declaration exists but cannot be evaluated: the daemon was built without the Sigstore verifier (the default build; `detail` says so), or no trusted root is configured. `subject_sha256_hex` still carries the executable's digest. |
 | `PROVENANCE_UNSUPPORTED_RUNTIME` | The package is not a native binary (script packages). |
 
 Verification uses an offline trusted root (`capsulad -trusted-root FILE`); it never depends on
-GitHub being reachable. Verified origin attests build integrity under that policy. It is **not**
+GitHub being reachable. The Sigstore verifier is a daemon build option that is **off in the
+default build** (it adds about 7 MB to the device binary); only a daemon built with
+`PROVENANCE=1` can report `PROVENANCE_VERIFIED`. A default build ignores `-trusted-root` with a
+startup warning and reports every declaration as `PROVENANCE_UNVERIFIED`, never as verified. The
+status is computed on first request and cached until the package is replaced or removed; if a
+replacement lands while the executable is being hashed the check is repeated, and a request that
+keeps overlapping replacements fails with `ABORTED` instead of describing a tree that is gone. Verified origin attests build integrity under that policy. It is **not**
 a statement that the code or its runtime behavior is safe, and it never changes what the app may
 do. Script packages cannot carry provenance evidence in this contract.
 
