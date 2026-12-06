@@ -159,6 +159,8 @@ type bitReader struct {
 	bit  int
 }
 
+func newBitReader(data []byte) *bitReader { return &bitReader{data: data} }
+
 func (r *bitReader) read(n uint) (uint32, error) {
 	if n == 0 {
 		return 0, nil
