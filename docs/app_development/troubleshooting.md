@@ -166,7 +166,7 @@ client call.
 | Visible indication lapsed, blank or too dim | `discontinuity` then `WATCHDOG_EXPIRED` | Keep the selected presentation non-blank, lit and updated (content older than 2 s stops counting; ring effects are exempt). |
 | Volume zero or global mute | Chunks withheld; `MICROPHONE_MUTED` on mute | Restore volume or unmute. |
 | Source read failure | `discontinuity=true` without client drops | Recoverable; resynchronize on the next chunk. Report the device log if it persists. |
-| Playback gaps | Progress stalls, `frames_queued` oscillating | Feed the playback stream steadily; `Write` blocks when the 32-chunk queue is full, which is expected backpressure. |
+| Playback gaps | Progress stalls, `frames_queued` oscillating | Feed the playback stream steadily; the daemon queues at most 750 ms per stream and then stops reading, which is expected backpressure; an SDK `Write` reports `BUSY` once its own queue is also full. |
 | Playback stops early | Stream closed before the tail | Half-close (`Close`) drains; `Abort` discards. Use `Close` when the last words matter. |
 | No audio at all | `GetAudioState.master_volume` is 0 or `microphone_muted=true` | Fix the device state. |
 
