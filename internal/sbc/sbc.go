@@ -35,6 +35,10 @@ type Decoder struct {
 	started   bool
 	lastError error
 
+	// minBitpool/maxBitpool is the range negotiated for the stream; zero
+	// means only the SBC structural limits apply.
+	minBitpool, maxBitpool int
+
 	sf   [2 * 8]int8
 	bits [2 * 8]uint8
 	need [2 * 8]uint8
@@ -42,6 +46,44 @@ type Decoder struct {
 }
 
 func NewDecoder() *Decoder { return &Decoder{} }
+
+// SetBitpoolRange restricts accepted frames to the bitpool range negotiated
+// for the stream (the A2DP configuration's minimum and maximum bitpool
+// octets). A source must not exceed what it configured, so a frame outside
+// the range is rejected as malformed. An invalid range (outside 2..250 or
+// min > max) is refused and leaves the decoder unchanged.
+func (d *Decoder) SetBitpoolRange(min, max int) error {
+	if min < 2 || max > 250 || min > max {
+		return fmt.Errorf("sbc: invalid bitpool range %d..%d", min, max)
+	}
+	d.minBitpool, d.maxBitpool = min, max
+	return nil
+}
+
+// MaxBitpool is the largest bitpool the SBC specification allows for a
+// channel mode (0 mono, 1 dual channel, 2 stereo, 3 joint stereo) and
+// subband count: 16 per subband for mono and dual channel (bits are
+// allocated per channel), 32 per subband for stereo and joint stereo.
+func MaxBitpool(mode, subbands int) int {
+	if mode == 0 || mode == 1 {
+		return 16 * subbands
+	}
+	return 32 * subbands
+}
+
+// checkBitpool rejects a frame whose bitpool the specification (2..
+// MaxBitpool) or the negotiated range forbids. Beyond being malformed, a
+// bitpool above what the subbands can spend is exactly the input the bit
+// allocation could never satisfy.
+func (d *Decoder) checkBitpool(fi frameInfo) error {
+	if fi.bitpool < 2 || fi.bitpool > MaxBitpool(fi.mode, fi.subbands) {
+		return fmt.Errorf("sbc: bitpool %d invalid for this frame (2..%d)", fi.bitpool, MaxBitpool(fi.mode, fi.subbands))
+	}
+	if d.maxBitpool != 0 && (fi.bitpool < d.minBitpool || fi.bitpool > d.maxBitpool) {
+		return fmt.Errorf("sbc: bitpool %d outside the negotiated %d..%d", fi.bitpool, d.minBitpool, d.maxBitpool)
+	}
+	return nil
+}
 
 func (d *Decoder) reset(rate, channels, subbands int) {
 	d.rate, d.channels, d.subbands = rate, channels, subbands
@@ -288,6 +330,14 @@ var offset8 = [4][8]int8{
 	{-4, 0, 0, 0, 0, 0, 1, 2},
 }
 
+// maxExcessPasses bounds the mono/dual-channel loop that hands leftover bits
+// to subbands. A visit to a subband either adds a bit or finds it at 16, so
+// after 17 passes every subband is at 16; that is a 16*subbands total, which
+// a valid bitpool cannot exceed, so excess is spent before the cap. The cap
+// only matters for input checkBitpool already rejects: it makes the loop
+// finite by construction rather than by validation alone.
+const maxExcessPasses = 17
+
 func (d *Decoder) bitAllocation(fi frameInfo, sf []int8) ([]uint8, error) {
 	n := fi.subbands
 	// Every entry is assigned by allocAdjusted below before it is read.
@@ -299,7 +349,7 @@ func (d *Decoder) bitAllocation(fi frameInfo, sf []int8) ([]uint8, error) {
 		for sb := 0; sb < n; sb++ {
 			excess = allocAdjusted(&bits[sb], int(need[sb])+adjust, excess)
 		}
-		for i := 0; excess > 0; i++ {
+		for i := 0; excess > 0 && i < maxExcessPasses*n; i++ {
 			excess = allocExcess(&bits[i%n], excess)
 		}
 	case 1: // dual channel
@@ -309,7 +359,7 @@ func (d *Decoder) bitAllocation(fi frameInfo, sf []int8) ([]uint8, error) {
 			for sb := 0; sb < n; sb++ {
 				excess = allocAdjusted(&bits[ch*n+sb], int(need[sb])+adjust, excess)
 			}
-			for i := 0; excess > 0; i++ {
+			for i := 0; excess > 0 && i < maxExcessPasses*n; i++ {
 				excess = allocExcess(&bits[ch*n+i%n], excess)
 			}
 		}

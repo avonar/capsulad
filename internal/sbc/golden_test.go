@@ -4,7 +4,9 @@ package sbc
 // reported format and the error text - for a broad set of SBC streams and for
 // truncated and garbage input. The golden file was recorded from the original
 // (allocating, bit-at-a-time) decoder; any optimisation must reproduce it bit
-// for bit. Regenerate only for an intended behaviour change:
+// for bit. Deliberate changes since, each limited to input the original
+// decoder mishandled, are listed in testdata/golden-changes.txt. Regenerate
+// only for an intended behaviour change, and record why there:
 //
 //	go test -ldflags '-linkmode=external' ./internal/sbc -run TestGolden -update
 
@@ -112,11 +114,13 @@ func decodeRecord(pcm []byte, rate, channels int, err error) string {
 	return fmt.Sprintf("len=%d nil=%t sha=%x rate=%d ch=%d err=%q", len(pcm), pcm == nil, sum[:8], rate, channels, errText)
 }
 
-// mayHang reports whether data contains a header the decoder is known to loop
-// on forever (mono or dual channel with a bitpool above what 8 subbands can
-// spend). That malformed-input hang is tracked separately; the golden only
-// pins inputs that terminate.
-func mayHang(data []byte) bool {
+// oldDecoderHung reports whether data contains a header the original decoder
+// looped on forever: mono or dual channel with 8 subbands and a bitpool above
+// 128, which the bit allocation could never spend. It is a conservative
+// superset. The decoder now rejects those frames (hang_test.go pins that);
+// the golden records them under separate keys so that every entry the
+// original decoder produced keeps its exact inputs and decoder history.
+func oldDecoderHung(data []byte) bool {
 	for i := 0; i+2 < len(data); i++ {
 		if data[i] != 0x9c {
 			continue
@@ -133,7 +137,16 @@ type goldenSet struct {
 	entries map[string]string
 }
 
+// goldenOriginal is set (SBC_GOLDEN_ORIGINAL=1) when this file is run
+// against a checkout of the original decoder to re-derive what it produced;
+// inputs it looped on are then not decoded. SBC_GOLDEN_DEBUG=<key prefix>
+// prints the records of matching entries for such comparisons.
+var goldenOriginal = os.Getenv("SBC_GOLDEN_ORIGINAL") != ""
+
 func (g *goldenSet) add(key string, records []string) {
+	if dbg := os.Getenv("SBC_GOLDEN_DEBUG"); dbg != "" && strings.HasPrefix(key, dbg) {
+		fmt.Println(key, records)
+	}
 	h := sha256.New()
 	for _, rec := range records {
 		h.Write([]byte(rec))
@@ -231,17 +244,28 @@ func buildGolden(t *testing.T) *goldenSet {
 	for _, chunk := range []int{1, 7, 64, 119, 120, 121, 240, 333, 1000, 4096} {
 		dec := NewDecoder()
 		var recs []string
+		var hangRecs []string
 		for off := 0; off < len(fixture); off += chunk {
 			packet := fixture[off:min(off+chunk, len(fixture))]
-			if mayHang(packet) {
+			if oldDecoderHung(packet) {
 				// A misaligned packet can expose a sample byte that reads
-				// as a hanging header (the separately tracked issue).
+				// as a header the original decoder looped on. It is
+				// recorded apart with a fresh decoder so the main sequence
+				// keeps the history it was recorded with.
 				recs = append(recs, "skipped")
+				if goldenOriginal {
+					hangRecs = append(hangRecs, "original decoder loops")
+				} else {
+					hangRecs = append(hangRecs, decodeRecord(NewDecoder().Decode(packet)))
+				}
 				continue
 			}
 			recs = append(recs, decodeRecord(dec.Decode(packet)))
 		}
 		g.add(fmt.Sprintf("fixture/chunk%d", chunk), recs)
+		if len(hangRecs) > 0 {
+			g.add(fmt.Sprintf("fixture-hang/chunk%d", chunk), hangRecs)
+		}
 	}
 
 	// Truncated frames and streams: every prefix of a frame through
@@ -286,7 +310,15 @@ func buildGolden(t *testing.T) *goldenSet {
 				data[r.next()%uint64(len(data))] = r.byte()
 			}
 		}
-		if mayHang(data) {
+		if oldDecoderHung(data) {
+			// Recorded apart, with fresh decoders only, so the shared
+			// decoder's history for the other entries is what it was when
+			// the original decoder recorded them.
+			recs := []string{"original decoder loops"}
+			if !goldenOriginal {
+				recs = []string{decodeRecord(NewDecoder().Decode(data)), decodeRecord(NewDecoder().DecodeFrame(data))}
+			}
+			g.add(fmt.Sprintf("garbage-hang/%03d", i), recs)
 			continue
 		}
 		recs := []string{decodeRecord(NewDecoder().Decode(data)), decodeRecord(shared.Decode(data))}

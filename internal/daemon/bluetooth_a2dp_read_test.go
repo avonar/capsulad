@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -179,6 +180,66 @@ func TestA2DPReaderStopsOnTransportEOF(t *testing.T) {
 	}
 	if s.lastPacketNS.Load() != 0 {
 		t.Fatal("a stopped stream kept receipt evidence")
+	}
+}
+
+// rtpSBCPacket wraps SBC frames in an RTP header and a non-fragmented A2DP
+// SBC payload header.
+func rtpSBCPacket(seq uint16, frameCount int, frames []byte) []byte {
+	p := []byte{0x80, 0x60, byte(seq >> 8), byte(seq), 0, 0, 0, 0, 0, 0, 0, 1, byte(frameCount)}
+	return append(p, frames...)
+}
+
+// silentSBCFrame is a valid 44.1 kHz mono, 16-block, 8-subband, bitpool 2
+// SBC frame of zero samples.
+var silentSBCFrame = []byte{0x9c, 0xb1, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+
+// TestA2DPReaderRecoversDecodePathPanic: a panic past the transport read
+// (here the mixer hand-off of a daemon without an audio manager, which
+// dereferences nil) must not crash the process. The stream stops through the
+// normal path: the reader ends, the slot is cleared and, the stream's
+// generation being current, the transport is released.
+func TestA2DPReaderRecoversDecodePathPanic(t *testing.T) {
+	file, peer := transportPair(t, syscall.SOCK_DGRAM, true)
+	s, sink, exited := newA2DPReadTestStream(t, file)
+	sendPacket(t, peer, rtpSBCPacket(1, 1, silentSBCFrame))
+	waitClosed(t, exited, "reader exit after the panic")
+	waitClosed(t, s.done, "stream stop after the panic")
+	if got := sink.releases.Load(); got != 1 {
+		t.Fatalf("releases = %d, want 1", got)
+	}
+	s.d.btStreamMu.Lock()
+	installed := s.d.btStream
+	s.d.btStreamMu.Unlock()
+	if installed != nil {
+		t.Fatal("the failed stream stayed installed")
+	}
+	recovered := 0
+	for _, e := range s.d.logs.Snapshot("") {
+		if strings.Contains(e.Message, "failed:") && strings.Contains(e.Message, "stopping it") {
+			recovered++
+		}
+	}
+	if recovered != 1 {
+		t.Fatalf("recovered-panic log lines = %d, want exactly 1", recovered)
+	}
+}
+
+// TestA2DPReaderSelfStopOfSupersededStreamKeepsTransport: a stream whose
+// generation is no longer current stops itself on a transport error without
+// releasing, because the transport BlueZ hands out belongs to the newer
+// generation.
+func TestA2DPReaderSelfStopOfSupersededStreamKeepsTransport(t *testing.T) {
+	file, peer := transportPair(t, syscall.SOCK_STREAM, true)
+	s, sink, exited := newA2DPReadTestStream(t, file)
+	s.d.btStreamMu.Lock()
+	s.d.btStreamGen++ // a newer connection took over
+	s.d.btStreamMu.Unlock()
+	_ = syscall.Shutdown(peer, syscall.SHUT_WR)
+	waitClosed(t, exited, "reader exit after EOF")
+	waitClosed(t, s.done, "stream stop after EOF")
+	if got := sink.releases.Load(); got != 0 {
+		t.Fatalf("superseded stream released the transport %d time(s)", got)
 	}
 }
 

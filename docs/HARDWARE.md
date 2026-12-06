@@ -383,6 +383,11 @@ created a transport on hardware; audible parity with the vendor chain is a liste
 The acquired transport fd is made non-blocking before it is wrapped, so the reader parks on the Go
 runtime poller between packets (no polling timer) and any stop path's `Close` wakes it. The decoder
 reuses its per-frame scratch; each packet allocates only the PCM slice handed to the mixer.
+Frames are validated before bit allocation: the bitpool must be 2..16×subbands (mono, dual
+channel) or 2..32×subbands (stereo, joint stereo) and inside the min/max bitpool of the transport's
+negotiated configuration. Malformed packets are dropped and reported at most once per 10 s with a
+count. A panic in the decode path is recovered: it is logged and the stream stops through the
+normal path, releasing the transport only while the stream's generation is current.
 
 **Volume.** The framework master is the listening level and the AVRCP absolute-volume register mirrors
 it in both directions. A volume the source reports (BlueZ `PropertiesChanged`, or the coalesced

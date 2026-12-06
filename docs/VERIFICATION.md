@@ -254,10 +254,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
   mode, block count, subband count, allocation method and rate at valid bitpools including the
   edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
-  result. The A2DP reader is covered on host socket pairs only: it parks on the runtime poller,
-  `stop` ends it promptly, transport EOF still stops the stream, an owner's close of a superseded
-  transport does not release the newer one, and an unpolled descriptor falls back to a reusable
-  10 ms timer. Readiness wake-ups on the real L2CAP transport are not yet observed on the device.
+  result. Over-budget bitpools (the former infinite loop, including misaligned cuts of the capture)
+  fail promptly, and the bit allocation terminates even with validation bypassed. The A2DP reader
+  is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
+  transport EOF still stops the stream, an owner's close of a superseded transport does not release
+  the newer one, a superseded stream's self-stop does not release either, a decode-path panic
+  becomes one log line and a normal stop, and an unpolled descriptor falls back to a reusable 10 ms
+  timer. Readiness wake-ups on the real L2CAP transport are not yet observed on the device.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).

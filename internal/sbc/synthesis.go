@@ -31,6 +31,9 @@ func (d *Decoder) decodeFrame(dst, frame []byte) ([]byte, int, int, error) {
 	if fi.frameLen == 0 || len(frame) < fi.frameLen {
 		return dst, 0, 0, errors.New("sbc: short frame")
 	}
+	if err := d.checkBitpool(fi); err != nil {
+		return dst, 0, 0, err
+	}
 	if !d.started || d.rate != fi.rate || d.channels != fi.channels || d.subbands != fi.subbands {
 		d.reset(fi.rate, fi.channels, fi.subbands)
 	}
