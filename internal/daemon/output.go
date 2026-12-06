@@ -222,6 +222,8 @@ type outputState struct {
 	// keeps a ticker's cadence across early state-change wakes and is
 	// cleared when nothing animates.
 	frameAt time.Time
+	// reassertAt is when the ring baseline was last re-checked.
+	reassertAt time.Time
 }
 
 // outputLoop renders the selected presentation into the physical backend.
@@ -335,7 +337,16 @@ func (d *Daemon) outputStep(st *outputState, now time.Time) outputPlan {
 	if d.stockVolume != nil {
 		plan.stockVolume = d.advanceStockVolume(now)
 	}
-	d.updateSystemRing()
+	if ring := d.systemRing(); ring != nil {
+		// The ring app pushes its baseline itself whenever its state changes;
+		// the writer retries a push that failed and re-checks on the liveness
+		// beat instead of on every frame.
+		if ring.retryPending() || now.Sub(st.reassertAt) >= outputBeat {
+			st.reassertAt = now
+			ring.reassert()
+		}
+		plan.retry = ring.retryPending()
+	}
 	last := st.last
 	for _, info := range d.resources {
 		var (
