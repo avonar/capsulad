@@ -214,6 +214,7 @@ type Daemon struct {
 	user       *settings.UserStore
 	autoMu     sync.Mutex
 	autoLvl    map[string]float64
+	autoWake   chan struct{} // wakes autoBrightnessLoop on a brightness-mode change
 	appCfg     *settings.AppStore
 	reg        *registry.Registry
 	sup        *supervisor.Supervisor
@@ -724,6 +725,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.startWakewordEngine()
 
 	d.autoLvl = map[string]float64{}
+	d.autoWake = make(chan struct{}, 1)
 	d.live = newLiveness()
 	d.wd = newWatchdogSupervisor(cfg.RunDir, logs, cfg.Watchdog, cfg.Profile.Watchdog, cfg.WatchdogOpen, d.live)
 

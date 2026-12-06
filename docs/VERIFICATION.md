@@ -467,6 +467,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
   sends the current state, each change within 100 ms, nothing while nothing changes (including a
   recompute of another resource), and converges on the latest revision after a blocked send.
+- The auto-brightness step (host, `-race`) reports a fade only while a level differs from its
+  target, wakes the writer for each moved level, reads the sensor at most once per poll interval,
+  and a brightness-mode change wakes the loop. The loop's wakeup rate on a device is not measured.
 
 The current daemon reports **Unverified** for all installed apps. A simulator gRPC regression
 covers a native package with declared evidence, a native package without it, a built-in app, and

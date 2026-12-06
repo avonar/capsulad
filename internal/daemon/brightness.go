@@ -5,6 +5,7 @@ import (
 	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
+	"capsulad/internal/backend"
 	"capsulad/internal/backend/profile"
 	"capsulad/internal/settings"
 )
@@ -99,6 +100,12 @@ func (d *Daemon) resetAutoLevels(prev, next *settings.UserSettings) {
 		delete(d.autoLvl, id)
 	}
 	d.autoMu.Unlock()
+	// A dropped level is re-adopted on the brightness loop's next step, which
+	// may otherwise be asleep until its next sample.
+	select {
+	case d.autoWake <- struct{}{}:
+	default:
+	}
 }
 
 // effectiveBrightness resolves the brightness for one resource: the constant
@@ -128,7 +135,10 @@ func (d *Daemon) effectiveBrightness(resourceID string) (float64, bool) {
 }
 
 // autoBrightnessLoop samples the ambient sensor once a second and animates the
-// auto-managed resources toward the stock curve.
+// auto-managed resources toward the stock curve. It runs at the animation tick
+// only while a level is still moving toward its target; otherwise it sleeps
+// until the next sample, or until a brightness-mode change wakes it so a
+// re-enabled automatic display adopts its target as promptly as before.
 func (d *Daemon) autoBrightnessLoop() {
 	curve := d.profile().Brightness
 	sensors := d.dev.Sensors()
@@ -141,68 +151,108 @@ func (d *Daemon) autoBrightnessLoop() {
 			}
 		}
 	}
-	tick := time.NewTicker(curve.Tick)
-	defer tick.Stop()
-	lastSample := time.Time{}
-	targets := map[string]float64{}
-	warned := false
+	timer := time.NewTimer(curve.Tick)
+	defer timer.Stop()
+	st := autoBrightnessState{targets: map[string]float64{}}
 	for {
+		fired := false
 		select {
 		case <-d.ctx.Done():
 			return
-		case <-tick.C:
+		case <-timer.C:
+			fired = true
+		case <-d.autoWake:
 		}
-		values := d.user.Get().Values
-		if time.Since(lastSample) >= curve.PollInterval {
-			lastSample = time.Now()
-			if haveSensor {
-				if lux, ok := sensors.Read("sensor.ambient_light"); ok {
-					target, valid := autoBrightness(curve, lux)
-					if !valid {
-						// ParseFloat accepts "nan"/"inf" and a sensor can return
-						// a transient negative; none of those mean darkness.
-						// Keep the last good target instead of blanking.
+		if !fired && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		animating := d.autoBrightnessStep(&st, curve, sensors, haveSensor, time.Now())
+		// Sleep to the next sample unless a level is still fading, and never
+		// longer than the sample interval so ambient changes are followed as
+		// before.
+		wait := curve.Tick
+		if !animating {
+			if wait = time.Until(st.lastSample.Add(curve.PollInterval)); wait < curve.Tick {
+				wait = curve.Tick
+			}
+		}
+		timer.Reset(wait)
+	}
+}
+
+// autoBrightnessState is the loop's private state across steps.
+type autoBrightnessState struct {
+	lastSample time.Time
+	targets    map[string]float64
+	warned     bool
+}
+
+// autoBrightnessStep samples when due and moves each auto-managed level one
+// animation step toward its target. It reports whether any level still
+// differs from its target, i.e. whether the next tick has work to do.
+func (d *Daemon) autoBrightnessStep(st *autoBrightnessState, curve profile.Brightness, sensors backend.Sensors, haveSensor bool, now time.Time) bool {
+	values := d.user.Get().Values
+	hold := false
+	if now.Sub(st.lastSample) >= curve.PollInterval {
+		st.lastSample = now
+		if haveSensor {
+			lux, ok := sensors.Read("sensor.ambient_light")
+			if !ok {
+				// No reading this interval: keep animating toward the last
+				// good targets.
+			} else if target, valid := autoBrightness(curve, lux); !valid {
+				// ParseFloat accepts "nan"/"inf" and a sensor can return a
+				// transient negative; none of those mean darkness. Keep the
+				// last good target instead of blanking, and skip this step.
+				hold = true
+			} else {
+				for _, info := range d.resources {
+					if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
 						continue
 					}
-					for _, info := range d.resources {
-						if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
-							continue
-						}
-						if values.BrightnessMode[info.ResourceId] != settings.BrightnessAuto {
-							continue
-						}
-						prev, known := targets[info.ResourceId]
-						// Stock only re-applies when the calculated value moves by
-						// more than five percentage points.
-						if known && math.Abs(prev-target) <= curve.Deadband {
-							continue
-						}
-						targets[info.ResourceId] = target
-						d.logs.Infof("brightness", "", "auto brightness %.0f%% for ambient %.1f lux", target*100, lux)
+					if values.BrightnessMode[info.ResourceId] != settings.BrightnessAuto {
+						continue
 					}
+					prev, known := st.targets[info.ResourceId]
+					// Stock only re-applies when the calculated value moves by
+					// more than five percentage points.
+					if known && math.Abs(prev-target) <= curve.Deadband {
+						continue
+					}
+					st.targets[info.ResourceId] = target
+					d.logs.Infof("brightness", "", "auto brightness %.0f%% for ambient %.1f lux", target*100, lux)
 				}
-			} else if !warned {
-				d.logs.Warnf("brightness", "", "auto brightness requested but no ambient-light sensor exists; using constant values")
-				warned = true
 			}
-		}
-		d.autoMu.Lock()
-		changed := false
-		for id, target := range targets {
-			if values.BrightnessMode[id] != settings.BrightnessAuto {
-				continue
-			}
-			current, ok := d.autoLvl[id]
-			if !ok {
-				current = target // the first sample applies immediately
-			}
-			next := stepToward(current, target, curve.AnimationStep)
-			d.autoLvl[id] = next
-			changed = changed || !ok || next != current
-		}
-		d.autoMu.Unlock()
-		if changed {
-			d.wakeOutput("")
+		} else if !st.warned {
+			d.logs.Warnf("brightness", "", "auto brightness requested but no ambient-light sensor exists; using constant values")
+			st.warned = true
 		}
 	}
+	animating, changed := false, false
+	d.autoMu.Lock()
+	for id, target := range st.targets {
+		if values.BrightnessMode[id] != settings.BrightnessAuto {
+			continue
+		}
+		current, ok := d.autoLvl[id]
+		if hold {
+			animating = animating || !ok || current != target
+			continue
+		}
+		if !ok {
+			current = target // the first sample applies immediately
+		}
+		next := stepToward(current, target, curve.AnimationStep)
+		d.autoLvl[id] = next
+		changed = changed || !ok || next != current
+		animating = animating || next != target
+	}
+	d.autoMu.Unlock()
+	if changed {
+		d.wakeOutput("")
+	}
+	return animating
 }
