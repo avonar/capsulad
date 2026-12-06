@@ -8,12 +8,14 @@ package settings
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"capsulad/internal/discovery"
@@ -595,6 +597,12 @@ func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	}
 }
 
+// writeAtomic replaces path with data so that a crash leaves either the old or
+// the new complete document. The temporary file is synced before the rename
+// (no empty or partial file after power loss), and the directory is synced
+// after it: without that the rename itself may not survive a power cut, and a
+// commit already reported as successful (a provider "none" choice, a host
+// name, a saved volume) could silently revert at the next boot.
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -621,7 +629,26 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes a completed rename in dir durable. A file system that cannot
+// sync a directory descriptor (EINVAL/ENOTSUP) has nothing more to offer, so
+// that is not an error; any other failure is.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	cerr := d.Close()
+	if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
+	}
+	return cerr
 }
 
 // --- per-application settings ---------------------------------------------

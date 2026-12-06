@@ -449,6 +449,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   restored a browser volume change from 60% to 61% after restarting the daemon. A settings-store
   test held the disk writer during a volume burst, then checked that the final revision was
   written and that an unrelated settings save retained the latest volume.
+- Settings files are replaced with a synced temporary file and a rename, and the containing
+  directory is synced after the rename (host: the settings suite passes with the directory sync;
+  durability across a power cut on the unit's file system is not tested).
 - A host sink test observed no device open without PCM, the complete submitted tail at idle,
   and a fresh sink for the next stream. A real child pipe test checked that EOF drains submitted
   bytes. Simulator output tests checked blank restoration, static content updates and brightness.
