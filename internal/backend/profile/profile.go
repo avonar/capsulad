@@ -235,6 +235,49 @@ type Memory struct {
 	GCPercent   int
 }
 
+// WakewordTraining shapes the short-lived process that fits a wake-word
+// classifier next to the running daemon (internal/wakeword/trainworker). Zero
+// fields leave the runtime or kernel default.
+type WakewordTraining struct {
+	// HeapLimitMB and GCPercent are the child's own Go heap envelope.
+	HeapLimitMB int
+	GCPercent   int
+	// MaxProcs caps the child's GOMAXPROCS; 0 uses every core.
+	MaxProcs int
+	// Nice (0..19) and Batch (Linux SCHED_BATCH) lower every child thread
+	// below the daemon's audio, LED and inference threads.
+	Nice  int
+	Batch bool
+	// OOMScoreAdj (Linux, 0..1000) makes the kernel OOM killer choose the
+	// training before the daemon.
+	OOMScoreAdj int
+}
+
+// trainingWorkerBudget is the training envelope of every supported board.
+//
+// Memory: the in-daemon fit measured on the RK3308 grew the daemon from
+// 23,564 kB to 96,496 kB under its own 80 MiB / GOGC 50 envelope, so the fit
+// alone fits that envelope; giving the child the same 80 MiB soft limit and
+// GOGC 50 keeps its GC behaviour (and its duration) where it was measured,
+// while the daemon now stays near its ~25 MB idle set. Together they need
+// about what the single process needed, plus one more Go runtime, on a board
+// with 240-256 MiB. oom_score_adj 500 makes the child, not the daemon, the
+// kernel's first choice if PulseAudio or apps push the board out of memory.
+//
+// CPU: the fit is user-visible (about eleven minutes on four A35 cores). Nice
+// 10 plus SCHED_BATCH gives each daemon thread roughly nine times the weight
+// of a child thread, so capture, LEDs and inference preempt the fit without
+// taking a core away from it permanently; capping GOMAXPROCS at 3 would
+// lengthen the parallel stages by up to a third for little extra headroom.
+var trainingWorkerBudget = WakewordTraining{
+	HeapLimitMB: 80,
+	GCPercent:   50,
+	MaxProcs:    0,
+	Nice:        10,
+	Batch:       true,
+	OOMScoreAdj: 500,
+}
+
 // Brightness is the ambient-light curve recovered from the stock agent.
 type Brightness struct {
 	Scale    float64
@@ -275,7 +318,9 @@ type Profile struct {
 	Deploy       Deploy
 	Architecture Architecture
 	Memory       Memory
-	Brightness   Brightness
+	// WakewordTraining shapes the wake-word training child process.
+	WakewordTraining WakewordTraining
+	Brightness       Brightness
 	// MuteIndicator describes the framework's muted microphone ring capture.
 	MuteIndicator MuteIndicator
 
@@ -393,6 +438,7 @@ var RK3308Rev4Stock = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
+	WakewordTraining: trainingWorkerBudget,
 	Brightness: Brightness{
 		Scale:         19.9375, // 0x419f806b
 		Lambda:        0.05,    // 0x3d4ccccd
@@ -511,9 +557,10 @@ var RK3308FatStock = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
-	Brightness:      RK3308Rev4Stock.Brightness,
-	MuteIndicator:   MuteIndicator{Start: 4, Count: 4, NoFade: true},
-	VendorProcesses: []string{"sysmon", "voice-agent"},
+	WakewordTraining: trainingWorkerBudget,
+	Brightness:       RK3308Rev4Stock.Brightness,
+	MuteIndicator:    MuteIndicator{Start: 4, Count: 4, NoFade: true},
+	VendorProcesses:  []string{"sysmon", "voice-agent"},
 }
 
 // Simulator is the neutral development profile. It keeps the same display
@@ -555,5 +602,6 @@ var Simulator = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
-	Brightness: RK3308Rev4Stock.Brightness,
+	WakewordTraining: trainingWorkerBudget,
+	Brightness:       RK3308Rev4Stock.Brightness,
 }
