@@ -300,8 +300,16 @@ func (d *Daemon) startBluetoothStream(address string) {
 			return
 		}
 		if d.btStream != nil {
+			// Unreachable while the generation is unchanged: a start only
+			// begins with no stream installed and btStreamStart set, which
+			// keeps every other start out, and only the goroutine holding
+			// this generation installs one. (BlueZ also refuses a second
+			// Acquire of an owned transport.) Should it ever happen, the
+			// installed stream owns the transport: discard this one
+			// without releasing it.
+			d.btStreamStart = false
 			d.btStreamMu.Unlock()
-			stream.stop()
+			stream.stopWithoutRelease()
 			return
 		}
 		if stream.stopped() {
