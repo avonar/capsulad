@@ -74,6 +74,19 @@ feedback.
   window (`schedule_enabled` with local `HH:MM` bounds) turns the baseline into an explicit blank
   frame outside those hours while volume, mute, alert and application captures keep priority; the
   selected effect returns at the next boundary without reopening the presentation.
+- **Physical writer pacing.** The output loop is the only display/ring writer and it steps only
+  when the output can have changed: immediately after a routing, content, brightness or settings
+  change (at most once per 33 ms, or 16.6 ms on RK3308 boards); every 33 ms while a built-in
+  effect animates by itself (breathe, spinner, pulse, rainbow, comet, sparkle, thinking, error,
+  an indicator's fade-in); at each frame boundary of a timed stock table; every 16.6 ms while
+  the stock volume indication plays; and 33 ms after a failed driver write until it succeeds.
+  Static content — raw frames, blanks, faces, `static`, the stock listening palette, a ring
+  switched off by its active window — is written once and then not rewritten. Effects are a
+  function of elapsed time, so a change of step rate never restarts or shifts an effect's phase.
+  Each step is also the hardware watchdog's liveness beat, so an idle writer still steps at
+  least once a second (a quarter of the armed stall window when that is shorter) without
+  rewriting unchanged output. The last frame written before the writer sleeps is the correct one,
+  including the explicit blank after a release.
 - **Provider stop and recovery.** A killed, crashed or framework-disconnected selected default
   provider (display, ring or assistant) is restarted immediately; later abnormal exits back off
   1/2/4/8 s and the manifest does not need `restart_on_failure`. Backoff resets only after 30 s of
@@ -287,8 +300,9 @@ feedback.
   mute and alert indications already do); its release returns the explicit blank frame, so the
   durable choice is a dark baseline, not a ban on framework feedback.
   The timeline is a 0.7 s clockwise fill, a 0.7 s full-ring hold and a 0.5 s smooth fade: about
-  1.9 s total, deliberately not the ten-second jingle. Content updates run every 30 ms under the
-  output loop's 33 ms writer tick, so the transition is bounded by the physical writer. The writer
+  1.9 s total, deliberately not the ten-second jingle. Content updates run every 30 ms; each
+  wakes the physical writer, which samples them at most once per 33 ms (16.6 ms on RK3308), so the
+  transition is bounded by the physical writer. The writer
   starts before that lifetime begins, so a cold boot with slow boot-app spawning cannot consume the
   fill. The introduction mirrors the cue's own decision rather than a second rule: the installation
   marker is written only after the cue reaches the mixer, so a boot whose audio path cannot open

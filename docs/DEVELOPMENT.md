@@ -719,7 +719,9 @@ app/web checks pass; a reset during the direct daemon write can leave a truncate
 ### The watchdog window
 
 `capsulad` owns `/dev/watchdog` while it runs and feeds it **only while the output loop keeps
-stepping**. Both the keepalive cadence and the gate are derived from the interval the driver
+stepping**. The loop otherwise sleeps while output cannot change, so it always steps at least once
+a second, or every quarter of the stall window when that is shorter, even with static or no
+output. Both the keepalive cadence and the gate are derived from the interval the driver
 actually reports (`WDIOC_GETTIMEOUT`): the cadence is a third of it, capped at 2 s, and the stall
 window is half of it, capped at 10 s, so both stay strictly inside the timer the hardware runs —
 a fixed window would either miss a short timer or reset a long one. A driver that reports nothing

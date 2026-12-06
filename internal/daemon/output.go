@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,8 @@ func (d *Daemon) applyRouting(resourceID string) {
 	signature := sel.SelectedAppID + "\x00" + sel.SelectedPresentation + "\x00" + sel.SelectedCaptureID
 	d.lastSel[resourceID] = signature
 	d.selMu.Unlock()
+	// Wake the physical writer; it re-reads the router's current state.
+	d.output.kick()
 	if prev != signature {
 		d.logs.Infof("routing", sel.SelectedAppID,
 			"%s selected app=%s presentation=%s reason=%s capture=%s",
@@ -122,158 +125,350 @@ func (s *ringSubmissionState) status(expected ringSubmission) indicationStatus {
 	return indicationReady
 }
 
+// Output pacing. The loop writes only when something it renders can have
+// changed: a state-change wake (routing, content, brightness, settings, the
+// volume indication), the next frame of content that animates by itself, the
+// next boundary of a timed table, a retry after a failed write, or the
+// liveness beat. It never steps faster than outputMinInterval.
+const (
+	// outputFrameInterval samples continuously animated framework effects
+	// (breathe, spinner, …). It is the writer's historical rate on every
+	// platform without a stock volume table.
+	outputFrameInterval = 33 * time.Millisecond
+	// outputStockVolumeInterval is the stock volume tables' recorded 16.6 ms
+	// cadence. The writer runs at it only while that indication is active.
+	outputStockVolumeInterval = 16600 * time.Microsecond
+	// outputBeat bounds how long the writer may sleep. Every step beats the
+	// liveness gauge the hardware watchdog gates on, so an idle speaker keeps
+	// proving progress; outputBeatInterval clamps it to the stall window.
+	outputBeat = time.Second
+	// outputTimelineSlack lands a timed-table wake just after the boundary it
+	// targets, so a timer that fires on time never samples the old frame.
+	outputTimelineSlack = 500 * time.Microsecond
+)
+
+// wakeSignal wakes one sleeping loop after a state change. The zero value is
+// ready: the buffered channel is created on first use, so a test daemon built
+// as a literal needs no wiring. One pending token is enough because the loop
+// re-reads all state on every step; a change made while a step runs leaves a
+// token behind, so no change is lost between reading and sleeping.
+type wakeSignal struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (s *wakeSignal) wait() <-chan struct{} {
+	s.once.Do(func() { s.ch = make(chan struct{}, 1) })
+	return s.ch
+}
+
+// kick requests one loop step. It never blocks.
+func (s *wakeSignal) kick() {
+	s.once.Do(func() { s.ch = make(chan struct{}, 1) })
+	select {
+	case s.ch <- struct{}{}:
+	default:
+	}
+}
+
+// outputSignal wakes the physical writer after a state change.
+type outputSignal struct {
+	wakeSignal
+	// steps counts completed writer steps (diagnostics and tests).
+	steps atomic.Uint64
+}
+
+// outputPlan is what one writer step learned about when output can next
+// change without a state-change wake.
+type outputPlan struct {
+	// continuous: some selected content animates by itself.
+	continuous bool
+	// stockVolume: the stock volume indication is active and advances at its
+	// recorded cadence.
+	stockVolume bool
+	// nextNS: earliest d.clock time a selected timed table changes; 0 none.
+	nextNS uint64
+	// retry: a write (or the ring baseline push) failed and must be retried.
+	retry bool
+}
+
+// outputMinInterval is the platform's fastest writer step: the stock volume
+// cadence where that table can play, the historical 33 ms everywhere else.
+func (d *Daemon) outputMinInterval() time.Duration {
+	if d.stockVolume != nil {
+		return outputStockVolumeInterval
+	}
+	return outputFrameInterval
+}
+
+// outputBeatInterval is the longest the writer sleeps. It stays at a quarter
+// of the hardware watchdog's stall window (itself at most half the armed
+// timeout), so an idle but healthy speaker is never reset.
+func (d *Daemon) outputBeatInterval() time.Duration {
+	beat := outputBeat
+	if quarter := d.wd.livenessWindow() / 4; quarter < beat {
+		beat = quarter
+	}
+	if floor := d.outputMinInterval(); beat < floor {
+		beat = floor
+	}
+	return beat
+}
+
+// outputState is the writer's private bookkeeping across steps.
+type outputState struct {
+	last map[string]*lastWrite
+	// frameAt is the next frame-grid deadline while content animates; it
+	// keeps a ticker's cadence across early state-change wakes and is
+	// cleared when nothing animates.
+	frameAt time.Time
+}
+
 // outputLoop renders the selected presentation into the physical backend.
 // Effects are executed here so apps do not need to stream animation frames.
+// Rendering is a function of state and time, so the step rate changes only
+// how often output is sampled, never an effect's phase.
 func (d *Daemon) outputLoop() {
-	interval := 33 * time.Millisecond
-	if d.stockVolume != nil {
-		interval = 16600 * time.Microsecond
+	var settingsCh <-chan settings.UserSnapshot
+	if d.user != nil {
+		// Brightness lives in the settings store; the subscription only wakes
+		// the writer, which re-reads current values rather than the snapshot.
+		_, ch, cancel := d.user.Watch()
+		defer cancel()
+		settingsCh = ch
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	wake := d.output.wait()
+	minGap := d.outputMinInterval()
 	// Seed the gauge with the loop's own start so a slow daemon bootstrap does
-	// not read as a hung runtime before the first tick.
+	// not read as a hung runtime before the first step.
 	d.live.beat()
-	last := map[string]*lastWrite{}
+	st := &outputState{last: map[string]*lastWrite{}}
+	timer := time.NewTimer(minGap)
+	defer timer.Stop()
+	var lastStep time.Time
 	for {
+		fired := false
 		select {
 		case <-d.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
+			fired = true
+		case <-wake:
+		case _, ok := <-settingsCh:
+			if !ok {
+				settingsCh = nil
+			}
 		}
+		if !fired && !timer.Stop() {
+			// Pre-1.23 timer semantics (go.mod): drain a concurrent expiry so
+			// the Reset below cannot leave a stale value behind.
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		now := time.Now()
+		if !lastStep.IsZero() {
+			// Cap the step rate at the platform's writer interval: content
+			// streamed faster than that is sampled, as it always was.
+			if early := lastStep.Add(minGap).Sub(now); early > 0 {
+				timer.Reset(early)
+				continue
+			}
+		}
+		lastStep = now
 		// The hardware watchdog reads this as the daemon's liveness: the output
 		// loop is the physical writer, so a step that stops completing is
 		// exactly the failure the timer exists to end.
 		d.live.beat()
-		if d.stockVolume != nil {
-			d.advanceStockVolume(time.Now())
+		plan := d.outputStep(st, now)
+		d.output.steps.Add(1)
+		timer.Reset(d.outputDelay(st, plan, now))
+	}
+}
+
+// outputDelay turns a step's plan into the time until the next step: the
+// earliest of the next animation frame, the next timed-table boundary, a
+// failed-write retry and the liveness beat.
+func (d *Daemon) outputDelay(st *outputState, plan outputPlan, now time.Time) time.Duration {
+	wait := d.outputBeatInterval()
+	if plan.retry && outputFrameInterval < wait {
+		wait = outputFrameInterval
+	}
+	if plan.continuous || plan.stockVolume {
+		interval := outputFrameInterval
+		if plan.stockVolume {
+			interval = outputStockVolumeInterval
 		}
-		d.updateSystemRing()
-		for _, info := range d.resources {
-			var (
-				key  string
-				seg  backend.SegmentDevice
-				ring backend.RingDevice
-			)
-			switch info.Kind {
-			case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
-				seg = d.dev.Segment()
-				key = info.ResourceId
-			case frameworkv1.ResourceKind_RESOURCE_LED_RING:
-				ring = d.dev.Ring()
-				key = info.ResourceId
-			default:
-				continue
-			}
-			if seg == nil && ring == nil {
-				continue
-			}
-			b, present := d.effectiveBrightness(key)
-			if !present {
-				b = 1 // missing entries default to full brightness
-			}
-			sel := d.router.Current(info.ResourceId)
-			p, _ := d.pres.Get(sel.SelectedPresentation)
-			var updateNS uint64
+		if st.frameAt.IsZero() || st.frameAt.Sub(now) > interval {
+			st.frameAt = now.Add(interval)
+		}
+		// Keep the grid like a ticker: skip missed frames, never bunch them.
+		for !st.frameAt.After(now) {
+			st.frameAt = st.frameAt.Add(interval)
+		}
+		if until := st.frameAt.Sub(now); until < wait {
+			wait = until
+		}
+	} else {
+		st.frameAt = time.Time{}
+	}
+	if plan.nextNS != 0 {
+		var until time.Duration
+		if nowNS := d.clock.NowNS(); plan.nextNS > nowNS {
+			until = time.Duration(plan.nextNS - nowNS)
+		}
+		if until += outputTimelineSlack; until < wait {
+			wait = until
+		}
+	}
+	if floor := d.outputMinInterval(); wait < floor {
+		wait = floor
+	}
+	return wait
+}
+
+// outputStep writes every resource whose physical state differs from what it
+// should be now, and reports when that can next change by itself.
+func (d *Daemon) outputStep(st *outputState, now time.Time) outputPlan {
+	var plan outputPlan
+	if d.stockVolume != nil {
+		plan.stockVolume = d.advanceStockVolume(now)
+	}
+	d.updateSystemRing()
+	last := st.last
+	for _, info := range d.resources {
+		var (
+			key  string
+			seg  backend.SegmentDevice
+			ring backend.RingDevice
+		)
+		switch info.Kind {
+		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
+			seg = d.dev.Segment()
+			key = info.ResourceId
+		case frameworkv1.ResourceKind_RESOURCE_LED_RING:
+			ring = d.dev.Ring()
+			key = info.ResourceId
+		default:
+			continue
+		}
+		if seg == nil && ring == nil {
+			continue
+		}
+		b, present := d.effectiveBrightness(key)
+		if !present {
+			b = 1 // missing entries default to full brightness
+		}
+		sel := d.router.Current(info.ResourceId)
+		p, _ := d.pres.Get(sel.SelectedPresentation)
+		var updateNS uint64
+		if p != nil {
+			updateNS = p.LastUpdateNS()
+		}
+		lw := last[key]
+		if lw == nil {
+			lw = &lastWrite{}
+			last[key] = lw
+		}
+		ownershipChanged := !lw.valid || lw.presentation != sel.SelectedPresentation || lw.capture != sel.SelectedCaptureID
+		brightnessChanged := !lw.valid || lw.brightness != b
+		if seg != nil {
+			var cells []uint16
+			var colonTop, colonBottom, rendered bool
 			if p != nil {
-				updateNS = p.LastUpdateNS()
+				cells, colonTop, colonBottom, rendered = p.RenderSegment(seg.Caps())
 			}
-			lw := last[key]
-			if lw == nil {
-				lw = &lastWrite{}
-				last[key] = lw
+			if !rendered {
+				if lw.blankCells == nil {
+					lw.blankCells = make([]uint16, seg.Caps().DigitCount)
+				}
+				cells, colonTop, colonBottom = lw.blankCells, false, false
 			}
-			ownershipChanged := !lw.valid || lw.presentation != sel.SelectedPresentation || lw.capture != sel.SelectedCaptureID
-			brightnessChanged := !lw.valid || lw.brightness != b
-			if seg != nil {
-				var cells []uint16
-				var colonTop, colonBottom, rendered bool
-				if p != nil {
-					cells, colonTop, colonBottom, rendered = p.RenderSegment(seg.Caps())
-				}
-				if !rendered {
-					if lw.blankCells == nil {
-						lw.blankCells = make([]uint16, seg.Caps().DigitCount)
-					}
-					cells, colonTop, colonBottom = lw.blankCells, false, false
-				}
-				if !ownershipChanged && !brightnessChanged &&
-					colonTop == lw.colonTop && colonBottom == lw.colonBottom &&
-					slices.Equal(cells, lw.cells) {
-					continue
-				}
-				if err := seg.WriteSegment(backend.SegmentFrame{
-					Cells: cells, Colon: colonTop && colonBottom,
-					ColonTop: colonTop, ColonBottom: colonBottom, Brightness: b,
-				}); err != nil {
-					d.logWriteError(lw, info.ResourceId, err)
-					continue
-				}
-				lw.cells, lw.colonTop, lw.colonBottom = cells, colonTop, colonBottom
+			if !ownershipChanged && !brightnessChanged &&
+				colonTop == lw.colonTop && colonBottom == lw.colonBottom &&
+				slices.Equal(cells, lw.cells) {
+				continue
 			}
+			if err := seg.WriteSegment(backend.SegmentFrame{
+				Cells: cells, Colon: colonTop && colonBottom,
+				ColonTop: colonTop, ColonBottom: colonBottom, Brightness: b,
+			}); err != nil {
+				plan.retry = true
+				d.logWriteError(lw, info.ResourceId, err)
+				continue
+			}
+			lw.cells, lw.colonTop, lw.colonBottom = cells, colonTop, colonBottom
+		}
+		if ring != nil {
+			var pixels []backend.RGB
+			var rendered bool
+			stock := d.stockVolume != nil && d.stockVolumePixels(sel.SelectedPresentation, &lw.stockPixels)
+			if stock {
+				pixels, rendered = lw.stockPixels[:], true
+			} else if p != nil {
+				var schedule presentations.RingSchedule
+				pixels, rendered, schedule = p.RenderRingScheduled(ring.Caps(), d.clock.NowNS())
+				plan.continuous = plan.continuous || schedule.Continuous
+				if schedule.NextNS != 0 && (plan.nextNS == 0 || schedule.NextNS < plan.nextNS) {
+					plan.nextNS = schedule.NextNS
+				}
+			}
+			if !rendered {
+				if lw.blankPixels == nil {
+					lw.blankPixels = make([]backend.RGB, ring.Caps().PixelCount)
+				}
+				pixels = lw.blankPixels
+			}
+			fat := d.dev.Platform() == backend.PlatformFatCapsulaStock
+			if !ownershipChanged && !brightnessChanged && slices.Equal(pixels, lw.pixels) &&
+				(!fat || lw.updateNS == updateNS) {
+				continue
+			}
+			frame := backend.RingFrame{Pixels: pixels, Brightness: b}
+			var err error
+			if fat {
+				err = d.ringSubmission.writeFatRing(ring, frame, ringSubmission{
+					resource: key, presentation: sel.SelectedPresentation,
+					capture: sel.SelectedCaptureID, updateNS: updateNS, brightness: b,
+				})
+			} else {
+				err = ring.WriteRing(frame)
+			}
+			if err != nil {
+				lw.valid = false
+				plan.retry = true
+				d.logWriteError(lw, info.ResourceId, err)
+				continue
+			}
+			if stock {
+				lw.stockLast = lw.stockPixels
+				lw.pixels = lw.stockLast[:]
+			} else {
+				lw.pixels = pixels
+			}
+		}
+		lw.valid = true
+		lw.brightness = b
+		lw.updateNS = updateNS
+		lw.presentation, lw.capture = sel.SelectedPresentation, sel.SelectedCaptureID
+		// Ownership and brightness transitions are always recorded. Opt-in
+		// animation samples are bounded to four records/second/resource;
+		// the normal rotating log remains bounded on the device.
+		if ownershipChanged || brightnessChanged || (d.cfg.OutputTrace && time.Since(lw.traceAt) >= 250*time.Millisecond) {
+			lw.traceAt = time.Now()
 			if ring != nil {
-				var pixels []backend.RGB
-				var rendered bool
-				stock := d.stockVolume != nil && d.stockVolumePixels(sel.SelectedPresentation, &lw.stockPixels)
-				if stock {
-					pixels, rendered = lw.stockPixels[:], true
-				} else if p != nil {
-					pixels, rendered = p.RenderRing(ring.Caps(), d.clock.NowNS())
-				}
-				if !rendered {
-					if lw.blankPixels == nil {
-						lw.blankPixels = make([]backend.RGB, ring.Caps().PixelCount)
-					}
-					pixels = lw.blankPixels
-				}
-				fat := d.dev.Platform() == backend.PlatformFatCapsulaStock
-				if !ownershipChanged && !brightnessChanged && slices.Equal(pixels, lw.pixels) &&
-					(!fat || lw.updateNS == updateNS) {
-					continue
-				}
-				frame := backend.RingFrame{Pixels: pixels, Brightness: b}
-				var err error
-				if fat {
-					err = d.ringSubmission.writeFatRing(ring, frame, ringSubmission{
-						resource: key, presentation: sel.SelectedPresentation,
-						capture: sel.SelectedCaptureID, updateNS: updateNS, brightness: b,
-					})
-				} else {
-					err = ring.WriteRing(frame)
-				}
-				if err != nil {
-					lw.valid = false
-					d.logWriteError(lw, info.ResourceId, err)
-					continue
-				}
-				if stock {
-					lw.stockLast = lw.stockPixels
-					lw.pixels = lw.stockLast[:]
-				} else {
-					lw.pixels = pixels
-				}
-			}
-			lw.valid = true
-			lw.brightness = b
-			lw.updateNS = updateNS
-			lw.presentation, lw.capture = sel.SelectedPresentation, sel.SelectedCaptureID
-			// Ownership and brightness transitions are always recorded. Opt-in
-			// animation samples are bounded to four records/second/resource;
-			// the normal rotating log remains bounded on the device.
-			if ownershipChanged || brightnessChanged || (d.cfg.OutputTrace && time.Since(lw.traceAt) >= 250*time.Millisecond) {
-				lw.traceAt = time.Now()
-				if ring != nil {
-					d.logs.Infof("output", sel.SelectedAppID,
-						"%s wrote presentation=%s capture=%s brightness=%.4f pixels=%v",
-						key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.pixels)
-				} else {
-					d.logs.Infof("output", sel.SelectedAppID,
-						"%s wrote presentation=%s capture=%s brightness=%.4f cells=%v colon_top=%v colon_bottom=%v",
-						key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.cells, lw.colonTop, lw.colonBottom)
-				}
+				d.logs.Infof("output", sel.SelectedAppID,
+					"%s wrote presentation=%s capture=%s brightness=%.4f pixels=%v",
+					key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.pixels)
+			} else {
+				d.logs.Infof("output", sel.SelectedAppID,
+					"%s wrote presentation=%s capture=%s brightness=%.4f cells=%v colon_top=%v colon_bottom=%v",
+					key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.cells, lw.colonTop, lw.colonBottom)
 			}
 		}
 	}
+	return plan
 }
 
 func (d *Daemon) logWriteError(lw *lastWrite, resourceID string, err error) {

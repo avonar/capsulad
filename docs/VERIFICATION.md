@@ -359,6 +359,15 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- Physical writer pacing (host, simulator backend, `-race`): a scripted sequence on a manual
+  clock writes the same backend frames as the previous per-tick writer (explicit blanks with no
+  selection and after release, static frames once, brightness changes, effect samples equal to
+  the effect at its elapsed time); effect phase is unchanged across 16.6 ms, 33 ms and 1 s step
+  gaps; the real loop takes no step for 300 ms of static output, writes a content, settings
+  brightness or release change within 250 ms, samples an animation at about 30 steps/s, retries a
+  failed write without another event, and keeps the liveness gauge fresh at a quarter of a 400 ms
+  stall window with and without a presentation. Timed stock tables report their exact frame
+  boundaries. Wakeup rates on a device and physical frame timing under load are not measured.
 
 ## Environmental limits and unavailable paths
 
