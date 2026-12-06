@@ -222,7 +222,7 @@ type Manager struct {
 	playbacks      map[string]*Playback
 	captures       map[string]*capture
 	conversations  map[string]conversation
-	preroll        []prerollEntry
+	preroll        prerollRing
 	sink           backend.Sink
 	source         backend.Source
 	lastProgress   uint64
@@ -244,10 +244,62 @@ type Manager struct {
 
 // prerollEntry keeps the bounded pre-activation history in both provenances:
 // app captures request the processed tap, while an explicit raw capture and
-// compatibility diagnostics can still see the physical stream.
+// compatibility diagnostics can still see the physical stream. Both chunks are
+// held by value; their PCM shares the one per-chunk allocation.
 type prerollEntry struct {
-	raw       Chunk
-	processed *Chunk
+	raw          Chunk
+	processed    Chunk
+	hasProcessed bool
+}
+
+// prerollRing is the rolling pre-roll window: a ring of entries with a running
+// byte total, so adding a chunk and evicting the oldest are O(1). It grows only
+// when short reads put more chunks than its capacity inside the window.
+type prerollRing struct {
+	entries []prerollEntry
+	head, n int
+	bytes   int
+}
+
+func (r *prerollRing) len() int { return r.n }
+
+func (r *prerollRing) at(i int) *prerollEntry {
+	i += r.head
+	if i >= len(r.entries) {
+		i -= len(r.entries)
+	}
+	return &r.entries[i]
+}
+
+// add appends e and evicts from the front while the window exceeds limit
+// bytes of raw PCM, always keeping the newest entry.
+func (r *prerollRing) add(e prerollEntry, limit int) {
+	if r.n == len(r.entries) {
+		grown := make([]prerollEntry, max(64, 2*len(r.entries)))
+		for i := range r.n {
+			grown[i] = *r.at(i)
+		}
+		r.entries, r.head = grown, 0
+	}
+	*r.at(r.n) = e
+	r.n++
+	r.bytes += len(e.raw.PCM)
+	for r.bytes > limit && r.n > 1 {
+		old := &r.entries[r.head]
+		r.bytes -= len(old.raw.PCM)
+		*old = prerollEntry{} // release the PCM to the collector
+		r.head++
+		if r.head == len(r.entries) {
+			r.head = 0
+		}
+		r.n--
+	}
+}
+
+// reset empties the window and drops its PCM references.
+func (r *prerollRing) reset() {
+	clear(r.entries)
+	r.head, r.n, r.bytes = 0, 0, 0
 }
 
 type conversation struct {
@@ -470,7 +522,7 @@ func (m *Manager) BlockCapture() {
 	m.muteGeneration++
 	m.muted = true
 	m.resetDSP = true
-	m.preroll = m.preroll[:0]
+	m.preroll.reset()
 	captures := make([]*capture, 0, len(m.captures))
 	for _, ch := range m.frameSinks {
 	drain:
@@ -530,7 +582,7 @@ func (m *Manager) setMutedAtGeneration(muted bool, generation uint64) {
 	if !muted && generation == m.muteGeneration {
 		// A newer mute invalidates this unmute even while hardware is blocked.
 		m.resetDSP = true
-		m.preroll = m.preroll[:0]
+		m.preroll.reset()
 		m.muted = false
 	}
 	m.mu.Unlock()
@@ -912,195 +964,233 @@ func (l *masterLimiter) next(peak float32) float32 {
 	return l.gain
 }
 
-func (m *Manager) mixLoop() {
+// mixer holds the mix loop's scratch, sized once. tick is the whole per-tick
+// path; with streams playing it allocates nothing except the playback progress
+// events emitted every 250 ms (one small event per stream, by API contract a
+// pointer handed to the consumer). Queue reads, decoding, resampling, mixing
+// and the sink write reuse these buffers.
+type mixer struct {
+	m        *Manager
+	frames   int
+	pcm      []byte
+	mix      []float32
+	appMix   []float32
+	stream   []float32
+	fadeStep float64
+	lim      masterLimiter
+	// Per-tick snapshots, reused for their capacity.
+	playbacks []*Playback
+	apps      []string
+	convs     []string
+}
+
+func (m *Manager) newMixer() *mixer {
 	rate := m.out.RateHz
 	channels := m.out.Channels
 	frames := rate * mixFrameMS / 1000
+	return &mixer{
+		m:      m,
+		frames: frames,
+		pcm:    make([]byte, frames*channels*2),
+		mix:    make([]float32, frames*channels),
+		// Per-app accumulation scratch: each app's streams are summed here
+		// and the sum is clamped before it reaches the master mix, so the
+		// master volume is a ceiling on every app's contribution rather than
+		// a gain applied after all apps have already added themselves into
+		// one buffer.
+		appMix: make([]float32, frames*channels),
+		// One stream's resampled quantum (the resampler emits stereo).
+		stream:    make([]float32, frames*2),
+		fadeStep:  float64(mixFrameMS) / float64(m.opts.DuckFadeMS),
+		lim:       newMasterLimiter(rate),
+		playbacks: make([]*Playback, 0, 16),
+		apps:      make([]string, 0, 8),
+		convs:     make([]string, 0, 4),
+	}
+}
+
+func (m *Manager) mixLoop() {
+	x := m.newMixer()
 	ticker := time.NewTicker(time.Duration(mixFrameMS) * time.Millisecond)
 	defer ticker.Stop()
-	pcm := make([]byte, frames*channels*2)
-	mix := make([]float32, frames*channels)
-	// Per-app accumulation scratch: each app's streams are summed here and the
-	// sum is clamped before it reaches the master mix, so the master volume is
-	// a ceiling on every app's contribution rather than a gain applied after
-	// all apps have already added themselves into one buffer.
-	appMix := make([]float32, frames*channels)
-	// One stream's resampled quantum (the resampler emits stereo).
-	stream := make([]float32, frames*2)
-	fadeStep := float64(mixFrameMS) / float64(m.opts.DuckFadeMS)
-	lim := newMasterLimiter(rate)
-	// Reused across ticks: the steady-state mixer path allocates nothing.
-	playbacks := make([]*Playback, 0, 16)
-	apps := make([]string, 0, 8)
-	convs := make([]string, 0, 4)
 	for {
 		select {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		for i := range mix {
-			mix[i] = 0
-		}
-		m.mu.Lock()
-		playbacks = playbacks[:0]
-		for _, p := range m.playbacks {
-			playbacks = append(playbacks, p)
-		}
-		masterGain := m.masterGain
-		cueID := m.cueID
-		anyConversation := len(m.conversations) > 0
-		convs = convs[:0]
-		for id := range m.conversations {
-			convs = append(convs, id)
-		}
-		sink := m.sink
-		m.mu.Unlock()
+		x.tick()
+	}
+}
 
-		apps = apps[:0]
-		var cuePlayback *Playback
-		if cueID != "" {
-			// The microphone indication owns the mixer. Only the cue stream's
-			// app is grouped, so every other playback is frozen without being
-			// fed and cannot mask or delay the cue.
-			for _, p := range playbacks {
-				if p.id == cueID {
-					cuePlayback = p
-					apps = append(apps, p.appID)
-					break
-				}
-			}
-		} else {
-			for _, p := range playbacks {
-				if indexOf(apps, p.appID) < 0 {
-					apps = append(apps, p.appID)
-				}
+func (x *mixer) tick() {
+	m, frames, pcm, mix, appMix, stream, fadeStep := x.m, x.frames, x.pcm, x.mix, x.appMix, x.stream, x.fadeStep
+	lim := &x.lim
+	playbacks, apps, convs := x.playbacks, x.apps, x.convs
+	for i := range mix {
+		mix[i] = 0
+	}
+	m.mu.Lock()
+	playbacks = playbacks[:0]
+	for _, p := range m.playbacks {
+		playbacks = append(playbacks, p)
+	}
+	masterGain := m.masterGain
+	cueID := m.cueID
+	anyConversation := len(m.conversations) > 0
+	convs = convs[:0]
+	for id := range m.conversations {
+		convs = append(convs, id)
+	}
+	sink := m.sink
+	m.mu.Unlock()
+
+	apps = apps[:0]
+	var cuePlayback *Playback
+	if cueID != "" {
+		// The microphone indication owns the mixer. Only the cue stream's
+		// app is grouped, so every other playback is frozen without being
+		// fed and cannot mask or delay the cue.
+		for _, p := range playbacks {
+			if p.id == cueID {
+				cuePlayback = p
+				apps = append(apps, p.appID)
+				break
 			}
 		}
-
-		for _, appID := range apps {
-			for i := range appMix {
-				appMix[i] = 0
-			}
-			mixed := false
-			for _, p := range playbacks {
-				if p.appID != appID {
-					continue
-				}
-				isCue := cueID != "" && p.id == cueID
-				if cueID != "" && !isCue {
-					continue
-				}
-				closed, paused, drained := p.service(frames)
-				if closed {
-					continue
-				}
-				isActiveConv := indexOf(convs, p.conversationID) >= 0
-
-				target := 1.0
-				if !isCue && anyConversation && (p.conversationID == "" || !isActiveConv) {
-					target = m.opts.DuckGain
-				}
-				p.mu.Lock()
-				if p.gain < target {
-					p.gain = math.Min(target, p.gain+fadeStep)
-				} else if p.gain > target {
-					p.gain = math.Max(target, p.gain-fadeStep)
-				}
-				gain := p.gain
-				trim := p.trim
-				p.mu.Unlock()
-
-				// A half-closed stream closes only after the resampler produced
-				// its last output frame on an earlier tick: the queued tail drains.
-				if drained {
-					m.closePlayback(p.id)
-					continue
-				}
-				if paused {
-					continue
-				}
-				p.conv.pull(stream)
-				p.mu.Lock()
-				p.framesPlayed += uint64(frames)
-				p.mu.Unlock()
-				scale := float32(gain * trim)
-				for i := range appMix {
-					appMix[i] += stream[i] * scale
-				}
-				mixed = true
-			}
-			if !mixed {
-				continue
-			}
-			for i, v := range appMix {
-				// One app cannot exceed full scale no matter how many streams
-				// it opened; non-finite values cannot leave the app bus.
-				switch {
-				case v != v:
-					v = 0
-				case v > 1:
-					v = 1
-				case v < -1:
-					v = -1
-				}
-				mix[i] += v
-			}
-		}
-
-		gainMaster := float32(masterGain)
-		cueNonzero := false
-		for i := 0; i < len(mix); i += 2 {
-			l := finite32(mix[i] * gainMaster)
-			r := finite32(mix[i+1] * gainMaster)
-			// The tapered master gain is applied once, here, after every app
-			// has contributed at most its ceiling.
-			peak := abs32(l)
-			if a := abs32(r); a > peak {
-				peak = a
-			}
-			gain := lim.next(peak)
-			l *= gain
-			r *= gain
-			// Existing full-scale hard clamp, retained as the final safety net.
-			// The limiter holds the bus at its threshold, so it should be a
-			// no-op; non-finite samples were already replaced with silence.
-			if l > 1 {
-				l = 1
-			} else if l < -1 {
-				l = -1
-			}
-			if r > 1 {
-				r = 1
-			} else if r < -1 {
-				r = -1
-			}
-			left, right := int16(l*32767), int16(r*32767)
-			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(left))
-			binary.LittleEndian.PutUint16(pcm[(i+1)*2:], uint16(right))
-			cueNonzero = cueNonzero || (cueID != "" && (left != 0 || right != 0))
-		}
-		if sink != nil {
-			if err := sink.WritePCM(pcm); err != nil {
-				m.logs.Warnf("audio", "", "hardware playback write failed: %v", err)
-			} else if cueNonzero && cuePlayback != nil {
-				cuePlayback.mu.Lock()
-				cuePlayback.audibleWrite = true
-				cuePlayback.mu.Unlock()
-			}
-		}
-
-		now := m.clock.NowNS()
-		if now-m.lastProgress >= uint64(progressPeriod) {
-			m.lastProgress = now
-			for _, p := range playbacks {
-				p.mu.Lock()
-				prog := Progress{FramesPlayed: p.framesPlayed, FramesQueued: uint64(p.queuedBytes / p.format.BytesPerFrame())}
-				p.mu.Unlock()
-				p.emit(PlaybackEvent{Progress: &prog})
+	} else {
+		for _, p := range playbacks {
+			if indexOf(apps, p.appID) < 0 {
+				apps = append(apps, p.appID)
 			}
 		}
 	}
+
+	for _, appID := range apps {
+		for i := range appMix {
+			appMix[i] = 0
+		}
+		mixed := false
+		for _, p := range playbacks {
+			if p.appID != appID {
+				continue
+			}
+			isCue := cueID != "" && p.id == cueID
+			if cueID != "" && !isCue {
+				continue
+			}
+			closed, paused, drained := p.service(frames)
+			if closed {
+				continue
+			}
+			isActiveConv := indexOf(convs, p.conversationID) >= 0
+
+			target := 1.0
+			if !isCue && anyConversation && (p.conversationID == "" || !isActiveConv) {
+				target = m.opts.DuckGain
+			}
+			p.mu.Lock()
+			if p.gain < target {
+				p.gain = math.Min(target, p.gain+fadeStep)
+			} else if p.gain > target {
+				p.gain = math.Max(target, p.gain-fadeStep)
+			}
+			gain := p.gain
+			trim := p.trim
+			p.mu.Unlock()
+
+			// A half-closed stream closes only after the resampler produced
+			// its last output frame on an earlier tick: the queued tail drains.
+			if drained {
+				m.closePlayback(p.id)
+				continue
+			}
+			if paused {
+				continue
+			}
+			p.conv.pull(stream)
+			p.mu.Lock()
+			p.framesPlayed += uint64(frames)
+			p.mu.Unlock()
+			scale := float32(gain * trim)
+			for i := range appMix {
+				appMix[i] += stream[i] * scale
+			}
+			mixed = true
+		}
+		if !mixed {
+			continue
+		}
+		for i, v := range appMix {
+			// One app cannot exceed full scale no matter how many streams
+			// it opened; non-finite values cannot leave the app bus.
+			switch {
+			case v != v:
+				v = 0
+			case v > 1:
+				v = 1
+			case v < -1:
+				v = -1
+			}
+			mix[i] += v
+		}
+	}
+
+	gainMaster := float32(masterGain)
+	cueNonzero := false
+	for i := 0; i < len(mix); i += 2 {
+		l := finite32(mix[i] * gainMaster)
+		r := finite32(mix[i+1] * gainMaster)
+		// The tapered master gain is applied once, here, after every app
+		// has contributed at most its ceiling.
+		peak := abs32(l)
+		if a := abs32(r); a > peak {
+			peak = a
+		}
+		gain := lim.next(peak)
+		l *= gain
+		r *= gain
+		// Existing full-scale hard clamp, retained as the final safety net.
+		// The limiter holds the bus at its threshold, so it should be a
+		// no-op; non-finite samples were already replaced with silence.
+		if l > 1 {
+			l = 1
+		} else if l < -1 {
+			l = -1
+		}
+		if r > 1 {
+			r = 1
+		} else if r < -1 {
+			r = -1
+		}
+		left, right := int16(l*32767), int16(r*32767)
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(left))
+		binary.LittleEndian.PutUint16(pcm[(i+1)*2:], uint16(right))
+		cueNonzero = cueNonzero || (cueID != "" && (left != 0 || right != 0))
+	}
+	if sink != nil {
+		if err := sink.WritePCM(pcm); err != nil {
+			m.logs.Warnf("audio", "", "hardware playback write failed: %v", err)
+		} else if cueNonzero && cuePlayback != nil {
+			cuePlayback.mu.Lock()
+			cuePlayback.audibleWrite = true
+			cuePlayback.mu.Unlock()
+		}
+	}
+
+	now := m.clock.NowNS()
+	if now-m.lastProgress >= uint64(progressPeriod) {
+		m.lastProgress = now
+		for _, p := range playbacks {
+			p.mu.Lock()
+			prog := Progress{FramesPlayed: p.framesPlayed, FramesQueued: uint64(p.queuedBytes / p.format.BytesPerFrame())}
+			p.mu.Unlock()
+			p.emit(PlaybackEvent{Progress: &prog})
+		}
+	}
+	// Keep the grown capacity, not the stream references.
+	clear(playbacks)
+	x.playbacks, x.apps, x.convs = playbacks[:0], apps[:0], convs[:0]
 }
 
 // indexOf reports the position of want in list, or -1. The lists it serves are
@@ -1344,14 +1434,14 @@ func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversat
 	c.emit(CaptureEvent{Started: &Started{StreamID: c.id, Format: format,
 		WatchdogMS: uint32(m.opts.WatchdogGraceMS), ProcessingTap: tap}})
 	if activationID != "" {
-		pre := make([]prerollEntry, len(m.preroll))
-		copy(pre, m.preroll)
 		frameBytes := format.BytesPerFrame()
 		var lost uint64
-		for _, entry := range pre {
+		attached := m.preroll.len()
+		for i := range attached {
+			entry := m.preroll.at(i)
 			ch := entry.raw
-			if c.processed && entry.processed != nil {
-				ch = *entry.processed
+			if c.processed && entry.hasProcessed {
+				ch = entry.processed
 			}
 			cp := ch
 			if !c.emit(CaptureEvent{Chunk: &cp}) {
@@ -1373,7 +1463,7 @@ func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversat
 			m.logs.Warnf("audio", appID, "capture stream=%s pre-roll truncated: %d frames not queued", c.id, lost)
 		}
 		m.logs.Infof("audio", appID, "capture stream=%s attached %d pre-roll chunks for activation=%s tap=%s",
-			c.id, len(pre), activationID, tapName(tap))
+			c.id, attached, activationID, tapName(tap))
 	}
 	m.captures[c.id] = c
 	m.mu.Unlock()
@@ -1490,7 +1580,10 @@ func (m *Manager) captureLoop() {
 		frames = 320
 	}
 	buf := make([]byte, frames*format.BytesPerFrame())
+	prerollLimit := prerollMS * format.RateHz / 1000 * format.BytesPerFrame()
 	proc := newCaptureProcessor(format, m.opts.CaptureDSP)
+	// Reused across chunks; cleared after each fan-out so it pins no capture.
+	subs := make([]*capture, 0, 4)
 	seq := uint64(0)
 	firstFrame := uint64(0)
 	discontinuity := false
@@ -1513,7 +1606,7 @@ func (m *Manager) captureLoop() {
 				proc.reset()
 			}
 			m.mu.Lock()
-			m.preroll = m.preroll[:0]
+			m.preroll.reset()
 			m.mu.Unlock()
 			m.logs.Warnf("audio", "", "capture read failed: %v", err)
 			time.Sleep(100 * time.Millisecond)
@@ -1532,20 +1625,30 @@ func (m *Manager) captureLoop() {
 		seq++
 		frameCount := uint32(n / format.BytesPerFrame())
 		now := m.clock.NowNS()
-		chunk := Chunk{Sequence: seq, FirstFrame: firstFrame,
-			MonotonicNS: now, Frames: frameCount, PCM: append([]byte(nil), buf[:n]...),
-			Discontinuity: discontinuity}
-		// The processed tap is a separate bounded copy: the raw chunk remains
-		// available to an explicit raw application capture, while framework
-		// frame subscribers receive the processed frame below.
-		var processed *Chunk
+		// One allocation per chunk holds the raw copy and the processed
+		// output side by side. It cannot be a reused buffer: the slices are
+		// retained for the one-second pre-roll and handed to subscribers
+		// (frame channels, capture event queues, gRPC marshalling) whose
+		// lifetimes the loop does not control, so overwriting a pooled buffer
+		// would change audio a consumer still holds. The raw copy is needed
+		// because the read buffer is reused; the processed one because the
+		// processed tap is what app capture and wakeword consume.
+		width := n
 		if proc != nil {
-			pcm := make([]byte, n)
-			proc.process(pcm, buf[:n])
-			p := chunk
-			p.PCM = pcm
-			p.ProcessingTap = CaptureProcessingTap
-			processed = &p
+			width = 2 * n
+		}
+		store := make([]byte, width)
+		copy(store, buf[:n])
+		chunk := Chunk{Sequence: seq, FirstFrame: firstFrame,
+			MonotonicNS: now, Frames: frameCount, PCM: store[:n:n],
+			Discontinuity: discontinuity}
+		var processed Chunk
+		hasProcessed := proc != nil
+		if hasProcessed {
+			proc.process(store[n:], buf[:n])
+			processed = chunk
+			processed.PCM = store[n:]
+			processed.ProcessingTap = CaptureProcessingTap
 		}
 		firstFrame += uint64(frameCount)
 		discontinuity = false
@@ -1554,7 +1657,7 @@ func (m *Manager) captureLoop() {
 		// subscriber observes the same processed samples as application
 		// capture and wakeword inference; the raw chunk is not offered here.
 		var frame Frame
-		if processed != nil {
+		if hasProcessed {
 			frame = Frame{PCM: processed.PCM, RateHz: format.RateHz, Sequence: seq,
 				Discontinuity: processed.Discontinuity, ProcessingTap: CaptureProcessingTap}
 		} else {
@@ -1573,10 +1676,10 @@ func (m *Manager) captureLoop() {
 			default: // consumer is behind; sequence gap exposes the dropped audio
 			}
 		}
-		m.addPrerollLocked(chunk, processed)
+		m.preroll.add(prerollEntry{raw: chunk, processed: processed, hasProcessed: hasProcessed}, prerollLimit)
 		gain := m.masterGain
 		muted := m.muted
-		subs := make([]*capture, 0, len(m.captures))
+		subs = subs[:0]
 		for _, c := range m.captures {
 			subs = append(subs, c)
 		}
@@ -1615,8 +1718,8 @@ func (m *Manager) captureLoop() {
 				continue
 			}
 			out := chunk
-			if c.processed && processed != nil {
-				out = *processed
+			if c.processed && hasProcessed {
+				out = processed
 			}
 			out.Discontinuity = out.Discontinuity || discon
 			out.DroppedFrames = dropped
@@ -1631,6 +1734,7 @@ func (m *Manager) captureLoop() {
 				c.emit(CaptureEvent{Notice: &Notice{Code: "CLIENT_TOO_SLOW", Detail: "audio consumer is not draining chunks"}})
 			}
 		}
+		clear(subs)
 	}
 }
 
@@ -1640,19 +1744,6 @@ func (m *Manager) consumeDSPReset() bool {
 	reset := m.resetDSP
 	m.resetDSP = false
 	return reset
-}
-
-func (m *Manager) addPrerollLocked(c Chunk, processed *Chunk) {
-	m.preroll = append(m.preroll, prerollEntry{raw: c, processed: processed})
-	limit := prerollMS * m.dev.CaptureFormat().RateHz / 1000 * m.dev.CaptureFormat().BytesPerFrame()
-	total := 0
-	for _, item := range m.preroll {
-		total += len(item.raw.PCM)
-	}
-	for total > limit && len(m.preroll) > 1 {
-		total -= len(m.preroll[0].raw.PCM)
-		m.preroll = m.preroll[1:]
-	}
 }
 
 // BeginConversation marks a ducking lifetime.

@@ -193,7 +193,7 @@ func TestMuteDrainsQueuedFramesAndDiscardsSpanningRead(t *testing.T) {
 	default:
 	}
 	m.mu.Lock()
-	preroll := len(m.preroll)
+	preroll := m.preroll.len()
 	m.mu.Unlock()
 	if preroll != 0 {
 		t.Fatalf("spanning read populated pre-roll: %d", preroll)
@@ -240,7 +240,7 @@ func TestFrameContinuityAfterDroppedChunksAndSourceErrors(t *testing.T) {
 		t.Fatalf("dropped audio is not visible: sequences %d, %d", first.Sequence, next.Sequence)
 	}
 	m.mu.Lock()
-	last := m.preroll[len(m.preroll)-1].raw
+	last := m.preroll.at(m.preroll.len() - 1).raw
 	m.mu.Unlock()
 	if last.FirstFrame != 480 {
 		t.Fatalf("partial reads corrupted frame position: got %d, want 480", last.FirstFrame)

@@ -452,6 +452,21 @@ func TestCueTrimStillApplies(t *testing.T) {
 	}
 }
 
+// receiverName is the base type name of a method's receiver, or empty.
+func receiverName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return ""
+	}
+	t := fn.Recv.List[0].Type
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = star.X
+	}
+	if id, ok := t.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
 // TestOnlyMixLoopWritesPCM is the architecture guard for "master volume is a
 // ceiling": the only place the daemon submits mixed PCM to a sink is the mixer
 // loop. A new fast path that skips the master/limiter stage fails here.
@@ -504,7 +519,8 @@ func TestOnlyMixLoopWritesPCM(t *testing.T) {
 				if fn.Name.Name == "WritePCM" {
 					return true
 				}
-				if strings.HasPrefix(rel, filepath.Join("internal", "audio")) && fn.Name.Name == "mixLoop" {
+				// The loop's body is the mixer's tick method.
+				if strings.HasPrefix(rel, filepath.Join("internal", "audio")) && fn.Name.Name == "tick" && receiverName(fn) == "mixer" {
 					return true
 				}
 				pos := fset.Position(call.Pos())

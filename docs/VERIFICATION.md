@@ -123,6 +123,9 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   750 ms (or 1 MiB) of input, writers block beyond it, a longer write is admitted piecewise, a
   half-close drains every queued frame, and an abort discards the queue and unblocks writers and
   control callers. Not yet observed on the unit.
+- Allocation guards (host): the mixer tick with three streams playing (44.1 kHz, 48 kHz float,
+  24 kHz ducked) allocates nothing; a capture chunk allocates one block for its raw and processed
+  PCM, plus one event per app capture. Device heap behaviour under these paths is not measured.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
