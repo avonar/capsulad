@@ -119,6 +119,10 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. Fat uses
   the separately recovered stock PulseAudio curve; the above taper values do not apply there.
   These are digital-output measurements; perceived loudness is unmeasured.
+- The playback queue bound is host-tested with controlled mixer ticks: each stream holds at most
+  750 ms (or 1 MiB) of input, writers block beyond it, a longer write is admitted piecewise, a
+  half-close drains every queued frame, and an abort discards the queue and unblocks writers and
+  control callers. Not yet observed on the unit.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 

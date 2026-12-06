@@ -190,7 +190,14 @@ func (d *Daemon) playRecordingCue(ctx context.Context) error {
 		d.audio.BeginIndicationCue(p.ID())
 		defer d.audio.EndIndicationCue(p.ID())
 	}
+	// The mixer admits the three-second cue as it plays (the playback queue
+	// is bounded by duration), so cancellation must also abort a blocked Write.
+	stopOnCancel := context.AfterFunc(ctx, p.Close)
+	defer stopOnCancel()
 	if err := p.Write(countdownCuePCM(format)); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("play start tones: %w", err)
 	}
 	p.CloseInput()

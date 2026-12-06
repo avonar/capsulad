@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"capsulad/internal/backend"
@@ -29,8 +28,22 @@ import (
 )
 
 const (
-	mixFrameMS    = 10
-	playbackQueue = 32
+	mixFrameMS = 10
+	// playbackQueueMS bounds each playback stream's daemon-side queue by audio
+	// duration. 750 ms keeps the radio's 500 ms pacing cushion plus one 200 ms
+	// chunk clear of the bound and gives a real-time producer (Bluetooth A2DP)
+	// at least the headroom the old 32-chunk queue gave it across a frozen
+	// mixer (the microphone cue). Writers block beyond it.
+	playbackQueueMS = 750
+	// maxPlaybackQueueBytes caps the queue for high-rate, many-channel or
+	// float formats, so one stream never holds more than 1 MiB of PCM.
+	maxPlaybackQueueBytes = 1 << 20
+	// playbackCommandQueue bounds pending FLUSH/PAUSE/RESUME commands.
+	playbackCommandQueue = 4
+	// maxPlaybackRateHz and maxPlaybackChannels bound the input formats the
+	// mixer accepts, so the queue and resampler bounds are bounded in bytes.
+	maxPlaybackRateHz   = 384000
+	maxPlaybackChannels = 8
 	// The capture event channel must hold the one-second pre-roll, which is
 	// emitted synchronously before the RPC reader starts: captureLoop produces
 	// 20 ms chunks, so the window is at most 50 chunks plus the Started event.
@@ -537,49 +550,52 @@ func (m *Manager) HardwareMute() bool {
 
 // --- playback --------------------------------------------------------------
 
-// A playbackChunk is one PCM write tagged with its publication order. The
-// order is what lets FLUSH discard only the audio written before it: a cue
-// written immediately after the command must not be swallowed by the same
-// mixer tick that applies the flush.
-type playbackChunk struct {
-	pcm []byte
-	seq uint64
-}
-
-// A playbackCommand carries a control command with the same publication order
-// as chunks. It is applied asynchronously by the mixer, so without that order
-// a FLUSH would clear audio the producer already published after it.
+// A playbackCommand is a control command tagged with the stream position at
+// which it was published: the number of bytes written before it. FLUSH
+// discards exactly the audio published before that position, so a cue written
+// immediately after the command is never swallowed by the tick that applies
+// the flush. Commands and PCM are published under the same lock, so the
+// position is the publication order.
 type playbackCommand struct {
 	cmd string
-	seq uint64
+	pos uint64
 }
 
 type Playback struct {
 	id, appID, runID, conversationID string
 	format                           backend.AudioFormat
 	events                           chan PlaybackEvent
-	in                               chan playbackChunk
-	ctl                              chan playbackCommand
 	done                             chan struct{}
 	conv                             *resampler
 
-	mgr          *Manager
-	feedFrames   int
-	mu           sync.Mutex
+	mgr *Manager
+	// space and ctlSpace carry one wake-up each from the mixer to a blocked
+	// writer or Control caller after it freed queue space or command slots.
+	space    chan struct{}
+	ctlSpace chan struct{}
+
+	mu sync.Mutex
+	// The queue is a ring of whole input-format frames, bounded by duration
+	// (queueCap bytes). It grows lazily up to queueCap, so a short cue never
+	// allocates the full bound. queuedBytes is its fill; written and consumed
+	// are the absolute stream positions of its tail and head.
+	queue       []byte
+	queueHead   int
+	queuedBytes int
+	queueCap    int
+	frameBytes  int
+	written     uint64
+	consumed    uint64
+	commands    [playbackCommandQueue]playbackCommand
+	numCommands int
+
 	closed       bool
-	queuedBytes  int
 	framesPlayed uint64
 	gain         float64
 	trim         float64
 	paused       bool
 	inputClosed  bool
 	audibleWrite bool
-
-	// nextSeq orders chunks against control commands for every producer of
-	// this stream. flushThrough is the newest FLUSH sequence the mixer has
-	// applied, and the mixer goroutine owns it; feed drops chunks below it.
-	nextSeq      atomic.Uint64
-	flushThrough uint64
 }
 
 func (p *Playback) ID() string                   { return p.id }
@@ -619,6 +635,8 @@ func (p *Playback) close(n Notice) {
 		return
 	}
 	p.closed = true
+	// Abort discards the queue; blocked writers are released by done.
+	p.queue, p.queueHead, p.queuedBytes = nil, 0, 0
 	select {
 	case p.events <- PlaybackEvent{Notice: &n}:
 	default:
@@ -628,30 +646,108 @@ func (p *Playback) close(n Notice) {
 	close(p.done)
 }
 
-// Write queues PCM with real backpressure: a stalled client blocks here rather
-// than growing daemon memory without bound.
+// playbackQueueBytes is the queue bound for one input format: playbackQueueMS
+// of audio, at most maxPlaybackQueueBytes, in whole frames, never less than
+// one frame.
+func playbackQueueBytes(format backend.AudioFormat) int {
+	frameBytes := format.BytesPerFrame()
+	frames := format.RateHz * playbackQueueMS / 1000
+	if frames*frameBytes > maxPlaybackQueueBytes {
+		frames = maxPlaybackQueueBytes / frameBytes
+	}
+	return max(frames, 1) * frameBytes
+}
+
+// wake delivers at most one pending wake-up without blocking.
+func wake(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// Write queues PCM with real backpressure. The queue is bounded by duration,
+// so Write returns only once every byte is queued: a chunk longer than the
+// free space is queued in whole-frame pieces as the mixer consumes, and a
+// stalled or paused stream blocks its writer rather than growing daemon
+// memory. A trailing partial frame is dropped, as the mixer has always done.
+// Close (or abort) unblocks the writer with an error; audio already queued is
+// then discarded.
 func (p *Playback) Write(pcm []byte) error {
 	if len(pcm) > maxPlaybackItem {
 		return fmt.Errorf("playback chunk exceeds %d bytes", maxPlaybackItem)
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return fmt.Errorf("playback stream is closed")
-	}
-	// Account before publishing: the mixer may consume immediately after the
-	// send, before this goroutine is scheduled again.
-	p.queuedBytes += len(pcm)
-	p.mu.Unlock()
-	chunk := playbackChunk{pcm: pcm, seq: p.nextSeq.Add(1)}
-	select {
-	case <-p.done:
+	pcm = pcm[:len(pcm)-len(pcm)%p.frameBytes]
+	for len(pcm) > 0 {
 		p.mu.Lock()
-		p.queuedBytes -= len(pcm)
+		if p.closed {
+			p.mu.Unlock()
+			return fmt.Errorf("playback stream is closed")
+		}
+		room := p.queueCap - p.queuedBytes
+		if room < p.frameBytes {
+			p.mu.Unlock()
+			select {
+			case <-p.space:
+			case <-p.done:
+			}
+			continue
+		}
+		n := min(room, len(pcm))
+		p.enqueueLocked(pcm[:n])
+		pcm = pcm[n:]
+		more := p.queueCap-p.queuedBytes >= p.frameBytes
 		p.mu.Unlock()
-		return fmt.Errorf("playback stream is closed")
-	case p.in <- chunk:
-		return nil
+		if more {
+			// Pass on a wake-up this writer may have consumed while space
+			// remains, so a second blocked writer is not stranded.
+			wake(p.space)
+		}
+	}
+	return nil
+}
+
+// enqueueLocked copies whole frames into the ring; the caller checked room.
+func (p *Playback) enqueueLocked(pcm []byte) {
+	need := p.queuedBytes + len(pcm)
+	if need > len(p.queue) {
+		size := max(len(p.queue)*2, need, 64*p.frameBytes)
+		size = min(size-size%p.frameBytes, p.queueCap)
+		grown := make([]byte, size)
+		p.readLocked(grown[:p.queuedBytes], false)
+		p.queue, p.queueHead = grown, 0
+	}
+	tail := p.queueHead + p.queuedBytes
+	if tail >= len(p.queue) {
+		tail -= len(p.queue)
+	}
+	n := copy(p.queue[tail:], pcm)
+	copy(p.queue, pcm[n:])
+	p.queuedBytes += len(pcm)
+	p.written += uint64(len(pcm))
+}
+
+// readLocked copies len(dst) bytes from the head of the ring into dst and,
+// when consume is set, removes them.
+func (p *Playback) readLocked(dst []byte, consume bool) {
+	n := copy(dst, p.queue[p.queueHead:min(p.queueHead+len(dst), len(p.queue))])
+	copy(dst[n:], p.queue)
+	if consume {
+		p.discardLocked(len(dst))
+	}
+}
+
+// discardLocked removes n queued bytes from the head of the ring.
+func (p *Playback) discardLocked(n int) {
+	n = min(n, p.queuedBytes)
+	p.queueHead += n
+	if p.queueHead >= len(p.queue) {
+		p.queueHead -= len(p.queue)
+	}
+	p.queuedBytes -= n
+	p.consumed += uint64(n)
+	if p.queuedBytes == 0 {
+		p.queueHead = 0
 	}
 }
 
@@ -672,15 +768,29 @@ func (p *Playback) SetTrim(v float64) {
 	p.mu.Unlock()
 }
 
-// Control queues one live-stream command. The send blocks until the mixer
-// accepts it (or the stream ends) because a silently dropped FLUSH would leave
-// the cue backlog audible and a dropped PAUSE/RESUME would contradict the
-// caller's state. Capacity is per stream and the mixer drains every tick.
+// Control queues one live-stream command. It blocks until a command slot is
+// free (or the stream ends) because a silently dropped FLUSH would leave the
+// cue backlog audible and a dropped PAUSE/RESUME would contradict the caller's
+// state. Capacity is per stream and the mixer drains every tick.
 func (p *Playback) Control(cmd string) {
-	command := playbackCommand{cmd: cmd, seq: p.nextSeq.Add(1)}
-	select {
-	case p.ctl <- command:
-	case <-p.done:
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if p.numCommands < len(p.commands) {
+			p.commands[p.numCommands] = playbackCommand{cmd: cmd, pos: p.written}
+			p.numCommands++
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
+		select {
+		case <-p.ctlSpace:
+		case <-p.done:
+			return
+		}
 	}
 }
 
@@ -694,13 +804,22 @@ func (m *Manager) OpenPlayback(appID, runID, endpointID string, format backend.A
 	if format.RateHz <= 0 || format.Channels <= 0 {
 		format = m.dev.PlaybackFormat()
 	}
+	if format.RateHz > maxPlaybackRateHz {
+		return nil, fmt.Errorf("unsupported sample rate %d Hz (maximum %d)", format.RateHz, maxPlaybackRateHz)
+	}
+	if format.Channels > maxPlaybackChannels {
+		return nil, fmt.Errorf("unsupported channel count %d (maximum %d)", format.Channels, maxPlaybackChannels)
+	}
+	out := m.outFmt()
 	p := &Playback{
 		id: ids.New("pbs"), appID: appID, runID: runID, conversationID: conversationID,
 		format:     format,
-		feedFrames: (format.RateHz*mixFrameMS+999)/1000 + 2,
-		events:     make(chan PlaybackEvent, 16), in: make(chan playbackChunk, playbackQueue),
-		ctl: make(chan playbackCommand, 4), done: make(chan struct{}),
-		conv: newResampler(format, m.outFmt()), gain: 1, trim: 1, mgr: m,
+		frameBytes: format.BytesPerFrame(),
+		queueCap:   playbackQueueBytes(format),
+		events:     make(chan PlaybackEvent, 16),
+		space:      make(chan struct{}, 1), ctlSpace: make(chan struct{}, 1),
+		done: make(chan struct{}),
+		conv: newResampler(format, out, out.RateHz*mixFrameMS/1000), gain: 1, trim: 1, mgr: m,
 	}
 	m.mu.Lock()
 	open := 0
@@ -806,6 +925,8 @@ func (m *Manager) mixLoop() {
 	// a ceiling on every app's contribution rather than a gain applied after
 	// all apps have already added themselves into one buffer.
 	appMix := make([]float32, frames*channels)
+	// One stream's resampled quantum (the resampler emits stereo).
+	stream := make([]float32, frames*2)
 	fadeStep := float64(mixFrameMS) / float64(m.opts.DuckFadeMS)
 	lim := newMasterLimiter(rate)
 	// Reused across ticks: the steady-state mixer path allocates nothing.
@@ -870,18 +991,11 @@ func (m *Manager) mixLoop() {
 				if cueID != "" && !isCue {
 					continue
 				}
-				p.drainControl()
-				p.feed()
-				p.mu.Lock()
-				if p.closed {
-					p.mu.Unlock()
+				closed, paused, drained := p.service(frames)
+				if closed {
 					continue
 				}
-				paused := p.paused
-				closedInput := p.inputClosed
-				queued := p.queuedBytes
 				isActiveConv := indexOf(convs, p.conversationID) >= 0
-				p.mu.Unlock()
 
 				target := 1.0
 				if !isCue && anyConversation && (p.conversationID == "" || !isActiveConv) {
@@ -897,21 +1011,22 @@ func (m *Manager) mixLoop() {
 				trim := p.trim
 				p.mu.Unlock()
 
-				starved := queued == 0 && closedInput
-				if starved && p.conv.srcFrames() == 0 {
+				// A half-closed stream closes only after the resampler produced
+				// its last output frame on an earlier tick: the queued tail drains.
+				if drained {
 					m.closePlayback(p.id)
 					continue
 				}
 				if paused {
 					continue
 				}
-				out := p.conv.pull(frames)
+				p.conv.pull(stream)
 				p.mu.Lock()
 				p.framesPlayed += uint64(frames)
 				p.mu.Unlock()
 				scale := float32(gain * trim)
 				for i := range appMix {
-					appMix[i] += out[i] * scale
+					appMix[i] += stream[i] * scale
 				}
 				mixed = true
 			}
@@ -1017,57 +1132,55 @@ func finite32(v float32) float32 {
 	return v
 }
 
-func (p *Playback) drainControl() {
-	for {
-		select {
-		case command := <-p.ctl:
-			switch command.cmd {
-			case "FLUSH":
-				// Only audio published before the command is discarded. The
-				// chunks that survive stay queued (published after it); feed
-				// drops the older ones in order on this same tick.
-				if command.seq > p.flushThrough {
-					p.flushThrough = command.seq
-				}
-				p.conv.reset()
-			case "PAUSE":
-				p.mu.Lock()
-				p.paused = true
-				p.mu.Unlock()
-			case "RESUME":
-				p.mu.Lock()
-				p.paused = false
-				p.mu.Unlock()
+// service applies the stream's pending commands and moves the next mixer
+// quantum from the queue into the resampler, under the same lock that orders
+// Write and Control, so a command and the PCM around it are seen in
+// publication order. It is called only by the mixer, which alone owns conv.
+// Only the frames the next pull needs leave the queue: draining it every tick
+// would turn the resampler into an unbounded second queue and defeat
+// backpressure, especially while paused.
+func (p *Playback) service(frames int) (closed, paused, drained bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return true, false, false
+	}
+	for i := range p.numCommands {
+		command := p.commands[i]
+		switch command.cmd {
+		case "FLUSH":
+			// Only audio published before the command is discarded. The
+			// resampler holds only earlier audio: everything it took was
+			// consumed before this command could be applied.
+			if command.pos > p.consumed {
+				p.discardLocked(int(command.pos - p.consumed))
+				wake(p.space)
 			}
-		default:
-			return
+			p.conv.reset()
+		case "PAUSE":
+			p.paused = true
+		case "RESUME":
+			p.paused = false
 		}
 	}
-}
-
-// feed moves only the next mixer quantum into the resampler. Draining the
-// entire channel on every tick would turn the resampler into an unbounded
-// second queue and defeat playback backpressure, especially while paused.
-// Chunks a FLUSH already covered are dropped here rather than deleted by the
-// command, because a chunk published after the FLUSH shares this queue.
-func (p *Playback) feed() {
-	for p.conv.srcFrames() < p.feedFrames {
-		select {
-		case chunk := <-p.in:
-			p.mu.Lock()
-			p.queuedBytes -= len(chunk.pcm)
-			if p.queuedBytes < 0 {
-				p.queuedBytes = 0
-			}
-			p.mu.Unlock()
-			if chunk.seq < p.flushThrough {
-				continue
-			}
-			p.conv.feed(chunk.pcm)
-		default:
-			return
-		}
+	if p.numCommands > 0 {
+		p.numCommands = 0
+		wake(p.ctlSpace)
 	}
+	if need := p.conv.need(frames); need > 0 && p.queuedBytes > 0 {
+		take := min(need*p.frameBytes, p.queuedBytes)
+		first := p.queue[p.queueHead:min(p.queueHead+take, len(p.queue))]
+		got := p.conv.write(first) * p.frameBytes
+		if got == len(first) && got < take {
+			got += p.conv.write(p.queue[:take-got]) * p.frameBytes
+		}
+		p.discardLocked(got)
+		wake(p.space)
+	}
+	if p.inputClosed && p.queuedBytes == 0 {
+		p.conv.finish()
+	}
+	return false, p.paused, p.conv.drained()
 }
 
 // --- capture ---------------------------------------------------------------
