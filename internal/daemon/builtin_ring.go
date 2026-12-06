@@ -30,6 +30,10 @@ type builtinRing struct {
 	running bool
 	runID   string
 	cancel  context.CancelFunc
+	// ctx is the current run generation's context. It is cancelled when the
+	// run is asked to stop (stop or daemon shutdown), which is what tells an
+	// orderly stream end apart from a failure.
+	ctx context.Context
 
 	client *builtinAppClient
 	pres   *appPresentation
@@ -125,7 +129,7 @@ func (r *builtinRing) start() error {
 	r.settingsRevision = 0
 	r.runID = r.d.SystemAppRunID(ringAppID)
 	ctx, cancel := context.WithCancel(r.d.ctx)
-	r.cancel = cancel
+	r.ctx, r.cancel = ctx, cancel
 	r.applied = ""
 	client := newBuiltinAppClient(r.d, ringAppID)
 	r.client = client
@@ -155,6 +159,11 @@ func (r *builtinRing) start() error {
 	}
 	r.mu.Unlock()
 	if err != nil {
+		if r.d.systemRunEnding(ctx) {
+			// Shutdown or a stop cancelled the open; not a failure.
+			r.d.logs.Debugf(ringAppID, "", "open baseline presentation ended by stop: %v", err)
+			return err
+		}
 		r.d.logs.Errorf(ringAppID, "", "open baseline presentation: %v", err)
 		return err
 	}
@@ -168,12 +177,21 @@ func (r *builtinRing) start() error {
 // failRun recovers an internal stream failure by failing this run; the daemon
 // schedules a bounded restart. Recovery is claimed at most once per run
 // generation: a callback from an earlier start or a normal stop is ignored.
+// A stream that ended because its run was asked to stop (its generation
+// context is cancelled, for example by daemon shutdown) is not a failure: the
+// supervisor stops that run normally.
 func (r *builtinRing) failRun(gen uint64, err error) {
 	r.failureMu.Lock()
 	r.mu.Lock()
 	if r.runGen != gen || !r.running || r.failedGen == gen {
 		r.mu.Unlock()
 		r.failureMu.Unlock()
+		return
+	}
+	if r.d.systemRunEnding(r.ctx) {
+		r.mu.Unlock()
+		r.failureMu.Unlock()
+		r.d.logs.Debugf(ringAppID, "", "internal stream ended while the run is stopping: %v", err)
 		return
 	}
 	r.failedGen = gen
