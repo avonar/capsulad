@@ -36,7 +36,7 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/sandbox` | Linux namespace/UID launcher and runtime discovery |
 | `internal/artifact`, `internal/manifest`, `internal/registry` | package format, manifest schema, installation |
 | `internal/assets` | shared read-only asset store |
-| `internal/websecurity` | self-signed TLS, Argon2id password, API keys, sessions |
+| `internal/websecurity` | self-signed TLS, Argon2id password (one 32 MiB derivation at a time, returned to the OS right after), API keys, sessions |
 | `internal/provenance` | Sigstore/GitHub attestation verification (verifier only with `-tags provenance`) |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |

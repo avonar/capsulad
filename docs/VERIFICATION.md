@@ -368,6 +368,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
   identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
   against a unit running this build has not been checked.
+- Argon2id memory return: `TestDeriveKeyReturnsWorkingMemory` measures Go-mapped heap after one
+  32 MiB derivation on the host — about 30-32 MiB above the pre-KDF baseline without the reclaim
+  (even after a GC), 0 MiB with it — and `TestReclaimCoalesces` bounds reclaims to one running
+  plus one queued pass. Device RSS after a login has not been measured on a unit.
 
 ## Environmental limits and unavailable paths
 
