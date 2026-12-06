@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -330,6 +331,12 @@ func (b *BlueZ) AcquireA2DP(ctx context.Context) (*A2DPTransport, error) {
 	if fd < 0 {
 		return nil, fmt.Errorf("acquire A2DP transport: invalid fd %d", fd)
 	}
+	// Non-blocking before wrapping: os.NewFile then registers the socket with
+	// the runtime poller, so the reader parks until a packet is ready and a
+	// Close from any stop path wakes it. A blocking fd would pin an OS thread
+	// in read(2) that Close cannot interrupt. PulseAudio's bluez5 sink does
+	// the same with the fd it acquires.
+	_ = syscall.SetNonblock(int(fd), true)
 	file := os.NewFile(uintptr(fd), "a2dp")
 	if file == nil {
 		return nil, fmt.Errorf("acquire A2DP transport: cannot wrap fd %d", fd)
