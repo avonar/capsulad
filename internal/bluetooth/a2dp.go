@@ -725,22 +725,40 @@ func A2DPSBCPayload(packet []byte) []byte {
 }
 
 // A2DPSBCPayloadFrames is A2DPSBCPayload plus the A2DP media header's frame
-// count, which a chunked decoder needs to discard a warm-up frame.
+// count. It ignores the fragmentation bits; the stream reader uses
+// A2DPMediaPayload and sbc.A2DPAssembler instead.
 func A2DPSBCPayloadFrames(packet []byte) ([]byte, int) {
-	if len(packet) < 13 || packet[0]>>6 != 2 {
+	_, payload, ok := A2DPMediaPayload(packet)
+	if !ok {
 		return nil, 0
 	}
+	// A2DP SBC media header: bits 3-0 are the number of frames; bits 7/6/5
+	// are F/S/L. A one-frame packet therefore has a zero high nibble.
+	frames := int(payload[0] & 0x0f)
+	return payload[1:], frames
+}
+
+// A2DPMediaPayload strips the RTP header of an A2DP media packet (CSRC list,
+// header extension and padding) and returns its sequence number and the
+// media payload, which starts with the codec's payload header octet. ok is
+// false for a packet that is not RTP version 2 or has no payload beyond that
+// octet.
+func A2DPMediaPayload(packet []byte) (seq uint16, payload []byte, ok bool) {
+	if len(packet) < 13 || packet[0]>>6 != 2 {
+		return 0, nil, false
+	}
+	seq = binary.BigEndian.Uint16(packet[2:4])
 	cc := int(packet[0] & 0x0f)
 	off := 12 + cc*4
 	if packet[0]&0x10 != 0 {
 		if len(packet) < off+4 {
-			return nil, 0
+			return 0, nil, false
 		}
 		ext := int(binary.BigEndian.Uint16(packet[off+2 : off+4]))
 		off += 4 + ext*4
 	}
 	if off >= len(packet) {
-		return nil, 0
+		return 0, nil, false
 	}
 	if packet[0]&0x20 != 0 {
 		pad := int(packet[len(packet)-1])
@@ -748,12 +766,9 @@ func A2DPSBCPayloadFrames(packet []byte) ([]byte, int) {
 			packet = packet[:len(packet)-pad]
 		}
 	}
-	payload := packet[off:]
+	payload = packet[off:]
 	if len(payload) < 2 {
-		return nil, 0
+		return 0, nil, false
 	}
-	// A2DP SBC media header: bits 3-0 are the number of frames; bits 7/6/5
-	// are F/S/L. A one-frame packet therefore has a zero high nibble.
-	frames := int(payload[0] & 0x0f)
-	return payload[1:], frames
+	return seq, payload, true
 }

@@ -370,6 +370,10 @@ type a2dpStream struct {
 	address   string
 	transport *bluetooth.A2DPTransport
 	decoder   *sbc.Decoder
+	// assembler turns media payloads into whole frames, reassembling
+	// fragmented ones; like the decoder it belongs to this stream, so a new
+	// stream or configuration starts with no partial frame.
+	assembler sbc.A2DPAssembler
 	done      chan struct{}
 
 	// lastPacketNS is the monotonic receipt time of the newest transport read.
@@ -555,15 +559,25 @@ func (s *a2dpStream) readTransport() {
 			s.stopSelf()
 			return
 		}
-		data, _ := bluetooth.A2DPSBCPayloadFrames(buf[:n])
-		if len(data) == 0 && n > 4 && buf[0] == 0x9c {
-			// Raw SBC frames: no RTP/A2DP headers.
-			data = buf[:n]
-		}
-		if len(data) == 0 {
+		var frames []byte
+		var perr error
+		if seq, payload, ok := bluetooth.A2DPMediaPayload(buf[:n]); ok {
+			frames, perr = s.assembler.Push(seq, payload)
+		} else if n > 4 && buf[0] == 0x9c {
+			// Not parseable as RTP but starting with an SBC sync word:
+			// bare frames, accepted only as whole frames from the first
+			// octet. The tail is dropped, never searched for a frame.
+			frames, perr = s.assembler.Raw(buf[:n])
+		} else {
 			continue
 		}
-		pcm, rate, channels, derr := s.decoder.Decode(data)
+		if perr != nil {
+			s.noteDecodeError(perr)
+		}
+		if len(frames) == 0 {
+			continue
+		}
+		pcm, rate, channels, derr := s.decoder.DecodeFrames(frames)
 		if len(pcm) > 0 {
 			s.play(pcm, rate, channels)
 		}
