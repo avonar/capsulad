@@ -405,6 +405,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
   identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
   against a unit running this build has not been checked.
+- The Fat channel ring (host, fake sysfs tree, `-race`) keeps its 36 descriptors open, writes
+  only channels whose value changed with `pwrite` at offset 0, leaves a value changed behind its
+  back until its 1 s resync rewrites every channel, and after an injected write error, `Close` or
+  a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
+  reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
+  attributes and the resulting syscall rate are not observed on a unit.
 
 ## Environmental limits and unavailable paths
 

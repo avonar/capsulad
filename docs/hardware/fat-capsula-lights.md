@@ -96,6 +96,15 @@ prove that writes succeed.
 Treat the ring and top indicator as separate surfaces. The ring uses the public LED class
 interface; the private AW2013 ioctl ABI remains unverified and no top output is exposed.
 
+The framework opens the 36 `brightness` attributes once, after the ownership check, and rewrites
+each in place with `pwrite` at offset 0 (`<value>\n`, as `echo` would). It writes a channel only
+when its value differs from the one that channel last accepted, so an animated frame costs a few
+writes instead of 36 open/write/close triples. That cache is dropped after any write error (the
+failing descriptor is reopened on the next write), on close, and at least once a second, so a
+value changed by another writer is overwritten within a second. A successful frame still reports
+its visibility from all 36 values. Host tests cover this against a fake sysfs tree; the vendor
+kernel's handling of repeated `pwrite` on these attributes has not been observed on the unit.
+
 Reproducible probes:
 
 ```sh
