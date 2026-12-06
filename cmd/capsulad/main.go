@@ -21,9 +21,16 @@ import (
 	"capsulad/internal/daemon"
 	"capsulad/internal/sandbox"
 	"capsulad/internal/version"
+	"capsulad/internal/wakeword/trainworker"
 )
 
 func main() {
+	// The wake-word training child (internal/wakeword/trainworker): the daemon
+	// re-executes itself with this hidden argument. Dispatched before anything
+	// else so the child never touches daemon state, sockets or hardware.
+	if len(os.Args) > 1 && os.Args[1] == trainworker.Arg {
+		os.Exit(trainworker.Main())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "restart" {
 		dataDir := ""
 		platform := ""

@@ -1,18 +1,23 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"capsulad/internal/audio"
+	"capsulad/internal/logbus"
 	"capsulad/internal/settings"
 	"capsulad/internal/wakeword"
+	"capsulad/internal/wakeword/trainworker"
 )
 
 // negativesPath resolves the license-clean negative-training corpus. It ships
@@ -70,7 +75,9 @@ var trainStageRange = map[string][2]float64{
 }
 
 // TrainWakeword trains and installs one classifier from the explicitly selected
-// takes. Training and the quality gates run on the device; nothing is uploaded.
+// takes. Training and the quality gates run on the device, in a short-lived
+// child process so the fit's peak memory and CPU leave the daemon with it
+// (fitWakewordInWorker); nothing is uploaded.
 //
 // sel.ModelID selects the target: empty creates a new word with a fresh id, an
 // existing id replaces exactly that artifact. Every other artifact, including
@@ -135,29 +142,13 @@ func (d *Daemon) TrainWakeword(ctx context.Context, sel trainSelection, progress
 	}
 	report("load", 0)
 	sel.Display = trimModelID(sel.Display)
-	en, inputs, err := d.loadSelection(sel)
+	opts, raw, err := d.fitWakewordInWorker(ctx, sel, modelID, report)
 	if err != nil {
 		return nil, err
 	}
-	report("load", 1)
-	seed := sel.Seed
-	if seed == 0 {
-		seed = uint64(time.Now().UnixNano())
-	}
-	language := sel.Language
-	if language == "" {
-		language = "ru"
-	}
-	clf, err := wakeword.Train(ctx, en, wakeword.TrainOptions{
-		ID:                modelID,
-		Display:           sel.Display,
-		Language:          language,
-		Seed:              seed,
-		NegativesPath:     d.negativesPath(),
-		InputProcessing:   inputs.Tap,
-		RawTakesConverted: inputs.RawTakesConverted,
-		Progress:          report,
-	})
+	// The child's file is untrusted input: it must load through the normal
+	// artifact loader and describe exactly the word this request trained.
+	clf, err := acceptTrainedArtifact(raw, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -166,15 +157,187 @@ func (d *Daemon) TrainWakeword(ctx context.Context, sel trainSelection, progress
 		return nil, err
 	}
 	report("install", 1)
-	// InstallClassifier gates the atomic commit on ctx itself: cancellation
+	// installClassifier gates the atomic commit on ctx itself: cancellation
 	// during its validation/engine build or immediately before the rename
 	// leaves every installed artifact untouched. If the commit wins that race
 	// the classifier is installed, so returning success is the truthful outcome
 	// even when a late cancellation has already detached the browser stream.
-	if err := d.InstallClassifier(ctx, clf); err != nil {
+	// The installed bytes are the validated bytes the child wrote, so the
+	// artifact is exactly what an in-process fit would have encoded.
+	if err := d.installClassifier(ctx, clf, raw); err != nil {
 		return nil, err
 	}
 	return clf, nil
+}
+
+// wakeTrainCommand starts the training child. Production re-executes the
+// daemon's own image; tests substitute the test binary.
+var wakeTrainCommand = trainworker.SelfCommand
+
+// wakeTrainGeneration numbers training runs. The child echoes its run's number
+// and a result for any other run is discarded, so output from an old child can
+// never be installed by a newer run.
+var wakeTrainGeneration atomic.Uint64
+
+// wakeTrainTimeout is the daemon's own bound on one training child, behind the
+// Web UI's 30-minute request bound, so a wedged child cannot hold the training
+// lock when a client never cancels.
+var wakeTrainTimeout = 45 * time.Minute
+
+// wakeTrainDirPrefix names the per-run private directory under the run dir
+// that receives the child's artifact.
+const wakeTrainDirPrefix = "wakeword-train-"
+
+// fitWakewordInWorker loads the selection exactly as before, then runs the fit
+// in a short-lived child process and returns the options it trained with and
+// the artifact bytes it wrote. The daemon keeps every decision that touches
+// device state; the child sees only the decoded takes and the options.
+//
+// Every terminal path — success, refusal, cancellation, client disconnect,
+// daemon shutdown, timeout, a crashed or OOM-killed child — returns only after
+// the child is reaped and its private directory is removed.
+func (d *Daemon) fitWakewordInWorker(ctx context.Context, sel trainSelection, modelID string, report func(string, float64)) (wakeword.TrainOptions, []byte, error) {
+	en, inputs, err := d.loadSelection(sel)
+	if err != nil {
+		return wakeword.TrainOptions{}, nil, err
+	}
+	report("load", 1)
+	seed := sel.Seed
+	if seed == 0 {
+		seed = uint64(time.Now().UnixNano())
+	}
+	// Trimmed so the language the artifact records is the one validated
+	// below; a blank language means the daemon default.
+	language := strings.TrimSpace(sel.Language)
+	if language == "" {
+		language = "ru"
+	}
+	opts := wakeword.TrainOptions{
+		ID:                modelID,
+		Display:           sel.Display,
+		Language:          language,
+		Seed:              seed,
+		NegativesPath:     d.negativesPath(),
+		InputProcessing:   inputs.Tap,
+		RawTakesConverted: inputs.RawTakesConverted,
+	}
+	command, err := wakeTrainCommand()
+	if err != nil {
+		return opts, nil, &wakeword.TrainingFailure{Causes: []wakeword.FailureCause{wakeword.CauseInternal},
+			Detail: "cannot locate the daemon executable for the training process: " + err.Error()}
+	}
+	dir, err := d.wakeTrainDir()
+	if err != nil {
+		return opts, nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	runCtx, cancel := context.WithTimeout(ctx, wakeTrainTimeout)
+	defer cancel()
+	if d.ctx != nil {
+		// Daemon shutdown ends the run like a cancellation.
+		stop := context.AfterFunc(d.ctx, cancel)
+		defer stop()
+	}
+	generation := wakeTrainGeneration.Add(1)
+	var limits trainworker.Limits
+	if d.cfg.Profile != nil {
+		t := d.cfg.Profile.WakewordTraining
+		limits = trainworker.Limits{HeapLimitMB: t.HeapLimitMB, GCPercent: t.GCPercent, MaxProcs: t.MaxProcs,
+			Nice: t.Nice, Batch: t.Batch, OOMScoreAdj: t.OOMScoreAdj}
+	}
+	job := trainworker.NewJob(generation, filepath.Join(dir, "classifier.json"), limits, opts, en)
+	d.logWakeword(logbus.Info, "training %s in a separate process (run %d)", modelID, generation)
+	out, err := trainworker.Run(runCtx, command, job, en, trainworker.Hooks{
+		Progress: report,
+		Log: func(level, message string) {
+			if level == "warn" {
+				d.logWakeword(logbus.Warn, "%s", message)
+			} else {
+				d.logWakeword(logbus.Info, "%s", message)
+			}
+		},
+	})
+	d.logWakeword(logbus.Info, "training process for %s finished: %s", modelID, out.Usage)
+	if err != nil {
+		var failure *wakeword.TrainingFailure
+		if errors.As(err, &failure) && failure.Cause() == wakeword.CauseInternal {
+			d.logWakeword(logbus.Warn, "training %s failed: %v", modelID, err)
+		}
+		// A run the daemon ended for shutdown or its own timeout reports why,
+		// even though the request itself is still live.
+		if ctx.Err() == nil && runCtx.Err() != nil {
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				return opts, nil, fmt.Errorf("training process exceeded %v: %w", wakeTrainTimeout, context.DeadlineExceeded)
+			}
+			return opts, nil, fmt.Errorf("daemon stopping: %w", context.Canceled)
+		}
+		return opts, nil, err
+	}
+	if wakeTrainGeneration.Load() != generation {
+		return opts, nil, &wakeword.TrainingFailure{Causes: []wakeword.FailureCause{wakeword.CauseInternal},
+			Detail: "a newer training run started; this run's result was discarded"}
+	}
+	return opts, out.Artifact, nil
+}
+
+// wakeTrainDir creates the private directory for one run's artifact under the
+// run dir, after removing what a crashed daemon may have left behind. The
+// training lock is held, so no other run owns a directory there.
+func (d *Daemon) wakeTrainDir() (string, error) {
+	base := d.cfg.RunDir
+	if base == "" {
+		base = filepath.Join(d.cfg.DataDir, "run")
+	}
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return "", err
+	}
+	if stale, err := filepath.Glob(filepath.Join(base, wakeTrainDirPrefix+"*")); err == nil {
+		for _, path := range stale {
+			_ = os.RemoveAll(path)
+		}
+	}
+	return os.MkdirTemp(base, wakeTrainDirPrefix)
+}
+
+// acceptTrainedArtifact validates the child's artifact through the same
+// loader every start-up uses, refuses fields the format does not define, and
+// requires that it describes exactly the word, language and capture policy the
+// daemon asked for and carries the gate certificate a passing fit records.
+func acceptTrainedArtifact(raw []byte, opts wakeword.TrainOptions) (*wakeword.Classifier, error) {
+	refuse := func(format string, args ...any) error {
+		return &wakeword.TrainingFailure{Causes: []wakeword.FailureCause{wakeword.CauseInternal},
+			Detail: "the training process produced an unusable classifier: " + fmt.Sprintf(format, args...)}
+	}
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	var probe wakeword.Classifier
+	if err := strict.Decode(&probe); err != nil {
+		return nil, refuse("%v", err)
+	}
+	clf, err := wakeword.DecodeClassifier(raw)
+	if err != nil {
+		return nil, refuse("%v", err)
+	}
+	if clf.ID != opts.ID || clf.Display != opts.Display || clf.Language != opts.Language {
+		return nil, refuse("it describes %q (%q, %s), expected %q (%q, %s)",
+			clf.ID, clf.Display, clf.Language, opts.ID, opts.Display, opts.Language)
+	}
+	if tap, declared := clf.InputProcessingTap(); !declared || tap != opts.InputProcessing {
+		return nil, refuse("it declares capture tap %q, expected %q", tap, opts.InputProcessing)
+	}
+	if _, ok := clf.GateReport(); !ok {
+		return nil, refuse("it carries no quality-gate certificate")
+	}
+	return clf, nil
+}
+
+// logWakeword logs under the wakeword component; daemons built by tests may
+// have no log bus.
+func (d *Daemon) logWakeword(level logbus.Level, format string, args ...any) {
+	if d.logs != nil {
+		d.logs.Log("wakeword", "", level, format, args...)
+	}
 }
 
 // classifierGate returns the model's training certificate for the model list,
@@ -333,6 +496,13 @@ func (d *Daemon) startWakewordEngine() {
 // restarted even if the request has gone away in the meantime; the persisted
 // artifact and the running detection must never disagree.
 func (d *Daemon) InstallClassifier(ctx context.Context, clf *wakeword.Classifier) error {
+	return d.installClassifier(ctx, clf, nil)
+}
+
+// installClassifier installs clf. raw, when non-nil, is the already validated
+// encoding of clf to write byte for byte (the training child's artifact);
+// otherwise clf is encoded here.
+func (d *Daemon) installClassifier(ctx context.Context, clf *wakeword.Classifier, raw []byte) error {
 	if clf == nil {
 		return fmt.Errorf("no classifier to install")
 	}
@@ -362,9 +532,12 @@ func (d *Daemon) InstallClassifier(ctx context.Context, clf *wakeword.Classifier
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(clf)
-	if err != nil {
-		return fmt.Errorf("encode classifier: %w", err)
+	if raw == nil {
+		encoded, err := json.Marshal(clf)
+		if err != nil {
+			return fmt.Errorf("encode classifier: %w", err)
+		}
+		raw = encoded
 	}
 	// Capture whether this replaces an artifact *before* the write, so the
 	// durable list can tell "new word" from "retrained word". Checking after the

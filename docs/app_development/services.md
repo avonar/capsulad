@@ -318,6 +318,13 @@ client that only waits for the stream result does not hang:
 `false_activation` and `index` is the 1-based position in the submitted selection for that
 partition (`sample_id` is empty; the trainer reports positions).
 
+The fit runs in a short-lived child process of the daemon; the stages, fractions, events and
+failure shapes are unchanged. A child that crashes or is killed by the system (for example out of
+memory), or returns output the daemon cannot verify, ends the run as an `internal` failure whose
+`detail` names what happened (`INTERNAL`); nothing is installed and the daemon keeps running. Besides
+the caller's own deadline, the daemon ends a run after 45 minutes with `DEADLINE_EXCEEDED`, and a
+daemon shutdown ends it with `CANCELLED`.
+
 Error codes: `INVALID_ARGUMENT` for an unusable or insufficient selection, `FAILED_PRECONDITION`
 for gate, policy, corpus or configuration refusals, `INTERNAL` for a trainer or artifact fault,
 `CANCELED` when the request was cancelled before the atomic commit, and `DEADLINE_EXCEEDED` when the
