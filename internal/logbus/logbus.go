@@ -107,6 +107,13 @@ type Options struct {
 	// ArchiveMaxBytes bounds all archives together; zero means
 	// DefaultArchiveMaxBytes.
 	ArchiveMaxBytes int64
+	// ErrorContext is how many of the ring records immediately preceding a
+	// mirrored record are written to the file before it, when FileMinLevel is
+	// above Debug. Only records newer than the last record already written are
+	// eligible, so nothing is written twice. Zero disables context. The bytes
+	// are bounded per record and by a token bucket on the bus clock (see
+	// ContextMaxBytesPerError and friends).
+	ErrorContext int
 
 	// fileQueue bounds the records waiting for the file writer; zero means
 	// defaultFileQueue. Tests that mirror thousands of records in a tight loop
@@ -136,6 +143,29 @@ const (
 	// by a summary, so it stays readable after the original record has been
 	// evicted from the ring or rotated out of the file.
 	repeatSummaryMessageMax = 160
+
+	// DefaultErrorContext is the daemon's number of context records per
+	// mirrored error. A formatted record is about 140 bytes (timestamp,
+	// severity, component and app columns plus a short message), so 20 records
+	// are about 3 KiB: enough to show the preceding second or two of activity
+	// on a busy speaker, while the 500 KiB file still holds well over a
+	// hundred errors with their context.
+	DefaultErrorContext = 20
+
+	// ContextMaxBytesPerError caps one error's context; app output lines can
+	// be up to 8000 bytes, and the newest records win.
+	ContextMaxBytesPerError = 4 << 10
+	// ContextBudgetBytes is the context token bucket's capacity and
+	// ContextBudgetPerMinute its refill on the bus clock: a burst of about
+	// four full dumps, then one per minute. Error lines themselves are never
+	// withheld. Worst case: 16 KiB in the first minute and 4 KiB per minute
+	// after, about 5.6 MiB per day of context under a day-long error storm.
+	ContextBudgetBytes     = 16 << 10
+	ContextBudgetPerMinute = 4 << 10
+
+	// contextLineOverhead approximates the formatted columns around a message
+	// (RFC 3339 timestamp, padded severity, component and app).
+	contextLineOverhead = 80
 )
 
 // Bus is the daemon's log ring, subscriber fan-out and optional file mirror.
@@ -157,6 +187,17 @@ type Bus struct {
 	closed bool
 	file   *fileWriter
 	rep    repeatState
+	// sinceFile counts ring records appended since the last record queued for
+	// the file: exactly the records eligible as error context. Maintained in
+	// appendLocked with one increment, so the normal path stays as cheap.
+	sinceFile int
+	ctxN      int
+	// ctxTokens is the context byte budget, refilled from ctxLastNS on the
+	// bus clock; ctxOmitted latches the one "context omitted" note per
+	// exhaustion episode.
+	ctxTokens  int
+	ctxLastNS  uint64
+	ctxOmitted bool
 	// afterFunc arms the repeat-window flush; tests replace it to drive the
 	// window with a controlled clock instead of real time.
 	afterFunc func(time.Duration, func()) *time.Timer
@@ -180,11 +221,28 @@ type repeatState struct {
 type fileWriter struct {
 	bus     *Bus
 	out     *logFile
-	queue   chan Entry
+	queue   chan fileRecord
 	dropped atomic.Uint64
-	done    chan struct{}
-	// beforeWrite is a test seam called before each record is written.
+	// syncWanted asks the writer to fsync after the records already queued;
+	// set by SyncFile when the queue had no room for a sync marker.
+	syncWanted atomic.Bool
+	// buf holds one group of formatted records so an error and its context
+	// reach the file in one write and a rotation cannot split them.
+	buf  []byte
+	done chan struct{}
+	// beforeWrite is a test seam called before each record is written;
+	// afterSync is called after each fsync.
 	beforeWrite func()
+	afterSync   func()
+}
+
+// fileRecord is one queued file write. more marks a record whose group
+// continues with the next record (context before its error); sync is a
+// marker asking for an fsync once everything before it is written.
+type fileRecord struct {
+	e    Entry
+	more bool
+	sync bool
 }
 
 // New creates a bus with the default rotation layout. It is shorthand for
@@ -210,6 +268,14 @@ func Open(opts Options) (*Bus, error) {
 		archiveMax = DefaultArchiveMaxBytes
 	}
 	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel, afterFunc: time.AfterFunc}
+	if opts.ErrorContext > 0 && opts.FileMinLevel > Debug {
+		// Mirroring everything needs no context: every record is in the file.
+		b.ctxN = opts.ErrorContext
+		b.ctxTokens = ContextBudgetBytes
+		if b.clock != nil {
+			b.ctxLastNS = b.clock.NowNS()
+		}
+	}
 	if opts.Path == "" {
 		return b, nil
 	}
@@ -228,7 +294,7 @@ func Open(opts Options) (*Bus, error) {
 	if queue <= 0 {
 		queue = defaultFileQueue
 	}
-	b.file = &fileWriter{bus: b, out: f, queue: make(chan Entry, queue), done: make(chan struct{})}
+	b.file = &fileWriter{bus: b, out: f, queue: make(chan fileRecord, queue), done: make(chan struct{})}
 	go b.file.run()
 	return b, nil
 }
@@ -594,18 +660,110 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	if b.suppressRepeatLocked(e, level) {
 		return
 	}
-	b.emitLocked(e, level)
+	b.emitLocked(e, level, true)
 }
 
 // emitLocked stores one record in the ring, queues it for the file when its
 // level is mirrored, and delivers it to subscribers, in that order for every
-// record so the ring, the file and each subscriber agree on ordering.
-func (b *Bus) emitLocked(e Entry, level Level) {
-	b.appendLocked(e)
+// record so the ring, the file and each subscriber agree on ordering. A
+// mirrored record with withContext first queues the unpersisted ring records
+// before it (queueContextLocked); repeat summaries pass false.
+func (b *Bus) emitLocked(e Entry, level Level, withContext bool) {
 	if b.file != nil && !b.closed && level >= b.outMin {
-		b.file.enqueue(e)
+		if withContext && b.ctxN > 0 && b.sinceFile > 0 {
+			b.queueContextLocked(e)
+		}
+		b.appendLocked(e)
+		b.sinceFile = 0
+		b.file.enqueue(fileRecord{e: e})
+	} else {
+		b.appendLocked(e)
 	}
 	b.publishLocked(e)
+}
+
+// queueContextLocked queues, oldest first, the newest ring records that were
+// appended since the last file record (never one already written), at most
+// ctxN of them, within ContextMaxBytesPerError and the context budget. The
+// queue keeps one slot for the error itself: context gives way to the error.
+// When the budget withholds all of it, one note says so per exhaustion
+// episode. This runs only on the mirrored (error) path.
+func (b *Bus) queueContextLocked(trigger Entry) {
+	// k bounds the walk to records newer than the last file record.
+	k := min(b.sinceFile, len(b.ring))
+	room := cap(b.file.queue) - len(b.file.queue) - 1 // the error's slot
+	if room <= 0 {
+		// The writer is behind: the error alone gets the remaining slot.
+		return
+	}
+	now := b.clock.NowNS()
+	if now > b.ctxLastNS {
+		refill := (now - b.ctxLastNS) * ContextBudgetPerMinute / uint64(time.Minute)
+		if refill > 0 {
+			b.ctxTokens = min(ContextBudgetBytes, b.ctxTokens+int(refill))
+			// Advance only by the time actually converted, so slow trickles
+			// of refill are not lost to rounding.
+			b.ctxLastNS += refill * uint64(time.Minute) / ContextBudgetPerMinute
+		}
+	} else if now < b.ctxLastNS {
+		b.ctxLastNS = now
+	}
+	limit := min(ContextMaxBytesPerError, b.ctxTokens)
+	// Walk back from the newest eligible record while it fits. An error
+	// attributed to an app carries framework records and that app's own
+	// records only: another app's output is unrelated to it and is not put on
+	// flash on its behalf. A framework error carries everything, app output
+	// included, because an app's activity is often what led to it. Skipped
+	// records still count toward the walk, which is bounded so a ring full of
+	// another app's output costs at most a few hundred comparisons.
+	picked := make([]int, 0, min(k, room))
+	bytes := 0
+	for back := 0; back < k && back < 8*b.ctxN && len(picked) < b.ctxN && len(picked) < room; back++ {
+		pos := len(b.ring) - 1 - back
+		e := b.ringAt(pos)
+		if trigger.AppID != "" && e.AppID != "" && e.AppID != trigger.AppID {
+			continue
+		}
+		size := len(e.Message) + len(e.Component) + len(e.AppID) + contextLineOverhead
+		if bytes+size > limit {
+			break
+		}
+		bytes += size
+		picked = append(picked, pos)
+	}
+	n := len(picked)
+	if n == 0 {
+		msg := "context omitted: budget exhausted"
+		if b.ctxTokens >= ContextMaxBytesPerError {
+			// Budget is available; the newest record alone exceeds the cap.
+			msg = "context omitted: the preceding record exceeds the per-error cap"
+		} else if b.ctxOmitted {
+			return // already said for this exhaustion episode
+		} else {
+			b.ctxOmitted = true
+		}
+		b.file.enqueue(fileRecord{e: Entry{
+			TimeNS:    trigger.TimeNS,
+			Component: "logbus",
+			Severity:  Warn.String(),
+			Message:   msg,
+			wall:      trigger.wall,
+		}, more: true})
+		return
+	}
+	b.ctxTokens -= bytes
+	b.ctxOmitted = false
+	for i := n - 1; i >= 0; i-- {
+		b.file.enqueue(fileRecord{e: b.ringAt(picked[i]), more: true})
+	}
+}
+
+// ringAt returns the i-th retained record in age order (0 is the oldest).
+func (b *Bus) ringAt(i int) Entry {
+	if len(b.ring) < b.max {
+		return b.ring[i]
+	}
+	return b.ring[(b.head+i)%len(b.ring)]
 }
 
 // suppressRepeatLocked collapses a record identical to the last one shown —
@@ -678,7 +836,7 @@ func (b *Bus) flushRepeatLocked(nowNS uint64, wall time.Time) {
 	}
 	r.count = 0
 	r.windowNS = nowNS
-	b.emitLocked(summary, r.level)
+	b.emitLocked(summary, r.level, false)
 }
 
 func (b *Bus) armRepeatLocked(after uint64) {
@@ -716,6 +874,7 @@ func truncateUTF8(s string, n int) string {
 // appendLocked stores e in the ring. Once the ring is full it overwrites the
 // oldest slot in O(1); the evicted record's strings become collectable.
 func (b *Bus) appendLocked(e Entry) {
+	b.sinceFile++
 	if len(b.ring) < b.max {
 		b.ring = append(b.ring, e)
 		return
@@ -759,32 +918,63 @@ func (b *Bus) publishLocked(e Entry) {
 	}
 }
 
-func (w *fileWriter) enqueue(e Entry) {
+func (w *fileWriter) enqueue(r fileRecord) {
 	select {
-	case w.queue <- e:
+	case w.queue <- r:
 	default:
 		w.dropped.Add(1)
 	}
 }
 
-// run writes queued records in order. It also reports, in the file, records
-// dropped because the queue was full, and surfaces a rotation failure once in
-// the file and the ring.
+// SyncFile asks the file writer to fsync the log file once every record
+// logged before this call has been written. It never blocks the caller and is
+// meant for the one moment a reset is known to be coming (the watchdog has
+// stopped feeding); routine records are never synced.
+func (b *Bus) SyncFile() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.file == nil || b.closed {
+		return
+	}
+	select {
+	case b.file.queue <- fileRecord{sync: true}:
+	default:
+		// The writer is busy with a full queue; it checks the flag after its
+		// next write, which comes after the records already queued.
+		b.file.syncWanted.Store(true)
+	}
+}
+
+// run writes queued records in order. A context group (records with more
+// set, then the record that ends it) is formatted into one buffer and written
+// at once, so a rotation cannot separate an error from its context. It also
+// reports, in the file, records dropped because the queue was full, and
+// surfaces a rotation failure once in the file and the ring.
 func (w *fileWriter) run() {
 	defer close(w.done)
-	for e := range w.queue {
+	for r := range w.queue {
+		if r.sync {
+			w.flush()
+			w.sync()
+			continue
+		}
 		if w.beforeWrite != nil {
 			w.beforeWrite()
 		}
-		writeEntry(w.out, e.wall, e)
+		w.buf = appendEntry(w.buf, r.e.wall, r.e)
+		if r.more {
+			continue
+		}
+		w.flush()
 		if n := w.dropped.Swap(0); n > 0 {
 			now := time.Now()
-			writeEntry(w.out, now, Entry{
+			w.buf = appendEntry(w.buf, now, Entry{
 				TimeNS:    w.bus.clock.NowNS(),
 				Component: "logbus",
 				Severity:  Warn.String(),
 				Message:   fmt.Sprintf("%d log records were not written to this file because the writer fell behind", n),
 			})
+			w.flush()
 		}
 		if err := w.out.takeRotateError(); err != nil {
 			// Rotation failures are surfaced once in the ring so the Log RPC and
@@ -799,17 +989,50 @@ func (w *fileWriter) run() {
 				Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, w.out.path),
 				wall:      now,
 			}
-			writeEntry(w.out, now, warn)
+			w.buf = appendEntry(w.buf, now, warn)
+			w.flush()
 			w.bus.mu.Lock()
 			w.bus.appendLocked(warn)
+			// The warning is already in the file: it is not error context.
+			w.bus.sinceFile = 0
 			w.bus.publishLocked(warn)
 			w.bus.mu.Unlock()
 		}
+		if w.syncWanted.Swap(false) {
+			w.sync()
+		}
+	}
+	// A group cut short by Close (cannot happen: groups are queued under the
+	// bus lock with their error) would still be written.
+	w.flush()
+}
+
+func (w *fileWriter) flush() {
+	if len(w.buf) == 0 {
+		return
+	}
+	_, _ = w.out.Write(w.buf)
+	if cap(w.buf) > 64<<10 {
+		// Do not keep a buffer sized by one oversized group.
+		w.buf = nil
+		return
+	}
+	w.buf = w.buf[:0]
+}
+
+func (w *fileWriter) sync() {
+	if w.out.f != nil {
+		_ = w.out.f.Sync()
+	}
+	if w.afterSync != nil {
+		w.afterSync()
 	}
 }
 
-func writeEntry(w io.Writer, now time.Time, e Entry) {
-	fmt.Fprintf(w, "%s %-5s %-14s %-28s %s\n",
+// appendEntry formats one file line; the format is unchanged by context
+// records, which differ from their error only in their own severity.
+func appendEntry(buf []byte, now time.Time, e Entry) []byte {
+	return fmt.Appendf(buf, "%s %-5s %-14s %-28s %s\n",
 		now.UTC().Format(time.RFC3339Nano), e.Severity, e.Component, e.AppID, e.Message)
 }
 

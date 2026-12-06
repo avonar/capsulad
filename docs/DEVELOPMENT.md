@@ -814,7 +814,7 @@ Operating consequences:
 /data/capsulad/assets/
 /data/capsulad/run/hal.sock
 /data/capsulad/security/
-/data/capsulad/capsulad.log       ERROR records only (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
+/data/capsulad/capsulad.log       ERROR records with their preceding context (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
 /etc/init.d/S99capsulad.sh
 /etc/init.d/S99sysmon.sh          pre-listed dispatcher
 ```
@@ -852,11 +852,18 @@ simulator accepts no injected input.
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
 `-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
-`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`.
+`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`,
+`-log-error-context N` (default 20; 0 writes error lines only).
 
 The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
 6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or
-`-log-file`), so routine records do not wear the flash. `-log-errors-to-disk=false` opens no log
+`-log-file`), so routine records do not wear the flash, each preceded by up to 20 of the in-memory records logged just before it that are not already in the file (original order, timestamps and severity; at most 4 KiB per error, and a 16 KiB budget refilled at 4 KiB per minute, so at most about 5.6 MiB of context per day under a continuous error storm; when the budget is spent the file says `context omitted: budget exhausted` once and error lines continue alone). An error from an app carries
+framework records and that app's own records only; a framework error carries everything,
+including app output, since an app's activity is often the cause. An error and its context are
+one write, so rotation never separates them, and context gives way to the error when the writer
+queue is short of room. `-log-error-context=0` writes error lines only. When the hardware
+watchdog stops being fed, the daemon asks the writer to `fsync` the file once (asynchronously)
+so the last error and its context survive the reset. `-log-errors-to-disk=false` opens no log
 file or archive at all. File writes happen on one writer goroutine, in record order, outside the
 lock every logger takes; at most 256 records wait for it, and if the flash stalls beyond that the
 writer appends a `logbus` WARN line with the number of records it could not write. An orderly

@@ -202,8 +202,11 @@ Observed on the rev 4 hardware; these are integrated device outcomes, not host o
   free on `/data`. The daemon log is capped at 500 KiB with older logs rotating to
   `/tmp/capsulad-logs` up to 2 MiB; wakeword recording and training refuse below 2 MiB free.
   Since then the daemon writes only `ERROR` records to that file by default
-  (`-log-errors-to-disk`; `false` writes no file) and keeps the full log in memory; that change is
-  verified by host unit tests only, not yet observed on the device.
+  (`-log-errors-to-disk`; `false` writes no file), each with up to 20 preceding records under a
+  4 KiB-per-error and 4 KiB-per-minute context budget (`-log-error-context`), and keeps the full
+  log in memory; that change is verified by host unit tests and one simulator run only, not yet
+  observed on the device. The watchdog's one-shot `fsync` before a reset is host-tested for
+  ordering only; whether it reaches NAND before the timer fires is unmeasured.
 
 ## Verified only on the simulator or host
 
