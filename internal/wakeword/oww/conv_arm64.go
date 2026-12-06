@@ -2,23 +2,30 @@
 
 package oww
 
-// convTimeNEON computes every output channel for one output position of a
-// kh=3, kw=1 convolution (see conv_arm64.s).
-func convTimeNEON(dst, src, weights, bias []float32, inC, outC, inW, outW int)
+// convPackedNEON computes the full eight-channel blocks of one output position
+// with the packed kernel (see conv_arm64.s). It does no bounds checking.
+//
+//go:noescape
+func convPackedNEON(dst, src, packed, bias []float32, inC, blocks, w, icStride, tStride int)
 
-// convFreqNEON computes every output channel for one output position of a
-// kh=1, kw=3 convolution with one padded bin on each side. groups is the
-// number of full four-lane interior groups.
-func convFreqNEON(dst, src, weights, bias []float32, inC, outC, inW, outW, groups int)
-
-func convTime(dst, src, weights, bias []float32, inC, outC, inW, outW int) {
-	convTimeNEON(dst, src, weights, bias, inC, outC, inW, outW)
+// convPacked is the packed convolution entry point. Full channel blocks run in
+// assembly; a partial final block (outC not a multiple of convBlock, which the
+// bundled model never has) runs in the portable kernel, which Go compiles to
+// the same fused multiply-add.
+func convPacked(dst, src, packed, bias []float32, inC, outC, w, icStride, tStride int) {
+	checkPacked(dst, src, packed, bias, inC, outC, w, icStride, tStride)
+	full := outC / convBlock
+	if full > 0 {
+		convPackedNEON(dst, src, packed, bias, inC, full, w, icStride, tStride)
+	}
+	if full*convBlock < outC {
+		convPackedGo(dst, src, packed, bias, inC, outC, w, icStride, tStride, full)
+	}
 }
 
-func convFreq(dst, src, weights, bias []float32, inC, outC, inW, outW int) {
-	groups := 0
-	if outW >= 2 {
-		groups = (outW - 2) / 4
-	}
-	convFreqNEON(dst, src, weights, bias, inC, outC, inW, outW, groups)
+// axpyTail is one step of the generic per-tap path for rows shorter than four
+// elements: axpyNEON's scalar tail multiplies and adds separately (FMULS then
+// FADDS), so the conversion keeps the product rounded and prevents fusion.
+func axpyTail(acc, w, s float32) float32 {
+	return acc + float32(w*s)
 }

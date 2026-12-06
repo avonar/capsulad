@@ -231,7 +231,7 @@ func TestConvPositionMatchesNaive(t *testing.T) {
 	outN := inN + l.pt + l.pb - l.kh + 1
 	for p := range outN {
 		got := make([]float32, l.out*outW)
-		l.convPosition(got, src, inW, outW, p-l.pt)
+		l.convPosition(got, src, nil, inW, outW, p-l.pt)
 		for oc := range l.out {
 			for x := range outW {
 				acc := l.bias[oc]

@@ -49,9 +49,12 @@ error rather than reinterpreted.
   background recording that did not play through the speaker measures 2.9 dB overall and 2.7 dB at
   80–300 Hz, which is consumed background evidence, not fan/traffic, music-immunity or zero-FAR proof.
 - **Frontend.** Raw int16 magnitudes → Hann/FFT/mel → pretrained Google/openWakeWord speech
-  embeddings. The incremental backbone reuses convolution/pooling state. ARM64 NEON kernels process
-  complete temporal and frequency convolution positions; other architectures use a generic
-  implementation.
+  embeddings. The incremental backbone reuses convolution/pooling state. The temporal (3x1) and
+  frequency (1x3) convolutions run on a kernel vectorised across output channels, with the weights
+  repacked once at load into an `[oc block][ic][tap][8]` layout (not duplicated); ARM64 uses NEON
+  assembly with independent accumulator chains, other architectures a portable implementation.
+  Both keep the original per-output accumulation order, so embeddings are bit-identical to the
+  earlier frequency-vectorised kernels.
 - **Head.** One 96-dimensional embedding every 80 ms, beginning after 12,512 samples. Sixteen
   embeddings form a keyword context: shared 96→24 ReLU projection, flattened 384→24 ReLU layer,
   sigmoid output. Training and runtime run the same Go forward pass. Version-3 JSON records
@@ -115,10 +118,14 @@ error rather than reinterpreted.
 ## Numerical and device evidence
 
 The embedding package has ONNX reference vectors, incremental/full-window parity checks and
-ARM64/generic kernel comparisons; its race-enabled checks pass. `tools/export_oww.py` verifies the
+ARM64/generic kernel comparisons; its race-enabled checks pass. A golden stream
+(`testdata/golden_<arch>.txt`, 291 embeddings from 24 s of seeded speech-like synthetic audio)
+pins every embedding bit for bit per architecture. `tools/export_oww.py` verifies the
 upstream ONNX digests and `tools/gen_oww_fixtures.py` regenerates vectors.
 
-Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM:
+Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM, with the earlier
+frequency-vectorised kernels (the output-channel kernels are host-measured only: about 3.7x faster
+streaming frontend on an Apple M1 with identical output; the device figure is not yet re-measured):
 
 | Measurement | Result |
 |---|---|
