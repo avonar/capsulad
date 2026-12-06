@@ -190,10 +190,18 @@ func (d *Daemon) playRecordingCue(ctx context.Context) error {
 		d.audio.BeginIndicationCue(p.ID())
 		defer d.audio.EndIndicationCue(p.ID())
 	}
-	if err := p.Write(countdownCuePCM(format)); err != nil {
-		return fmt.Errorf("play start tones: %w", err)
-	}
-	p.CloseInput()
+	// The playback queue is bounded by duration, so the three-second
+	// countdown is admitted as the mixer plays it. Write from a goroutine so
+	// the health checks below run for the whole cue; the deferred Close
+	// unblocks that writer on every early return.
+	written := make(chan error, 1)
+	go func() {
+		err := p.Write(countdownCuePCM(format))
+		if err == nil {
+			p.CloseInput()
+		}
+		written <- err
+	}()
 	// The countdown is three seconds. A context without its own deadline must
 	// not leave enrollment waiting forever, and a volume/mute change while the
 	// cue drains means the take can no longer prove audible feedback.
@@ -205,6 +213,10 @@ func (d *Daemon) playRecordingCue(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case err := <-written:
+			if err != nil {
+				return fmt.Errorf("play start tones: %w", err)
+			}
 		case <-deadline.C:
 			return fmt.Errorf("the recording cue was not consumed by the mixer")
 		case <-health.C:

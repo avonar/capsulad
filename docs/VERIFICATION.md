@@ -446,6 +446,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - A host sink test observed no device open without PCM, the complete submitted tail at idle,
   and a fresh sink for the next stream. A real child pipe test checked that EOF drains submitted
   bytes. Simulator output tests checked blank restoration, static content updates and brightness.
+- The playback queue bound is host-tested with controlled mixer quanta (`-race`): each stream
+  queues at most 750 ms (or 1 MiB) of input whatever the chunk size, writers block beyond it, a
+  write longer than the bound is admitted piecewise and fully played, the resampler holds no more
+  than one quantum of a long chunk, a paused stream blocks its writer at the bound and an abort
+  unblocks it, and a FLUSH followed by a write that arrives mid-tick keeps every frame of the
+  write. Not observed on a unit; A2DP and radio pacing against the bound are not measured there.
 - The packaged trainer process returned structured refusal and progress; cancellation returned
   without a model.
 - A stripped Linux/ARM64 cross-build used matching flags for the baseline and candidate. The

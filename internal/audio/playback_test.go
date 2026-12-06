@@ -28,6 +28,9 @@ func TestFlushKeepsAudioPublishedAfterIt(t *testing.T) {
 	p := &Playback{
 		format:     in,
 		feedFrames: (in.RateHz*mixFrameMS+999)/1000 + 2,
+		frameBytes: in.BytesPerFrame(),
+		queueCap:   playbackQueueBytes(in),
+		space:      make(chan struct{}, 1),
 		events:     make(chan PlaybackEvent, 4),
 		in:         make(chan playbackChunk, playbackQueue),
 		ctl:        make(chan playbackCommand, 4),
