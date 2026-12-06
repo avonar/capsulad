@@ -104,8 +104,12 @@ type Options struct {
 }
 
 type Bus struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// ring is filled by append up to max entries and then used as a circular
+	// buffer: head is the index of the oldest entry and the next slot
+	// overwritten. Overwriting releases the evicted record's strings.
 	ring   []Entry
+	head   int
 	max    int
 	subs   map[int]*subscriber
 	nextID int
@@ -517,11 +521,17 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	}
 }
 
+// appendLocked stores e in the ring. Once the ring is full it overwrites the
+// oldest slot in O(1); the evicted record's strings become collectable.
 func (b *Bus) appendLocked(e Entry) {
-	b.ring = append(b.ring, e)
-	if len(b.ring) > b.max {
-		copy(b.ring, b.ring[len(b.ring)-b.max:])
-		b.ring = b.ring[:b.max]
+	if len(b.ring) < b.max {
+		b.ring = append(b.ring, e)
+		return
+	}
+	b.ring[b.head] = e
+	b.head++
+	if b.head == len(b.ring) {
+		b.head = 0
 	}
 }
 
@@ -556,18 +566,23 @@ func (b *Bus) Errorf(component, appID, format string, args ...any) {
 	b.Log(component, appID, Error, format, args...)
 }
 
-// Snapshot returns the retained entries with the given app filter applied.
-// An empty appID means all entries; framework entries have an empty app ID and
-// are included when filtering by app so diagnostics show surrounding context.
+// Snapshot returns the retained entries, oldest first, with the given app
+// filter applied. An empty appID means all entries; framework entries have an
+// empty app ID and are included when filtering by app so diagnostics show
+// surrounding context.
 func (b *Bus) Snapshot(appID string) []Entry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make([]Entry, 0, len(b.ring))
-	for _, e := range b.ring {
-		if appID == "" || e.AppID == appID || e.AppID == "" {
-			out = append(out, e)
+	keep := func(part []Entry) {
+		for _, e := range part {
+			if appID == "" || e.AppID == appID || e.AppID == "" {
+				out = append(out, e)
+			}
 		}
 	}
+	keep(b.ring[b.head:])
+	keep(b.ring[:b.head])
 	return out
 }
 
