@@ -268,6 +268,13 @@ feedback.
   music/quiet-speech limitation, not an accuracy benchmark. Loud music or lyrics can open or satisfy
   a turn, quiet speech can be missed, and there is no automatic music cancellation, AEC or speaker
   identification.
+- **Volume persistence.** A volume change from any source (keys, Fat ring, Bluetooth, AirPlay,
+  assistant, Web UI) takes effect as soon as the settings store accepts it and never waits for
+  flash. The level is written behind: a ramp reaches `settings.json` at most once per second, the
+  last level within about a second of the last change, and pending changes are written on orderly
+  shutdown. A level equal to the stored one writes nothing. A power cut can lose only the volume
+  set in that last second; every other setting is written before it is accepted. A failed write
+  keeps the level applied, logs one warning per failure streak and is retried every 5 s.
 - **Audio cues.** A volume step plays the embedded volume cue at the new level; the microphone key
   plays distinct mute and unmute cues; a Bluetooth source that connects while the speaker accepts
   inbound links (speaker mode) plays the embedded connection cue (`question.wav`) once. The startup

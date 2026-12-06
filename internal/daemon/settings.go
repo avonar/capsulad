@@ -519,7 +519,7 @@ func rgb(r, g, b uint8) backend.RGB { return backend.RGB{R: r, G: g, B: b} }
 // displayed value never drifts and the keypad steps stay exact. It reports
 // whether the value changed; a ramp uses that to stop at a bound.
 func (d *Daemon) adjustVolume(delta int) bool {
-	snap := d.user.Get()
+	snap := d.user.View()
 	pct := int(math.Round(snap.Values.MasterVolume*100)) + delta
 	if pct < 0 {
 		pct = 0

@@ -47,7 +47,11 @@ func TestUserSettingsCASAndValidation(t *testing.T) {
 	if _, err := store.Update(0, patch, []string{"master_volume"}); err == nil {
 		t.Fatal("out-of-range volume was accepted")
 	}
-	// Reload from disk.
+	// Reload from disk. A master-volume-only commit is written behind; the
+	// orderly Close is what a second reader of the file relies on.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := OpenUser(filepath.Join(dir, "settings.json"), testLogs(t), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -479,6 +483,12 @@ func TestLegacyWakewordsStayNilAcrossRoundTrip(t *testing.T) {
 	}
 	if _, err := store.Update(0, UserSettings{MasterVolume: 0.4}, []string{"master_volume"}); err != nil {
 		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !strings.Contains(string(raw), `"wakewords": null`) {
+		t.Fatalf("document = %s, %v; want the legacy null list written", raw, err)
 	}
 	reopened, err := OpenUser(path, testLogs(t), nil)
 	if err != nil {

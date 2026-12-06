@@ -107,7 +107,7 @@ func (d *Daemon) resetAutoLevels(prev, next *settings.UserSettings) {
 // default for unknown resources.
 func (d *Daemon) effectiveBrightness(resourceID string) (float64, bool) {
 	curve := d.profile().Brightness
-	values := d.user.Get().Values
+	values := d.user.View().Values
 	if values.BrightnessMode[resourceID] == settings.BrightnessAuto {
 		d.autoMu.Lock()
 		lvl, ok := d.autoLvl[resourceID]
@@ -152,7 +152,7 @@ func (d *Daemon) autoBrightnessLoop() {
 			return
 		case <-tick.C:
 		}
-		values := d.user.Get().Values
+		values := d.user.View().Values
 		if time.Since(lastSample) >= curve.PollInterval {
 			lastSample = time.Now()
 			if haveSensor {
