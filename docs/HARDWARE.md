@@ -383,6 +383,13 @@ created a transport on hardware; audible parity with the vendor chain is a liste
 The acquired transport fd is made non-blocking before it is wrapped, so the reader parks on the Go
 runtime poller between packets (no polling timer) and any stop path's `Close` wakes it. The decoder
 reuses its per-frame scratch; each packet allocates only the PCM slice handed to the mixer.
+The A2DP SBC payload header is honoured: a non-fragmented packet must hold exactly its declared
+number of back-to-back frames (complete frames ahead of a malformed tail are kept, the tail is
+dropped), and a fragmented frame is reassembled from consecutive packets by its F/S/L bits and
+remaining-fragment count into a buffer of one maximum frame (524 octets). A sequence gap, a new
+start, a non-fragmented packet or an inconsistent count abandons the partial frame; no timer is
+involved. Sample data is never searched for a sync word. A packet that is not RTP but starts with
+the sync word is accepted as bare frames only when it is exactly a run of whole frames.
 Frames are validated before bit allocation: the bitpool must be 2..16×subbands (mono, dual
 channel) or 2..32×subbands (stereo, joint stereo) and inside the min/max bitpool of the transport's
 negotiated configuration. Malformed packets are dropped and reported at most once per 10 s with a

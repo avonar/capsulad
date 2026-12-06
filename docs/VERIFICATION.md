@@ -255,7 +255,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   mode, block count, subband count, allocation method and rate at valid bitpools including the
   edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
   result. Over-budget bitpools (the former infinite loop, including misaligned cuts of the capture)
-  fail promptly, and the bit allocation terminates even with validation bypassed. The A2DP reader
+  fail promptly, and the bit allocation terminates even with validation bypassed. A2DP payload
+  reassembly is covered with synthetic streams only (2, 3, 5 and 7 fragments, a lost middle
+  fragment, a duplicated start, an interleaved whole-frame packet, truncated and overlong
+  fragments, sequence wrap): reassembled frames decode bit-identically to the unfragmented stream
+  and a damaged frame is dropped without changing its neighbours. No source has yet been observed
+  fragmenting on the device. The A2DP reader
   is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
   transport EOF still stops the stream, an owner's close of a superseded transport does not release
   the newer one, a superseded stream's self-stop does not release either, a decode-path panic
