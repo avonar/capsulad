@@ -254,6 +254,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
+- Runner context resets are pinned at host level: each engine reset corresponds to an observed
+  discard event (capture gap, invalid frame, gate or mute/enablement transition after the runner
+  started, activation), so a runner started after enablement scores its first window without a
+  reset and the earliest detection after start and after unmute lands on the same hop.
 - A word compiled into the daemon is seeded byte-identically into a fresh model store, advertised
   live and unbound, refused when the store already exists, suppressed by an explicit `wakewords`
   list or a legacy artifact, and not resurrected after deletion and restart. These are host tests;
