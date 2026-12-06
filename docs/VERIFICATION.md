@@ -464,6 +464,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   daemon went from about 28.6 MiB to 21.8 MiB; the bundled trainer is about 4.0 MiB.
   The daemon dependency list no longer contains Sigstore, and the inspected daemon binary does
   not link the fitter. These are build artifacts, not device RSS.
+- `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
+  sends the current state, each change within 100 ms, nothing while nothing changes (including a
+  recompute of another resource), and converges on the latest revision after a blocked send.
 
 The current daemon reports **Unverified** for all installed apps. A simulator gRPC regression
 covers a native package with declared evidence, a native package without it, a built-in app, and

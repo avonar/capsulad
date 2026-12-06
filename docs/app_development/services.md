@@ -153,7 +153,7 @@ other fields saves the whole settings snapshot before returning.
 | RPC | Shape | Access | Purpose |
 |---|---|---|---|
 | `GetRouting` | unary `RoutingState` | any local caller | Selection and captures for one resource. |
-| `WatchRouting` | server stream `RoutingState` | any local caller | Revisions as they change. |
+| `WatchRouting` | server stream `RoutingState` | any local caller | The current state, then each new revision as it changes; a slow reader is sent the latest state, not every intermediate revision. |
 | `Capture` | request then server stream `CaptureEvent` | app identity | Acquire a temporary routing selection. |
 | `ReleaseCapture` | unary `ReleaseCaptureResponse` | app identity, own capture | Release explicitly. |
 | `ForceRelease` | unary `ForceReleaseResponse` | administrator | Release another owner's capture. |

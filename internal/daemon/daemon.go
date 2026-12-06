@@ -322,6 +322,9 @@ type Daemon struct {
 	osdGen           uint64
 	stockVolume      *stockVolumeAnimation
 	outputWake       chan struct{}
+	// routingChanged is closed per resource on every routing recompute, so
+	// WatchRouting streams follow changes without polling.
+	routingChanged   changeSignal
 	stockVolumeState stockVolumeState
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
