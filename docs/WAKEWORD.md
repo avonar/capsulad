@@ -54,7 +54,15 @@ error rather than reinterpreted.
   repacked once at load into an `[oc block][ic][tap][8]` layout (not duplicated); ARM64 uses NEON
   assembly with independent accumulator chains, other architectures a portable implementation.
   Both keep the original per-output accumulation order, so embeddings are bit-identical to the
-  earlier frequency-vectorised kernels.
+  earlier frequency-vectorised kernels. The leaky-relu and clamp that follow every activated
+  convolution run as one fused pass over each stage's new positions; on ARM64 it is NEON compares
+  and bit selects with no data-dependent branch. It matches the two-pass reference bit for bit for
+  all 2^32 float32 inputs (including ±0, denormals, ±Inf and NaN payloads; the exhaustive check runs
+  with `OWW_EXHAUSTIVE=1`). The mel filterbank sums only each filter's non-zero support (229 of the
+  8,224 dense weights) in the original bin order, bit-identical to the dense sum for every frame
+  with a finite power spectrum (always, for int16 input; any other frame keeps the dense sum). Mel
+  frames are written straight into the frontend's history, so a steady 80 ms hop allocates only
+  the embedding handed to the caller and the slice carrying it (`TestFrontendAllocationCeiling`).
 - **Head.** One 96-dimensional embedding every 80 ms, beginning after 12,512 samples. Sixteen
   embeddings form a keyword context: shared 96→24 ReLU projection, flattened 384→24 ReLU layer,
   sigmoid output. Training and runtime run the same Go forward pass. Version-3 JSON records
@@ -82,8 +90,10 @@ error rather than reinterpreted.
   rejected with a regeneration instruction; embeddings are never relabelled as warm.
 - **Ensemble.** Every installed word shares **one** frontend and **one** 16×96 embedding ring; each
   word adds only its weights, scratch and last score. That sharing is mandatory on this device: a
-  complete frontend emits an embedding in 37.9 ms against an 80 ms hop, so N frontends cannot keep
-  up, while N heads over the one embedding stream cost a fraction of a millisecond each. Per-hop
+  complete frontend took 37.9 ms per embedding on the RK3308 against an 80 ms hop (measured with the
+  earlier frequency-vectorised kernels; the current kernels are not yet measured on the device), so
+  N frontends cannot keep up, while N heads over the one embedding stream cost a fraction of a
+  millisecond each. Per-hop
   scoring of N heads allocates nothing; only the frontend keeps its pre-existing per-embedding
   allocation, which does not grow with N.
 - **Runtime policy.** Each word has its own consecutive-window streak and its own calibrated
@@ -96,7 +106,9 @@ error rather than reinterpreted.
 - **Runtime gates.** Detection runs only on the declared processed tap, and pauses while the
   microphone is muted, while a training take is recording, and while any app an activation could
   address (the selected assistant **or** a bound app) holds capture or playback, including its
-  1.2-second tail. Activations keep the readiness, bounded pre-roll and mute semantics; manual
+  1.2-second tail. A mute or enablement transition resets the runner's context only when it happens
+  after the runner started; a runner built after enablement begins in the current generation and
+  does not reset on its first frame. Activations keep the readiness, bounded pre-roll and mute semantics; manual
   talk-button activation needs no trained keyword model.
 - **Storage.** Words live under `<data-dir>/wakeword/models/<id>.json`, one version-3 artifact per
   word. The file name stem is the identity used by the settings binding, the activation's
@@ -124,8 +136,11 @@ pins every embedding bit for bit per architecture. `tools/export_oww.py` verifie
 upstream ONNX digests and `tools/gen_oww_fixtures.py` regenerates vectors.
 
 Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM, with the earlier
-frequency-vectorised kernels (the output-channel kernels are host-measured only: about 3.7x faster
-streaming frontend on an Apple M1 with identical output; the device figure is not yet re-measured):
+frequency-vectorised kernels, the two-pass activations and the dense mel filterbank. Everything
+since is host-measured only, with identical output: the output-channel kernels made the streaming
+frontend about 3.7x faster on an Apple M1, and on a heavily loaded M1 (process CPU time, median of
+ten interleaved rounds) the fused activation pass cut it a further 19 % and the sparse filterbank
+with allocation-free mel frames another 20 %. None of these device figures is re-measured yet:
 
 | Measurement | Result |
 |---|---|
@@ -308,9 +323,11 @@ The host benchmark below measures the marginal cost of extra heads, not the on-d
 | Measurement (host, Apple arm64) | N=1 | N=2 | N=3 | N=4 | N=5 |
 |---|---|---|---|---|---|
 | `Ensemble.Process` per 80 ms hop | 2.14 ms | 2.04 ms | 2.07 ms | 2.12 ms | 2.16 ms |
-| Allocations per hop | 14 | 14 | 14 | 14 | 14 |
+| Allocations per hop | 2 | 2 | 2 | 2 | 2 |
 
-Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
+The times were measured before the output-channel kernels and are kept as the marginal-cost
+comparison across N; the allocation row is current (it was 14 before the mel frames stopped
+allocating). Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
 allocation count is constant because only the shared frontend allocates; scoring every head allocates
 nothing (`TestEnsembleScoringDoesNotAllocate`), and `TestEnsembleMatchesSingleModelEngine` proves the
 ensemble returns exactly the single-model engine's score for the same artifact and audio.

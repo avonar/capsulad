@@ -8,10 +8,13 @@ import (
 )
 
 // An Ensemble runs N trained keyword heads over one pretrained embedding
-// frontend. That sharing is the whole point on this device: a complete frontend
-// emits an embedding in 37.9 ms against an 80 ms hop, so N frontends (N times
-// 38 ms) cannot keep up while N heads over the one embedding stream cost
-// 0.2–0.4 ms each. Memory is likewise bounded: an in-memory head (weights plus
+// frontend. That sharing is the whole point on this device: on the RK3308 a
+// complete frontend took 37.9 ms per embedding against an 80 ms hop, so N
+// frontends cannot keep up, while N heads over the one embedding stream cost
+// 0.2–0.4 ms each. The 37.9 ms was measured with the earlier
+// frequency-vectorised convolution kernels; the current output-channel
+// kernels are faster on the host but not yet measured on the device (see
+// docs/WAKEWORD.md). Memory is likewise bounded: an in-memory head (weights plus
 // its widened window) is about 53 KB per word, while the persisted JSON artifact
 // is about 130 KB per word, and both sit under this one shared 1.15 MB frontend.
 // The two numbers measure different things and are never interchangeable.

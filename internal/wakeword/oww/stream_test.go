@@ -81,7 +81,9 @@ func TestStreamingChunkingInvariance(t *testing.T) {
 	ref := loadReference(t)
 	pcm := loadPCM16(t, ref.PCM16Samples)
 	base, _ := loadFixtureFrontend(t, pcm, 320)
-	for _, chunk := range []int{1, 3, 157, 512, 4096} {
+	// The last size hands over the whole recording in one call, so several
+	// windows complete (and the history is trimmed) within one Feed.
+	for _, chunk := range []int{1, 3, 157, 512, 4096, len(pcm)} {
 		got, _ := loadFixtureFrontend(t, pcm, chunk)
 		if len(got) != len(base) {
 			t.Fatalf("chunk %d: %d embeddings, want %d", chunk, len(got), len(base))
