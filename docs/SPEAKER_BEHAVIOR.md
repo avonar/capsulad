@@ -865,7 +865,7 @@ capsulad-cli -data-dir /data/capsdemo logs -n 100000 -timeout 10m
 A direct daemon launch uses `-output-trace`. Animation samples are limited to four successful writes
 per second per resource; ownership/brightness transitions are recorded separately. Trace records
 stay in the daemon's in-memory log, which `capsulad-cli logs` follows; the on-disk
-`capsulad.log` keeps only `ERROR` records.
+`capsulad.log` keeps only `ERROR` records and the bounded context logged just before each.
 Traces contain output/control metadata, not microphone PCM.
 
 A released ring with no baseline must be followed by a successful all-zero ring write. A countdown

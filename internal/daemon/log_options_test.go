@@ -18,6 +18,14 @@ func TestLogOptionsPersistOnlyErrorsByDefault(t *testing.T) {
 	if opts.FileMinLevel != logbus.Error {
 		t.Fatalf("default file level = %v, want ERROR", opts.FileMinLevel)
 	}
+	if opts.ErrorContext != logbus.DefaultErrorContext {
+		t.Fatalf("default error context = %d, want %d", opts.ErrorContext, logbus.DefaultErrorContext)
+	}
+	cfg.LogErrorContext = 0
+	if opts := logOptions(cfg, nil); opts.ErrorContext != 0 {
+		t.Fatalf("-log-error-context=0 ignored: %d", opts.ErrorContext)
+	}
+	cfg.LogErrorContext = logbus.DefaultErrorContext
 
 	cfg.LogFile = "/tmp/explicit.log"
 	if opts := logOptions(cfg, nil); opts.Path != cfg.LogFile {

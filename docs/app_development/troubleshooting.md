@@ -326,7 +326,7 @@ device's sandbox or hardware backends.
 | `capsulad-cli -data-dir $D settings app <id>` | Current app settings and revision (masked values redacted). |
 | `capsulad-cli -data-dir $D settings show` | Device settings, including default apps and microphone state. |
 | `capsulad-cli -data-dir $D app provenance <id>` | Computed native-binary provenance status and detail. |
-| `$D/capsulad.log` | Daemon `ERROR` records only (absent with `-log-errors-to-disk=false`). App output and routine records are only in `capsulad-cli logs`, which reads the running daemon's memory and starts empty after a restart. |
+| `$D/capsulad.log` | Daemon `ERROR` records, each preceded by up to 20 records logged just before it — an app error's context holds that app's and the framework's records — bounded at 4 KiB per error and about 4 KiB of context per minute (`context omitted: budget exhausted` marks a withheld dump); absent with `-log-errors-to-disk=false`. Everything else, including most app output, is only in `capsulad-cli logs`, which reads the running daemon's memory and starts empty after a restart. |
 | `$D/app-settings/<app-id>/settings.json` | Stored settings and revision. |
 | `$D/apps/<app-id>` | Installed package tree. |
 | `$D/boot.log` | Boot hook and daemon start/stop history on the device. |

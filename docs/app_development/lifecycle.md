@@ -354,7 +354,9 @@ reader's `app_id` filter, saying how many records were dropped.
 
 App records are kept only in the daemon's in-memory ring (6000 records, shared with framework
 records) and are lost when the daemon restarts. The daemon's on-disk log holds `ERROR` records
-only, and `stdout`/`stderr` lines are `info`, so app output never reaches the device's flash.
+with up to 20 preceding records as context. Your `stdout`/`stderr` lines are `info`, so they reach
+the device's flash only as that context: before an error attributed to your app, or before a
+framework error. Another app's error never carries your output. Do not print secrets.
 
 ## Assistant and provider lifecycle rules
 
