@@ -80,4 +80,13 @@ func TestDecodeSteadyStateAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(50, func() { dec.Decode(packet) }); n != 1 {
 		t.Fatalf("Decode allocates %.1f times per packet, want 1", n)
 	}
+	packet = packet[:0]
+	s4 := frameSpec{rateIdx: 2, blkIdx: 3, mode: 3, alloc: 0, sbIdx: 0, bitpool: 37, sfMax: 15}
+	for i := 0; i < 5; i++ {
+		packet = append(packet, packFrame(&r, s4)...)
+	}
+	dec.DecodeFrames(packet)
+	if n := testing.AllocsPerRun(50, func() { dec.DecodeFrames(packet) }); n != 1 {
+		t.Fatalf("4-subband DecodeFrames allocates %.1f times per packet, want 1", n)
+	}
 }

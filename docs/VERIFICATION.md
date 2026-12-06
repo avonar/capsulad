@@ -260,7 +260,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   fragment, a duplicated start, an interleaved whole-frame packet, truncated and overlong
   fragments, sequence wrap): reassembled frames decode bit-identically to the unfragmented stream
   and a damaged frame is dropped without changing its neighbours. No source has yet been observed
-  fragmenting on the device. The A2DP reader
+  fragmenting on the device. Four-subband decoding is compared with FFmpeg's decoder on FFmpeg-encoded
+  vectors (joint, stereo, mono; 4/8/12/16 blocks; 16/32/44.1/48 kHz) and on synthetic frames (SNR,
+  dual channel, bitpool 2): max 4 LSB and RMS 1.08 LSB, against max 6 LSB and RMS 1.60 LSB for the
+  8-subband path on the same kind of vectors. No source has been observed choosing 4 subbands on the
+  device. The A2DP reader
   is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
   transport EOF still stops the stream, an owner's close of a superseded transport does not release
   the newer one, a superseded stream's self-stop does not release either, a decode-path panic

@@ -19,7 +19,7 @@ func benchmarkDecode(b *testing.B, s frameSpec, framesPerPacket int) {
 	}
 	blocks := []int{4, 8, 12, 16}[s.blkIdx]
 	rate := []int{16000, 32000, 44100, 48000}[s.rateIdx]
-	samplesPerPacket := blocks * 8 * framesPerPacket
+	samplesPerPacket := blocks * []int{4, 8}[s.sbIdx] * framesPerPacket
 	dec := NewDecoder()
 	if _, _, _, err := dec.Decode(stream[0]); err != nil {
 		b.Fatal(err)
@@ -59,4 +59,10 @@ func BenchmarkDecodeA2DP48kStereoSNR(b *testing.B) {
 // BenchmarkDecodeMono is a mono stream, the cheapest synthesis case.
 func BenchmarkDecodeMono(b *testing.B) {
 	benchmarkDecode(b, frameSpec{rateIdx: 2, blkIdx: 3, mode: 0, alloc: 0, sbIdx: 1, bitpool: 31, sfMax: 15}, 8)
+}
+
+// BenchmarkDecode4Subbands is 44.1 kHz joint stereo with 4 subbands, 16
+// blocks, bitpool 37, seven frames per packet.
+func BenchmarkDecode4Subbands(b *testing.B) {
+	benchmarkDecode(b, frameSpec{rateIdx: 2, blkIdx: 3, mode: 3, alloc: 0, sbIdx: 0, bitpool: 37, sfMax: 15}, 7)
 }
