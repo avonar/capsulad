@@ -84,7 +84,18 @@ func TestResamplerReusesPlaybackBuffers(t *testing.T) {
 	}); allocations != 0 {
 		t.Fatalf("steady-state resampling allocated %.2f times per frame", allocations)
 	}
-	if scratch[0] < 0.99 || scratch[len(scratch)-1] < 0.99 {
-		t.Fatal("resampling lost the input at a quantum boundary")
+	// A continuous stream crosses quantum boundaries without a gap. The
+	// band-limited kernel starts from silence and reads a few frames ahead,
+	// so check a quantum in the middle of the stream, where every output
+	// frame of a full-scale input is full scale.
+	r.reset()
+	for range 3 {
+		r.feed(pcm)
+		r.pull(scratch)
+	}
+	for i, v := range scratch {
+		if v < 0.99 {
+			t.Fatalf("output sample %d = %v: resampling lost the input at a quantum boundary", i, v)
+		}
 	}
 }

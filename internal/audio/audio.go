@@ -777,15 +777,16 @@ func (m *Manager) OpenPlayback(appID, runID, endpointID string, format backend.A
 	if format.Channels > maxPlaybackChannels {
 		return nil, fmt.Errorf("unsupported channel count %d (maximum %d)", format.Channels, maxPlaybackChannels)
 	}
+	conv := newResampler(format, m.outFmt())
 	p := &Playback{
 		id: ids.New("pbs"), appID: appID, runID: runID, conversationID: conversationID,
 		format:     format,
-		feedFrames: (format.RateHz*mixFrameMS+999)/1000 + 2,
+		feedFrames: (format.RateHz*mixFrameMS+999)/1000 + 2 + conv.margin(),
 		frameBytes: format.BytesPerFrame(), queueCap: playbackQueueBytes(format),
 		space:  make(chan struct{}, 1),
 		events: make(chan PlaybackEvent, 16), in: make(chan playbackChunk, playbackQueue),
 		ctl: make(chan playbackCommand, 4), done: make(chan struct{}),
-		conv: newResampler(format, m.outFmt()), gain: 1, trim: 1, mgr: m,
+		conv: conv, gain: 1, trim: 1, mgr: m,
 	}
 	m.mu.Lock()
 	if err := m.ctx.Err(); err != nil {
@@ -1021,14 +1022,18 @@ func (m *Manager) mixLoop() {
 				p.mu.Unlock()
 
 				starved := queued == 0 && closedInput
-				if starved && p.conv.srcFrames() == 0 {
+				if starved {
+					// No more input: let the resampler play out its tail.
+					p.conv.finish()
+				}
+				if starved && p.conv.drained() {
 					m.closePlayback(p.id)
 					continue
 				}
 				if paused {
 					continue
 				}
-				hadPCM = hadPCM || p.conv.srcFrames() != 0
+				hadPCM = hadPCM || p.conv.pending() != 0
 				p.conv.pull(resampled)
 				p.mu.Lock()
 				p.framesPlayed += uint64(frames)

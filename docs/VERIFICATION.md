@@ -452,6 +452,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   than one quantum of a long chunk, a paused stream blocks its writer at the bound and an abort
   unblocks it, and a FLUSH followed by a write that arrives mid-tick keeps every frame of the
   write. Not observed on a unit; A2DP and radio pacing against the bound are not measured there.
+- The polyphase resampler is host-measured against the previous linear interpolation on sine
+  tones (44.1 kHz input: 10 kHz droop −1.5 dB → 0.0 dB, images −20 dBc → −81 dBc; 96 kHz input:
+  a 30 kHz tone aliased at 0 dB → −73 dB), is bit-identical across feed/pull splits, has unity DC
+  gain and plays exactly `frames × 48000 / rate` output frames after a half-close. Its CPU cost on
+  the RK3308 is an estimate from host timing, not a device measurement, and no listening test was
+  made.
 - The packaged trainer process returned structured refusal and progress; cancellation returned
   without a model.
 - A stripped Linux/ARM64 cross-build used matching flags for the baseline and candidate. The

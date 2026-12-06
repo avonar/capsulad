@@ -31,6 +31,12 @@ func streamTick(p *Playback) []float32 {
 	out := make([]float32, p.mgr.out.RateHz*mixFrameMS/1000*2)
 	p.drainControl()
 	p.feed()
+	p.mu.Lock()
+	starved := p.queuedBytes == 0 && p.inputClosed
+	p.mu.Unlock()
+	if starved {
+		p.conv.finish()
+	}
 	p.conv.pull(out)
 	return out
 }
@@ -188,20 +194,23 @@ func TestFlushBeforeWriteSurvivesMidTickArrival(t *testing.T) {
 	if err := p.Write(s16Constant(cueLevel, 2400)); err != nil {
 		t.Fatal(err)
 	}
+	p.CloseInput()
 	// ... before the tick's feed and pull. Every cue frame must then play:
-	// 2400 input frames are 4800 output frames at 48 kHz.
+	// 2400 input frames are 4800 output frames at 48 kHz. The resampler
+	// rises from and falls back to silence across half-level, so counting
+	// output frames above half the cue counts the cue's length.
 	out := make([]float32, p.mgr.out.RateHz*mixFrameMS/1000*2)
 	p.feed()
 	p.conv.pull(out)
-	cue := float32(cueLevel) / 32768
+	half := float32(cueLevel) / 32768 / 2
 	played := 0
 	for ticks := 0; ; ticks++ {
 		for i := 0; i < len(out); i += 2 {
-			if out[i] == cue {
+			if out[i] > half {
 				played++
 			}
 		}
-		if queuedBytes(p) == 0 && p.conv.srcFrames() == 0 {
+		if queuedBytes(p) == 0 && p.conv.drained() {
 			break
 		}
 		if ticks > 40 {
@@ -209,7 +218,7 @@ func TestFlushBeforeWriteSurvivesMidTickArrival(t *testing.T) {
 		}
 		out = streamTick(p)
 	}
-	if played != 4800 {
+	if played < 4800-1 || played > 4800+1 {
 		t.Fatalf("played %d cue frames, want 4800: the flush discarded audio written after it", played)
 	}
 }
@@ -227,7 +236,11 @@ func TestHalfCloseDrainsLongChunk(t *testing.T) {
 		const ms = 1500 // longer than the queue bound
 		inFrames := rate * ms / 1000
 		written := make(chan error, 1)
-		go func() { written <- p.Write(s16Constant(0x2000, inFrames)) }()
+		go func() {
+			err := p.Write(s16Constant(0x2000, inFrames))
+			p.CloseInput()
+			written <- err
+		}()
 		nonzero := 0
 		for ticks := 0; ; ticks++ {
 			if ticks > ms/mixFrameMS+50 {
@@ -239,7 +252,7 @@ func TestHalfCloseDrainsLongChunk(t *testing.T) {
 					nonzero++
 				}
 			}
-			if len(written) == 1 && queuedBytes(p) == 0 && p.conv.srcFrames() == 0 {
+			if len(written) == 1 && queuedBytes(p) == 0 && p.conv.drained() {
 				break
 			}
 			time.Sleep(100 * time.Microsecond)
