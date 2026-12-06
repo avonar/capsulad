@@ -572,6 +572,10 @@ func (s *Supervisor) restart(m *manifest.Manifest, requireSelection bool) {
 	switch {
 	case errors.Is(err, ErrApplicationStopping):
 		s.logs.Infof("supervisor", m.ID, "restart skipped: the application is stopping")
+	case err != nil && s.ctx.Err() != nil:
+		// Shutdown began after the backoff check; the refused start is the
+		// shutdown, not a failure.
+		s.logs.Infof("supervisor", m.ID, "restart abandoned: the supervisor is shutting down")
 	case err != nil:
 		s.logs.Errorf("supervisor", m.ID, "restart failed: %v", err)
 	case !spawned:
