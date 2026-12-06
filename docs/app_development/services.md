@@ -448,7 +448,10 @@ declared interfaces, and a Web UI provider needs `APP_READY`.
 verified_repository_id, verified_workflow, verified_commit_sha, verified_at_unix_ms,
 trusted_root_current}`. Status values are `PROVENANCE_NOT_PROVIDED`,
 `PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`, `PROVENANCE_UNVERIFIED` and
-`PROVENANCE_UNSUPPORTED_RUNTIME`.
+`PROVENANCE_UNSUPPORTED_RUNTIME`; a daemon built without the Sigstore verifier (the default)
+reports declared evidence as `PROVENANCE_UNVERIFIED` (see
+[security.md](security.md#provenance-and-trust)). `GetBinaryProvenance` returns `NOT_FOUND` for
+an unknown app and `ABORTED` when package replacements keep overlapping the check; retry.
 
 ## ApplicationConfigurationService
 

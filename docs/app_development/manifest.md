@@ -243,8 +243,10 @@ Optional provenance declaration for a native binary.
 The manifest only *declares* evidence. Verified status is computed independently by the
 framework and reported through `ApplicationService.GetBinaryProvenance`, which returns
 `PROVENANCE_NOT_PROVIDED`, `PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`,
-`PROVENANCE_UNVERIFIED` or `PROVENANCE_UNSUPPORTED_RUNTIME`. Declaring an attestation never
-changes what an app may do.
+`PROVENANCE_UNVERIFIED` or `PROVENANCE_UNSUPPORTED_RUNTIME`. The default daemon build has no
+Sigstore verifier and reports a declaration as `PROVENANCE_UNVERIFIED`; see
+[security.md](security.md#provenance-and-trust). Declaring an attestation never changes what an
+app may do.
 
 ## Paths
 

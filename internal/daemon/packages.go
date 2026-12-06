@@ -302,9 +302,12 @@ func (d *Daemon) checkNativeSDKRequirement(m *manifest.Manifest) error {
 }
 
 // forgetProvenance drops the cached binary-provenance result for an app whose
-// package tree was replaced or removed.
+// package tree was replaced or removed, and advances provEpoch so a
+// verification already running outside pkgMu does not cache a result for the
+// old tree. The caller holds pkgMu.
 func (d *Daemon) forgetProvenance(appID string) {
 	d.provMu.Lock()
 	delete(d.prov, appID)
+	d.provEpoch++
 	d.provMu.Unlock()
 }

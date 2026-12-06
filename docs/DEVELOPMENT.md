@@ -36,8 +36,8 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/sandbox` | Linux namespace/UID launcher and runtime discovery |
 | `internal/artifact`, `internal/manifest`, `internal/registry` | package format, manifest schema, installation |
 | `internal/assets` | shared read-only asset store |
-| `internal/websecurity` | self-signed TLS, Argon2id password, API keys, sessions |
-| `internal/provenance` | Sigstore/GitHub attestation verification |
+| `internal/websecurity` | self-signed TLS, Argon2id password (one 32 MiB derivation at a time, returned to the OS right after), API keys, sessions |
+| `internal/provenance` | Sigstore/GitHub attestation verification (verifier only with `-tags provenance`) |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |
 | `sdk/native` | Rust shared engine behind the C ABI: UDS gRPC, HTTP/TLS, remote gRPC, primitives, header and C example |
@@ -115,6 +115,20 @@ They are not part of the release interface and are not used by CI.
 rebuilds the checked-in Web UI assets. Go targets whose `GOOS` is `darwin` still use
 `-linkmode=external`, and the CLI still builds with `-tags=grpcnotrace`.
 
+The daemon's Sigstore verifier for app provenance is a build option, off by default.
+`make capsulad PROVENANCE=1` (or `PROVENANCE=1 make core …`, which `tools/build-core.sh`
+passes into the container) builds the daemon with `-tags=provenance`; any other value than `0`
+or `1` is rejected. The default build leaves out sigstore-go and its Rekor, TUF, OpenAPI,
+in-toto and logging dependencies (`go list -deps ./cmd/capsulad` lists none of them): a
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64` release-flag daemon (`-trimpath -ldflags '-s -w'`)
+measured 22,872,248 bytes without the verifier and 30,015,672 bytes with it. `capsulad-cli`
+never links the verifier. Without it, `GetBinaryProvenance` reports declared evidence as
+`PROVENANCE_UNVERIFIED` with a detail naming the build (see
+[app_development/security.md](app_development/security.md#provenance-and-trust)), and a daemon
+started with `-trusted-root` logs one warning that the flag is ignored. `make test-go` also runs
+`go test -tags provenance ./internal/provenance/...`, so the verifier stays tested; the module
+keeps the sigstore requirement because `go mod tidy` considers every build tag.
+
 CI is split the same way:
 
 - `.github/workflows/ci.yml` runs on pull requests, `main` and as the release gate.
@@ -173,7 +187,7 @@ readelf --version-info build/lib/libcapsulad.so.1.0.0 | grep -o 'GLIBC_[0-9.]*' 
 ## Web UI
 
 ```sh
-make web        # npm ci && npm run build into internal/webui/dist
+make web        # npm ci && npm run build into internal/webui/dist, then go generate ./internal/webui
 make capsulad   # re-embed the new assets
 ```
 
@@ -192,8 +206,18 @@ the `capsulad` (light) and `capsulad-dark` themes are byte-for-byte the same tok
 outputs; add a class used by a settings document to the config's safelist when the checked-in
 build must keep emitting it.
 
-The checked-in `internal/webui/dist` is embedded with `go:embed`, so an ordinary Go build
-needs no Node toolchain. For frontend work, run Vite against a live simulator daemon; Vite
+The checked-in `internal/webui/dist` is the reviewable bundle; the daemon embeds its
+compressed copy `internal/webui/distgz` (also checked in), so an ordinary Go build needs no Node
+toolchain. `go generate ./internal/webui` (the last step of `make web`) derives `distgz` with
+Go alone: each file gzip-compressed at the best level with an empty header, or copied unchanged
+when gzip saves less than 10% (the icon font). The output is deterministic for a Go release, and
+`TestEmbeddedDistMatchesSource` fails when `distgz` does not decode to exactly `dist`, so a
+rebuilt bundle that was not regenerated is caught by `make test`. The 1,255,369-byte bundle
+embeds as 421,065 bytes. The daemon sends a stored-gzip file as-is with `Content-Encoding: gzip`
+and `Vary: Accept-Encoding` when the request accepts gzip, and decodes it while streaming for a
+client that does not; status, `Content-Type`, `Cache-Control`, the `/index.html` redirect, the
+SPA fallback and the security headers are unchanged. A `Range` request applies to the encoded
+bytes when gzip is accepted and to the decoded bytes otherwise. For frontend work, run Vite against a live simulator daemon; Vite
 serves sources and proxies `/api`, `/healthz` and `/ws` to the daemon's real HTTPS surface.
 Every user-visible string lives in `web/src/locales/en-GB.json` (the source catalogue) and
 `ru-RU.json`; add a locale by importing its catalogue, adding it to the `MESSAGES` map in
@@ -846,7 +870,8 @@ simulator accepts no injected input.
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
 `-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
-`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`.
+`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`,
+`-trusted-root FILE` (offline Sigstore root; effective only in a `PROVENANCE=1` build).
 
 The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
 6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or

@@ -18,6 +18,12 @@ import (
 //go:embed *.wav
 var files embed.FS
 
+// startupName is the 2 MB jingle. embed.FS.ReadFile returns a heap copy, and
+// the jingle plays once per start at most, so it is decoded per call instead
+// of being held in the heap for the daemon's lifetime; the small cues that
+// play on every volume step or mute toggle stay resident.
+const startupName = "startup.wav"
+
 // Clip is one decoded cue: interleaved 16-bit little-endian PCM at its
 // original rate and channel count. The mixer resamples it to the device
 // playback format, so the embedded files keep their authored rate.
@@ -28,15 +34,16 @@ type Clip struct {
 }
 
 var (
-	startup   = mustClip("startup.wav")
+	_         = mustClip(startupName) // validated at start, not retained
 	volume    = mustClip("generic.wav")
 	microMute = mustClip("warning.wav")
 	microLive = mustClip("info.wav")
 	btConnect = mustClip("question.wav")
 )
 
-// Startup is the installation/startup jingle.
-func Startup() Clip { return startup }
+// Startup is the installation/startup jingle. Each call decodes a fresh copy
+// that becomes garbage once the caller has played it.
+func Startup() Clip { return mustClip(startupName) }
 
 // Volume is the cue for one volume step.
 func Volume() Clip { return volume }

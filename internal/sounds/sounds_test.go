@@ -69,3 +69,18 @@ func TestDecodeWAVRejectsUnsupportedEncodings(t *testing.T) {
 		t.Fatalf("padded WAV data = %d, want 5", got)
 	}
 }
+
+// The jingle is not held in the heap between plays: every call returns its own
+// decoded copy, identical in content.
+func TestStartupIsDecodedPerCall(t *testing.T) {
+	a, b := Startup(), Startup()
+	if len(a.PCM) == 0 || len(a.PCM) != len(b.PCM) || a.RateHz != b.RateHz || a.Channels != b.Channels {
+		t.Fatalf("startup decodes differ: %d/%d bytes", len(a.PCM), len(b.PCM))
+	}
+	if &a.PCM[0] == &b.PCM[0] {
+		t.Fatal("Startup returned a shared resident buffer")
+	}
+	if string(a.PCM) != string(b.PCM) {
+		t.Fatal("startup decodes differ in content")
+	}
+}

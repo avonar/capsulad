@@ -384,6 +384,19 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- App provenance: host tests cover the default (verifier-less) build reporting declared evidence
+  as `PROVENANCE_UNVERIFIED` with the executable digest, the `-tags provenance` build verifying a
+  genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon
+  discarding (and repeating) a verification that overlapped a package swap. No `PROVENANCE=1`
+  daemon has run on a unit, and no shipped boot script passes `-trusted-root`.
+- The compressed embedded Web UI bundle is host-verified against the previous `http.FileServer`
+  handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
+  identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
+  against a unit running this build has not been checked.
+- Argon2id memory return: `TestDeriveKeyReturnsWorkingMemory` measures Go-mapped heap after one
+  32 MiB derivation on the host — about 30-32 MiB above the pre-KDF baseline without the reclaim
+  (even after a GC), 0 MiB with it — and `TestReclaimCoalesces` bounds reclaims to one running
+  plus one queued pass. Device RSS after a login has not been measured on a unit.
 
 ## Environmental limits and unavailable paths
 

@@ -251,6 +251,9 @@ type Daemon struct {
 
 	provMu sync.Mutex
 	prov   map[string]provenance.Result
+	// provEpoch advances on every package replacement or removal (under
+	// pkgMu and provMu); see GetBinaryProvenance.
+	provEpoch uint64
 
 	// pkgMu serialises starting an application against replacing or removing
 	// its package. One lock, not one per app: the registry rescan a package
@@ -891,6 +894,9 @@ func (d *Daemon) Run() error {
 		d.logs.Warnf("sandbox", "", "probe: %v", err)
 	}
 	d.logs.Infof("sandbox", "", "mode=%s (%s)", d.launcher.Mode(), d.launcher.Detail())
+	if d.cfg.TrustedRootPath != "" && !provenance.VerifierAvailable() {
+		d.logs.Warnf("daemon", "", "-trusted-root is ignored: this build has no Sigstore verifier (rebuild with make PROVENANCE=1); declared app provenance reports UNVERIFIED")
+	}
 
 	if t := d.dev.Touch(); t != nil {
 		go func() {

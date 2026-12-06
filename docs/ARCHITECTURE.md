@@ -208,6 +208,7 @@ brightness and an audible cue the mixer consumed and drained.
 
 On the RK3308 stock kernel the sandbox is mount-only: a mount namespace with a distinct UID, no
 user or network namespace, and no seccomp. Native apps are trusted code; provenance verification
-is evidence, not runtime isolation. Apps share the device network stack, so there is no
-per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
+is evidence, not runtime isolation, and the Sigstore verifier is only in a daemon built with
+`PROVENANCE=1` (the default build reports declared evidence as unverified). Apps share the
+device network stack, so there is no per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
 for the full boundary and [VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.
