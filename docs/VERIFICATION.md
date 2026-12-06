@@ -119,6 +119,18 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. Fat uses
   the separately recovered stock PulseAudio curve; the above taper values do not apply there.
   These are digital-output measurements; perceived loudness is unmeasured.
+- The playback queue bound is host-tested with controlled mixer ticks: each stream holds at most
+  750 ms (or 1 MiB) of input, writers block beyond it, a longer write is admitted piecewise, a
+  half-close drains every queued frame, and an abort discards the queue and unblocks writers and
+  control callers. Not yet observed on the unit.
+- Allocation guards (host): the mixer tick with three streams playing (44.1 kHz, 48 kHz float,
+  24 kHz ducked) allocates nothing; a capture chunk allocates one block for its raw and processed
+  PCM, plus one event per app capture. Device heap behaviour under these paths is not measured.
+- The polyphase resampler is host-measured against the previous linear interpolation on sine
+  tones (44.1 kHz input: 10 kHz droop −1.5 dB → 0.0 dB, images −20 dBc → −81 dBc; 96 kHz input:
+  a 30 kHz tone aliased at 0 dB → −73 dB), is bit-identical across write/pull splits and has
+  unity DC gain. Its CPU cost on the RK3308 is an estimate from host timing, not a device
+  measurement, and no listening test was made.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
@@ -201,6 +213,9 @@ Observed on the rev 4 hardware; these are integrated device outcomes, not host o
 - A sampled idle state reported 72 % CPU idle, daemon RSS 77 MiB, assistant 8.9 MiB and 17.8 MiB
   free on `/data`. The daemon log is capped at 500 KiB with older logs rotating to
   `/tmp/capsulad-logs` up to 2 MiB; wakeword recording and training refuse below 2 MiB free.
+  Since then the daemon writes only `ERROR` records to that file by default
+  (`-log-errors-to-disk`; `false` writes no file) and keeps the full log in memory; that change is
+  verified by host unit tests only, not yet observed on the device.
 
 ## Verified only on the simulator or host
 
@@ -245,15 +260,37 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   app's ceiling survives extra streams, its fifth stream is `RESOURCE_EXHAUSTED`, the limiter holds
   the bus below 0.95 FS, the sink pin runs against a scripted `pactl`, and an architecture test
   rejects `WritePCM(` outside `mixLoop`.
+- Settings write-behind (host, controlled clock, `-race`): a 40-step volume ramp is accepted at
+  every step and written twice (one mid-ramp window, one final); an unchanged level writes nothing
+  but still advances the revision; Close flushes; a failed deferred write is retried and
+  converges; a synchronous commit carries the pending volume and a superseded timer cannot write;
+  a reopen without Close loses only the pending volume; readers and volume steps proceed while a
+  test-injected write is blocked on a barrier; `UserStore.View` makes 0 allocations. The UBIFS
+  fsync cost and a physical key ramp's write count are not measured on the unit.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
   assertion with one profile request per connection, the two-minute request window, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
   full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
   echo-suppressed display mirror.
+- Wake-word training in a separate child process (host only, macOS arm64): the real trainer run in
+  the child under the board's training envelope and in-process on a synthetic fixture produced a
+  byte-identical artifact (host child peak RSS about 47 MB on that small corpus; not a device
+  figure); a fast refusal is structurally identical on both paths; the job round-trips PCM and
+  options exactly and the child gets an empty environment; request cancellation, daemon shutdown
+  and the daemon timeout kill and reap the child, install nothing and remove its directory; a
+  self-SIGKILLed, panicking, silent, garbage-writing or wrong-run child and a foreign or mismatched
+  artifact end as `internal` failures; the RPC handler streams the child's progress and installs
+  its exact bytes. Linux-only parts (`PR_SET_PDEATHSIG`, per-thread nice/`SCHED_BATCH`,
+  `oom_score_adj`, `/proc/self/exe`) are cross-compiled, not executed; daemon/child memory and
+  training time on the RK3308 are open (see [WAKEWORD.md](WAKEWORD.md#training-process)).
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
+- Runner context resets are pinned at host level: each engine reset corresponds to an observed
+  discard event (capture gap, invalid frame, gate or mute/enablement transition after the runner
+  started, activation), so a runner started after enablement scores its first window without a
+  reset and the earliest detection after start and after unmute lands on the same hop.
 - A word compiled into the daemon is seeded byte-identically into a fresh model store, advertised
   live and unbound, refused when the store already exists, suppressed by an explicit `wakewords`
   list or a legacy artifact, and not resurrected after deletion and restart. These are host tests;
@@ -377,6 +414,19 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
   reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
   attributes and the resulting syscall rate are not observed on a unit.
+- App provenance: host tests cover the default (verifier-less) build reporting declared evidence
+  as `PROVENANCE_UNVERIFIED` with the executable digest, the `-tags provenance` build verifying a
+  genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon
+  discarding (and repeating) a verification that overlapped a package swap. No `PROVENANCE=1`
+  daemon has run on a unit, and no shipped boot script passes `-trusted-root`.
+- The compressed embedded Web UI bundle is host-verified against the previous `http.FileServer`
+  handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
+  identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
+  against a unit running this build has not been checked.
+- Argon2id memory return: `TestDeriveKeyReturnsWorkingMemory` measures Go-mapped heap after one
+  32 MiB derivation on the host — about 30-32 MiB above the pre-KDF baseline without the reclaim
+  (even after a GC), 0 MiB with it — and `TestReclaimCoalesces` bounds reclaims to one running
+  plus one queued pass. Device RSS after a login has not been measured on a unit.
 
 ## Environmental limits and unavailable paths
 
@@ -506,6 +556,12 @@ device, acoustic or optical gate.
     refused, and that the framework bridge still cannot reach install, settings, pairing or other
     administrator methods. Host regressions cover the bus binding and bridge decisions; no
     device inter-app call is recorded.
+22. **Settings write-behind on flash.** On the unit, hold a volume key through a full sweep and
+    count `settings.json` replacements (e.g. `inotifywait -m` on the data directory, or the file's
+    inode/mtime sampled at 10 Hz): expect about one per second plus a final one, the file's
+    `master_volume` equal to the last level, and no output-loop or watchdog-beat stall while it
+    writes. Time one synchronous commit (file + directory fsync) on UBIFS/ext4, then `restart`
+    through the boot service right after a ramp and confirm the level survived.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 

@@ -8,11 +8,15 @@ package settings
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"capsulad/internal/discovery"
@@ -123,22 +127,78 @@ type UserSnapshot struct {
 	Values   UserSettings
 }
 
+// Write-behind timing for master-volume-only commits. A ramp is written at most
+// once per VolumeFlushDelay and the last level reaches the file at most
+// VolumeFlushDelay after it was accepted; a failed write is retried after
+// volumeRetryDelay while the in-memory state stays authoritative.
+const (
+	VolumeFlushDelay = time.Second
+	volumeRetryDelay = 5 * time.Second
+)
+
+// timerStopper is the part of *time.Timer the store uses; tests inject a
+// controlled clock through UserStore.afterFunc.
+type timerStopper interface{ Stop() bool }
+
+// UserStore is the device settings store.
+//
+// Accepted state: a commit is accepted when it passes validation (and its
+// commit check or CAS) under mu and is published as the current snapshot with
+// a new revision. The accepted state is the authority for every live consumer.
+//
+// Durable state: what settings.json holds. Every commit except one that changes
+// only master_volume writes the whole accepted state to the file before it is
+// published, exactly as before; a write failure rejects the commit. A
+// master-volume-only commit is published immediately and written behind,
+// coalesced to at most one write per VolumeFlushDelay, so a key ramp neither
+// waits for flash nor wears it. Because every other field reaches the file
+// before it is accepted, a crash can lose only the master volume accepted in
+// the last coalescing window (plus a pending retry), never another setting.
+//
+// Readers load an immutable published snapshot with no lock: Get deep-copies
+// it for callers that may mutate the result, View returns it as is.
+//
+// Lock order is ioMu then mu. ioMu serializes file writes; mu serializes
+// commits and is never held by readers. A deferred write holds only ioMu while
+// it writes, so a volume commit never waits for flash; a synchronous commit
+// holds both, so its CAS, validation and write stay one transaction (a volume
+// commit racing a rare synchronous commit waits for that one write).
 type UserStore struct {
 	path     string
 	logs     *logbus.Bus
 	validate func(UserSettings) error
+	// afterFunc and write are injection points for tests; they default to
+	// time.AfterFunc (monotonic) and writeAtomic.
+	afterFunc func(time.Duration, func()) timerStopper
+	write     func(path string, data []byte) error
 
-	mu     sync.Mutex
-	rev    uint64
+	cur atomic.Pointer[UserSnapshot] // immutable; replaced under mu
+
+	ioMu sync.Mutex
+
+	mu        sync.Mutex
 	volumeRev uint64
-	values UserSettings
-	subs   map[int]chan UserSnapshot
-	nextID int
+	subs      map[int]chan UserSnapshot
+	nextID    int
+	// diskVolume is the master volume in the newest written (or being
+	// written) document. dirty reports that the accepted master volume
+	// differs from it; every other field is always on disk.
+	diskVolume float64
+	dirty      bool
+	timer      timerStopper
+	timerGen   uint64
+	failing    bool
+	closed     bool
 }
 
 // OpenUser loads or initializes the device settings store.
 func OpenUser(path string, logs *logbus.Bus, validate func(UserSettings) error) (*UserStore, error) {
-	s := &UserStore{path: path, logs: logs, validate: validate, values: DefaultUserSettings(), rev: 1, subs: map[int]chan UserSnapshot{}}
+	s := &UserStore{path: path, logs: logs, validate: validate, subs: map[int]chan UserSnapshot{}}
+	s.afterFunc = func(d time.Duration, f func()) timerStopper { return time.AfterFunc(d, f) }
+	s.write = writeAtomic
+	initial := &UserSnapshot{Revision: 1, Values: DefaultUserSettings()}
+	s.cur.Store(initial)
+	s.diskVolume = initial.Values.MasterVolume
 	if path == "" {
 		return s, nil
 	}
@@ -159,15 +219,17 @@ func OpenUser(path string, logs *logbus.Bus, validate func(UserSettings) error) 
 				return nil, fmt.Errorf("parse settings %s values: %w", path, err)
 			}
 		}
+		loaded := &UserSnapshot{Revision: 1, Values: normalize(values)}
 		if doc.Revision > 0 {
-			s.rev = doc.Revision
+			loaded.Revision = doc.Revision
 		}
-		s.values = normalize(values)
-		if s.values.Hostname == "" {
+		if loaded.Values.Hostname == "" {
 			// An empty host name is invalid: a document without one advertises
 			// the default instead.
-			s.values.Hostname = DefaultHostname
+			loaded.Values.Hostname = DefaultHostname
 		}
+		s.cur.Store(loaded)
+		s.diskVolume = loaded.Values.MasterVolume
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -206,10 +268,20 @@ func normalize(v UserSettings) UserSettings {
 	return v
 }
 
+// Get returns the accepted snapshot as a deep copy the caller may mutate. It
+// takes no lock and never waits for a writer.
 func (s *UserStore) Get() UserSnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return UserSnapshot{Revision: s.rev, Values: cloneUser(s.values)}
+	cur := s.cur.Load()
+	return UserSnapshot{Revision: cur.Revision, Values: cloneUser(cur.Values)}
+}
+
+// View returns the accepted snapshot itself, without copying or locking, for
+// hot read-only paths (the output loop, brightness, input callbacks). The
+// result, including its maps and slices, is shared and immutable: callers must
+// not modify it. A later commit publishes a new snapshot; it never changes one
+// already returned.
+func (s *UserStore) View() *UserSnapshot {
+	return s.cur.Load()
 }
 
 func cloneUser(v UserSettings) UserSettings {
@@ -231,17 +303,30 @@ func cloneUser(v UserSettings) UserSettings {
 // Update applies a compare-and-swap patch. Fields lists top-level paths to
 // replace; an empty list replaces the whole object. Map fields are replaced as
 // a whole when included.
+//
+// A patch whose only effect is a different master_volume is accepted
+// immediately and written behind (see UserStore); any other change is written
+// to the file before it is accepted, and a write failure rejects it.
 func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string) (UserSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if expected != 0 && expected != s.rev {
-		return UserSnapshot{}, fmt.Errorf("settings revision %d is stale (current %d)", expected, s.rev)
+	volume := len(fields) == 0 || containsUserField(fields, "master_volume")
+	snap, _, err := s.commit(func(cur *UserSnapshot, _ uint64) (UserSettings, error) {
+		return applyUserPatch(cur, expected, patch, fields)
+	}, volume)
+	return snap, err
+}
+
+// applyUserPatch builds the candidate for Update from the accepted snapshot.
+// It is pure: the result may share maps with cur or patch, and commit deep-copies
+// it before publishing.
+func applyUserPatch(cur *UserSnapshot, expected uint64, patch UserSettings, fields []string) (UserSettings, error) {
+	if expected != 0 && expected != cur.Revision {
+		return UserSettings{}, fmt.Errorf("settings revision %d is stale (current %d)", expected, cur.Revision)
 	}
-	next := cloneUser(s.values)
+	next := cur.Values
 	if len(fields) == 0 {
 		next = normalize(patch)
 		// This browser-owned field is not part of the framework settings message.
-		next.StartOnBootOverrides = cloneMap(s.values.StartOnBootOverrides)
+		next.StartOnBootOverrides = cur.Values.StartOnBootOverrides
 	} else {
 		for _, f := range fields {
 			switch f {
@@ -296,15 +381,11 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 			case "hostname":
 				next.Hostname = patch.Hostname
 			default:
-				return UserSnapshot{}, fmt.Errorf("unknown update field %q", f)
+				return UserSettings{}, fmt.Errorf("unknown update field %q", f)
 			}
 		}
 	}
-	snap, err := s.commitLocked(next)
-	if err == nil && (len(fields) == 0 || containsUserField(fields, "master_volume")) {
-		s.volumeRev++
-	}
-	return snap, err
+	return next, nil
 }
 
 func containsUserField(fields []string, field string) bool {
@@ -323,66 +404,279 @@ func containsUserField(fields []string, field string) bool {
 // must not call back into this store. Unlike Update there is no expected
 // revision: a serialized scalar control commits the value current under the
 // lock.
+//
+// The level is accepted (published, revision advanced) without waiting for
+// the file; it is written behind as described on UserStore. An unchanged level
+// still advances the revision but writes nothing.
 func (s *UserStore) SetMasterVolume(v float64, check func() error) (UserSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if check != nil {
-		if err := check(); err != nil {
-			return UserSnapshot{}, err
+	snap, _, err := s.commit(func(cur *UserSnapshot, _ uint64) (UserSettings, error) {
+		if check != nil {
+			if err := check(); err != nil {
+				return UserSettings{}, err
+			}
 		}
-	}
-	next := cloneUser(s.values)
-	next.MasterVolume = v
-	snap, err := s.commitLocked(next)
-	if err == nil {
-		s.volumeRev++
-	}
+		next := cur.Values
+		next.MasterVolume = v
+		return next, nil
+	}, true)
 	return snap, err
 }
 
 // TransformMasterVolume computes a volume from the current snapshot under the
-// settings lock. The callback must not call back into this store.
+// settings lock. The callback must not call back into this store and must not
+// modify the settings it is given. It runs exactly once per call.
 func (s *UserStore) TransformMasterVolume(transform func(UserSettings, uint64) (float64, error)) (UserSnapshot, uint64, error) {
+	snap, volumeRev, err := s.commit(func(cur *UserSnapshot, volumeRev uint64) (UserSettings, error) {
+		v, err := transform(cur.Values, volumeRev)
+		if err != nil {
+			return UserSettings{}, err
+		}
+		next := cur.Values
+		next.MasterVolume = v
+		return next, nil
+	}, true)
+	if err != nil {
+		return snap, 0, err
+	}
+	return snap, volumeRev, nil
+}
+
+// commit runs build against the accepted snapshot under mu and commits the
+// result. A candidate that differs from the accepted state only in
+// master_volume is published at once and written behind; build runs once on
+// that path, which is the only path SetMasterVolume and TransformMasterVolume
+// take. Any other candidate is committed synchronously: build is re-run under
+// ioMu and mu (so it must be pure, as Update's is) and the file is written
+// before the snapshot is published. bumpVolume advances the volume revision on
+// success. It returns the published snapshot (a copy shared with subscribers)
+// and the volume revision after the commit.
+func (s *UserStore) commit(build func(cur *UserSnapshot, volumeRev uint64) (UserSettings, error), bumpVolume bool) (UserSnapshot, uint64, error) {
+	s.mu.Lock()
+	cur := s.cur.Load()
+	next, err := s.prepareLocked(build, cur)
+	if err != nil {
+		s.mu.Unlock()
+		return UserSnapshot{}, 0, err
+	}
+	if s.path == "" || onlyMasterVolumeDiffers(cur.Values, next) {
+		snap, volumeRev := s.publishLocked(next, bumpVolume)
+		s.noteVolumeLocked()
+		flushNow := s.closed && s.dirty
+		s.mu.Unlock()
+		if flushNow {
+			// After Close there is no timer: the level is written before the
+			// call returns, and a failure is reported to the caller.
+			if err := s.Flush(); err != nil {
+				return snap, volumeRev, err
+			}
+		}
+		return snap, volumeRev, nil
+	}
+	s.mu.Unlock()
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, err := transform(s.values, s.volumeRev)
+	cur = s.cur.Load()
+	next, err = s.prepareLocked(build, cur)
 	if err != nil {
 		return UserSnapshot{}, 0, err
 	}
-	next := cloneUser(s.values)
-	next.MasterVolume = v
-	snap, err := s.commitLocked(next)
-	if err == nil {
-		s.volumeRev++
-		return snap, s.volumeRev, nil
+	if err := s.persist(next, cur.Revision+1); err != nil {
+		return UserSnapshot{}, 0, err
 	}
-	return snap, 0, err
+	// The whole accepted state, including any pending master volume, is now
+	// on disk: a pending write-behind has nothing left to do.
+	s.diskVolume = next.MasterVolume
+	s.dirty = false
+	s.stopTimerLocked()
+	s.recoveredLocked()
+	snap, volumeRev := s.publishLocked(next, bumpVolume)
+	return snap, volumeRev, nil
 }
 
-// commitLocked validates, persists and publishes next. The caller holds s.mu.
-func (s *UserStore) commitLocked(next UserSettings) (UserSnapshot, error) {
-	next = normalize(next)
+// prepareLocked builds, normalizes, deep-copies and validates a candidate. The
+// copy makes the candidate exclusively the store's, so it can be published as
+// an immutable snapshot. The caller holds mu.
+func (s *UserStore) prepareLocked(build func(*UserSnapshot, uint64) (UserSettings, error), cur *UserSnapshot) (UserSettings, error) {
+	next, err := build(cur, s.volumeRev)
+	if err != nil {
+		return UserSettings{}, err
+	}
+	next = cloneUser(normalize(next))
 	if err := validateUser(next); err != nil {
-		return UserSnapshot{}, err
+		return UserSettings{}, err
 	}
 	if s.validate != nil {
 		if err := s.validate(next); err != nil {
-			return UserSnapshot{}, err
+			return UserSettings{}, err
 		}
 	}
-	if err := s.persistLocked(next, s.rev+1); err != nil {
-		return UserSnapshot{}, err
+	return next, nil
+}
+
+// publishLocked makes next the accepted snapshot with the next revision and
+// offers a copy to every watcher. The caller holds mu; next must not be
+// referenced by anyone else.
+func (s *UserStore) publishLocked(next UserSettings, bumpVolume bool) (UserSnapshot, uint64) {
+	published := &UserSnapshot{Revision: s.cur.Load().Revision + 1, Values: next}
+	s.cur.Store(published)
+	if bumpVolume {
+		s.volumeRev++
 	}
-	s.values = next
-	s.rev++
-	snap := UserSnapshot{Revision: s.rev, Values: cloneUser(next)}
+	snap := UserSnapshot{Revision: published.Revision, Values: cloneUser(next)}
 	for _, ch := range s.subs {
-		select {
-		case ch <- snap:
-		default:
+		pushLatestUserSnapshot(ch, snap)
+	}
+	return snap, s.volumeRev
+}
+
+// pushLatestUserSnapshot keeps a bounded watcher converged on the newest
+// state: when the buffer is full the oldest snapshot is discarded. Snapshots
+// are whole states, so skipping an intermediate one loses nothing a consumer
+// needs. The caller holds mu, so sends and the channel close cannot race.
+func pushLatestUserSnapshot(ch chan UserSnapshot, snap UserSnapshot) {
+	select {
+	case ch <- snap:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- snap:
+	default:
+	}
+}
+
+// onlyMasterVolumeDiffers reports whether b equals a except, possibly, for
+// MasterVolume. Map fields compare by content (nil equals empty); the per-word
+// list keeps its nil/empty distinction, which is a real state difference. A
+// field this misses compares unequal, which only makes a commit synchronous.
+func onlyMasterVolumeDiffers(a, b UserSettings) bool {
+	b.MasterVolume = a.MasterVolume
+	return reflect.DeepEqual(canonicalMaps(a), canonicalMaps(b))
+}
+
+func canonicalMaps(v UserSettings) UserSettings {
+	if v.DefaultAppByResource == nil {
+		v.DefaultAppByResource = map[string]string{}
+	}
+	if v.StartOnBootOverrides == nil {
+		v.StartOnBootOverrides = map[string]bool{}
+	}
+	if v.DisplayBrightness == nil {
+		v.DisplayBrightness = map[string]float64{}
+	}
+	if v.BrightnessMode == nil {
+		v.BrightnessMode = map[string]string{}
+	}
+	return v
+}
+
+// noteVolumeLocked records whether the accepted master volume still has to
+// reach the file and arms the coalescing timer for the first pending change.
+// A ramp therefore writes once per VolumeFlushDelay, and a level equal to the
+// one on disk writes nothing. The caller holds mu.
+func (s *UserStore) noteVolumeLocked() {
+	if s.path == "" {
+		return
+	}
+	s.dirty = s.cur.Load().Values.MasterVolume != s.diskVolume
+	if s.dirty && !s.closed && s.timer == nil {
+		s.armLocked(VolumeFlushDelay)
+	}
+}
+
+// armLocked starts the write-behind timer. The generation identifies this
+// timer: a callback from a stopped or superseded timer finds a different
+// generation and does nothing. The caller holds mu.
+func (s *UserStore) armLocked(delay time.Duration) {
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = s.afterFunc(delay, func() { s.fire(gen) })
+}
+
+func (s *UserStore) stopTimerLocked() {
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.timerGen++
+}
+
+func (s *UserStore) fire(gen uint64) {
+	s.mu.Lock()
+	if gen != s.timerGen || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.timer = nil
+	s.mu.Unlock()
+	_ = s.Flush() // a failure is logged and rescheduled by Flush
+}
+
+// Flush writes the accepted state now if a write-behind is pending. It never
+// writes an older snapshot over a newer one: it always writes the snapshot
+// accepted when it starts, and file writes are serialized by ioMu. On failure
+// the change stays pending, the error is logged once per failure streak and a
+// retry is scheduled; the in-memory state remains authoritative.
+func (s *UserStore) Flush() error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	s.mu.Lock()
+	if !s.dirty || s.path == "" {
+		s.mu.Unlock()
+		return nil
+	}
+	snap := s.cur.Load()
+	s.mu.Unlock()
+
+	err := s.persist(snap.Values, snap.Revision)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		if !s.failing {
+			s.failing = true
+			if s.logs != nil {
+				s.logs.Warnf("settings", "", "could not write master volume %.2f (revision %d) to %s; it stays applied and the write is retried: %v",
+					snap.Values.MasterVolume, snap.Revision, s.path, err)
+			}
+		}
+		if !s.closed && s.timer == nil {
+			s.armLocked(volumeRetryDelay)
+		}
+		return err
+	}
+	s.recoveredLocked()
+	s.diskVolume = snap.Values.MasterVolume
+	s.noteVolumeLocked()
+	return nil
+}
+
+// recoveredLocked ends a failure streak after a successful write.
+func (s *UserStore) recoveredLocked() {
+	if s.failing {
+		s.failing = false
+		if s.logs != nil {
+			s.logs.Infof("settings", "", "settings file %s is writable again", s.path)
 		}
 	}
-	return snap, nil
+}
+
+// Close stops the write-behind timer and writes any pending change. Later
+// master-volume commits are written before they return. It is called on
+// orderly shutdown, before anything else may read the file.
+func (s *UserStore) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.stopTimerLocked()
+	s.mu.Unlock()
+	return s.Flush()
 }
 
 // cloneBindings deep-copies the per-word list. nil stays nil: it is the legacy
@@ -472,7 +766,9 @@ func validateWakewords(list []WakewordBinding) error {
 	return nil
 }
 
-func (s *UserStore) persistLocked(v UserSettings, rev uint64) error {
+// persist writes one whole document. It holds no store lock of its own; the
+// caller holds ioMu, which orders file writes.
+func (s *UserStore) persist(v UserSettings, rev uint64) error {
 	if s.path == "" {
 		return nil
 	}
@@ -484,10 +780,13 @@ func (s *UserStore) persistLocked(v UserSettings, rev uint64) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(s.path, data)
+	return s.write(s.path, data)
 }
 
 // Watch returns the current snapshot and a channel of subsequent snapshots.
+// The channel holds up to eight snapshots; when a consumer falls behind the
+// oldest queued snapshot is dropped, so the newest accepted state is always
+// delivered.
 func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -495,8 +794,9 @@ func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	id := s.nextID
 	ch := make(chan UserSnapshot, 8)
 	s.subs[id] = ch
-	ch <- UserSnapshot{Revision: s.rev, Values: cloneUser(s.values)}
-	return UserSnapshot{Revision: s.rev, Values: cloneUser(s.values)}, ch, func() {
+	cur := s.cur.Load()
+	ch <- UserSnapshot{Revision: cur.Revision, Values: cloneUser(cur.Values)}
+	return UserSnapshot{Revision: cur.Revision, Values: cloneUser(cur.Values)}, ch, func() {
 		s.mu.Lock()
 		if cur, ok := s.subs[id]; ok {
 			close(cur)
@@ -506,6 +806,12 @@ func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	}
 }
 
+// writeAtomic replaces path with data so that a crash leaves either the old or
+// the new complete document. The temporary file is synced before the rename
+// (no empty or partial file after power loss), and the directory is synced
+// after it: without that the rename itself may not survive a power cut, and a
+// commit already reported as successful (a provider "none" choice, a host
+// name, a Bluetooth policy) could silently revert at the next boot.
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -532,7 +838,26 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes a completed rename in dir durable. A file system that cannot
+// sync a directory descriptor (EINVAL/ENOTSUP) has nothing more to offer, so
+// that is not an error; any other failure is.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	cerr := d.Close()
+	if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
+	}
+	return cerr
 }
 
 // --- per-application settings ---------------------------------------------

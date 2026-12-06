@@ -436,3 +436,37 @@ func TestOutputLoopKeepsLivenessBeatWhenIdle(t *testing.T) {
 		t.Fatalf("default beat = %v", got)
 	}
 }
+
+// Volume commits publish settings snapshots too. They must neither wake the
+// idle writer nor hide a brightness change queued behind a burst of them.
+func TestOutputLoopIgnoresVolumeSnapshotsButNotBrightness(t *testing.T) {
+	d, rec, cancel := pacingDaemon(t, ids.NewClock())
+	d.cancel = cancel
+	startPacedLoop(t, d)
+	waitUntil(t, time.Second, "initial blank", func() bool { return len(rec.ringWrites()) == 1 })
+	time.Sleep(50 * time.Millisecond)
+	steps := d.output.steps.Load()
+	volumeBurst := func(n int) {
+		for i := range n {
+			if _, err := d.user.SetMasterVolume(float64(i%10)/10, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	volumeBurst(40)
+	time.Sleep(200 * time.Millisecond)
+	if n := d.output.steps.Load() - steps; n != 0 {
+		t.Fatalf("volume burst stepped the idle writer %d times", n)
+	}
+	volumeBurst(20)
+	if err := d.writeUserSettings([]string{"display_brightness"}, func(v *settings.UserSettings) {
+		v.DisplayBrightness[pacingRing] = 0.3
+	}); err != nil {
+		t.Fatal(err)
+	}
+	volumeBurst(20)
+	waitUntil(t, 250*time.Millisecond, "brightness behind a volume burst", func() bool {
+		w := rec.ringWrites()
+		return w[len(w)-1].Brightness == 0.3
+	})
+}

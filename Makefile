@@ -74,6 +74,17 @@ GOBUILD := $(GO_ENV) $(GO) build $(GO_BUILD_FLAGS) -ldflags '$(GO_LDFLAGS)'
 # tag set. This is the CLI's measured release saving, not a semantics change.
 CLI_TAGS ?= grpcnotrace
 
+# PROVENANCE=1 links the Sigstore verifier for GetBinaryProvenance into the
+# daemon (Go tag `provenance`). It is off by default: sigstore-go and its
+# Rekor/TUF/OpenAPI dependencies add about 7 MB to the linux/arm64 daemon on
+# a 78.5 MiB /data partition, and no shipped boot script passes -trusted-root.
+# Without it, declared app evidence reports PROVENANCE_UNVERIFIED.
+PROVENANCE ?= 0
+ifneq ($(filter 0 1,$(PROVENANCE)),$(PROVENANCE))
+$(error PROVENANCE must be 0 or 1, got '$(PROVENANCE)')
+endif
+DAEMON_TAGS := $(if $(filter 1,$(PROVENANCE)),provenance,)
+
 BINDIR ?= build/bin
 INSTALLERDIR ?= build/installer
 INSTALLER ?= $(INSTALLERDIR)/capsulad-installer
@@ -274,7 +285,7 @@ check-target-toolchain:
 capsulad:
 	mkdir -p $(BINDIR)
 	rm -f $(BINDIR)/capsulad
-	$(GOBUILD) -o $(BINDIR)/capsulad ./cmd/capsulad
+	$(GOBUILD) $(if $(DAEMON_TAGS),-tags=$(DAEMON_TAGS),) -o $(BINDIR)/capsulad ./cmd/capsulad
 
 capsulad-cli:
 	mkdir -p $(BINDIR)
@@ -378,8 +389,11 @@ endif
 # embedded by internal/webui and internal/appui, so run this before rebuilding
 # capsulad when their sources change. Both outputs are checked in, so ordinary
 # Go builds do not need Node.
+# The daemon embeds internal/webui/distgz, the gzip copy of the reviewable
+# dist/ bundle; regenerating it needs only Go (see internal/webui/gendist).
 web:
 	cd web && npm ci && npm run build
+	GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) $(GO) generate ./internal/webui
 
 # The Go SDK is its own module; it exposes the thin binding over libcapsulad.
 # It uses cgo, so a cross build also needs a matching C toolchain.
@@ -593,6 +607,7 @@ test-installer:
 
 test-go:
 	$(GO) test -ldflags "$(GO_LINKMODE)" ./...
+	$(GO) test -tags provenance -ldflags "$(GO_LINKMODE)" ./internal/provenance/...
 
 test-race:
 	$(GO) test -race -ldflags "$(GO_LINKMODE)" ./...

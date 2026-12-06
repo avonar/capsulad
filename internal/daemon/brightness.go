@@ -111,7 +111,7 @@ func (d *Daemon) resetAutoLevels(prev, next *settings.UserSettings) {
 // default for unknown resources.
 func (d *Daemon) effectiveBrightness(resourceID string) (float64, bool) {
 	curve := d.profile().Brightness
-	values := d.user.Get().Values
+	values := d.user.View().Values
 	if values.BrightnessMode[resourceID] == settings.BrightnessAuto {
 		d.autoMu.Lock()
 		lvl, ok := d.autoLvl[resourceID]
@@ -192,7 +192,7 @@ type autoBrightnessState struct {
 // animation step toward its target. It reports whether any level still
 // differs from its target, i.e. whether the next tick has work to do.
 func (d *Daemon) autoBrightnessStep(st *autoBrightnessState, curve profile.Brightness, sensors backend.Sensors, haveSensor bool, now time.Time) bool {
-	values := d.user.Get().Values
+	values := d.user.View().Values
 	hold := false
 	if now.Sub(st.lastSample) >= curve.PollInterval {
 		st.lastSample = now

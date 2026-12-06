@@ -532,7 +532,7 @@ if !authorized {
 | `BeginConversation(ctx, activationID)` → `*Conversation` | assistant turn lifetime |
 | `BeginSpeakerControlConversation(ctx, activationID)` → `*Conversation` | consume an activation's speaker-control grant and keep its turn open |
 | `AudioState`, `ListAudioEndpoints`, `UserSettings` | read-only state helpers |
-| `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
+| `SetMasterVolume(ctx, volume)` → `AudioState` | set the device master position (applied before the reply, persisted write-behind within about a second) (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
 | `Call`, `CallJSON`, `Stream`, `CallToRun`, `CallJSONToRun`, `StreamToRun`, `OpenStream`, `OpenBidi` | routed calls, run-bound routed calls and framework streams |
 | `RegisterDescriptors(set)` | enable the JSON path for your own messages |

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -286,6 +287,7 @@ func (d *Daemon) outputLoop() {
 	timer := time.NewTimer(minGap)
 	defer timer.Stop()
 	var lastStep time.Time
+	var seen brightnessSettings
 	for {
 		fired := false
 		select {
@@ -294,9 +296,19 @@ func (d *Daemon) outputLoop() {
 		case <-timer.C:
 			fired = true
 		case <-wake:
-		case _, ok := <-settingsCh:
+		case snap, ok := <-settingsCh:
 			if !ok {
 				settingsCh = nil
+				continue
+			}
+			// Every committed volume step publishes a snapshot too. Only the
+			// brightness fields affect output (routing changes wake through
+			// the router), so other snapshots leave the timer running. The
+			// store keeps the newest snapshot when its queue is full, so a
+			// brightness change is never hidden behind a volume burst; the
+			// step still re-reads the current values through View.
+			if !seen.changed(snap.Values) {
+				continue
 			}
 		}
 		if !fired && !timer.Stop() {
@@ -325,6 +337,25 @@ func (d *Daemon) outputLoop() {
 		d.output.steps.Add(1)
 		timer.Reset(d.outputDelay(st, plan, now))
 	}
+}
+
+// brightnessSettings remembers the settings fields the writer renders with,
+// so snapshots that change anything else (a volume step, a provider choice)
+// do not wake it.
+type brightnessSettings struct {
+	valid  bool
+	levels map[string]float64
+	modes  map[string]string
+}
+
+// changed reports whether v differs in a field the writer reads and records
+// it. The snapshot's maps are the watcher's own copies, safe to keep.
+func (b *brightnessSettings) changed(v settings.UserSettings) bool {
+	if b.valid && maps.Equal(b.levels, v.DisplayBrightness) && maps.Equal(b.modes, v.BrightnessMode) {
+		return false
+	}
+	b.valid, b.levels, b.modes = true, v.DisplayBrightness, v.BrightnessMode
+	return true
 }
 
 // outputDelay turns a step's plan into the time until the next step: the

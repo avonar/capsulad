@@ -29,14 +29,24 @@ the advertised format as authoritative; the simulator and the device can differ.
   `OpenMicWithFormat`; the stream delivers chunks sized for **20 ms** of the actual format
   (320 frames, 640 bytes, at 16 kHz mono S16LE). Read `started.actual_format` rather than
   assuming the preference was granted.
-- Playback accepts `PCM_S16LE` or `PCM_F32LE` at any rate and channel count and resamples to the
-  48 kHz stereo mixer. `PlaybackStarted.actual_format` reports the **output** format.
+- Playback accepts `PCM_S16LE` or `PCM_F32LE` at up to 384 kHz and up to 8 channels and
+  resamples to the 48 kHz stereo mixer (only the first two channels are mixed; mono is duplicated).
+  A higher rate or channel count fails the open with `FAILED_PRECONDITION`. Input at 48 kHz is
+  mixed sample for sample. Other rates pass through a 16-tap polyphase windowed-sinc filter (wider
+  when downsampling): at 44.1 kHz the response is within 0.15 dB up to 15 kHz, falls to about
+  −2 dB at 18 kHz and −6.5 dB at 20 kHz, and images stay below −78 dBc for tones up to 18 kHz;
+  content above the output band is rejected rather than aliased. The output timeline is exact
+  (`frames × 48000 / rate`) and does not depend on how the audio was chunked.
+- A band-limited resampler reconstructs intersample peaks: full-scale non-48 kHz input with sharp
+  edges (square waves, clipped masters) can exceed full scale by about 2 dB, and the per-app clamp
+  then clips it. Leave a few dB of headroom in non-48 kHz content. `PlaybackStarted.actual_format` reports the **output** format.
 - Playback input is bounded at the mixer input. `PCM_F32LE` samples outside `[-1, 1]` are
   **silently clamped** (not rejected, so benign overshoot still plays), and `NaN`/`±Inf` samples
   are treated as silence. An amplitude above full scale cannot raise the output past the master
   volume; scale inside `[-1, 1]` if you want a predictable level.
 - PCM is raw little-endian bytes. Do not send base64 or JSON audio.
-- One playback chunk must not exceed 1 MiB.
+- One playback chunk must not exceed 1 MiB. A chunk may be longer than the playback queue; it is
+  accepted piecewise as the mixer consumes it (see [backpressure](#drain-on-success-discard-on-cancel)).
 
 ## Microphone capture
 
@@ -195,13 +205,13 @@ release) so overlapping apps or a framework cue stay below full scale instead of
 | Request | Fields | Rules |
 |---|---|---|
 | `OpenPlayback` | `endpoint_id`, `format`, `target_latency_ms`, `conversation_id` | `endpoint_id` is `audio.output.speaker` or empty. A zero or incomplete `format` selects the backend playback format. `target_latency_ms` is accepted but currently ignored. |
-| `AudioChunk` | `pcm` | Raw PCM in the opened format. At most 1 MiB per frame. |
-| `PlaybackCommand` | `PLAYBACK_FLUSH`, `PLAYBACK_PAUSE`, `PLAYBACK_RESUME` | Flush discards queued audio and resets the resampler; pause stops consuming, resume continues. |
+| `AudioChunk` | `pcm` | Raw PCM in the opened format, whole frames. At most 1 MiB per message; a trailing partial frame is dropped. |
+| `PlaybackCommand` | `PLAYBACK_FLUSH`, `PLAYBACK_PAUSE`, `PLAYBACK_RESUME` | Flush discards the audio queued in the daemon before the command and resets the resampler; pause stops consuming, resume continues. |
 
 | Event | Fields | Meaning |
 |---|---|---|
 | `PlaybackStarted` | `stream_id`, `actual_format` | Sent once, before any progress. |
-| `PlaybackProgress` | `frames_played`, `frames_queued` | About every 250 ms. `frames_played` counts **mixed output frames the mixer consumed for this stream**, silence included: it advances on every mixer tick for any open, unpaused playback, so it is not evidence that the producer is still feeding the stream. `frames_queued` is this stream's own backlog in frames. |
+| `PlaybackProgress` | `frames_played`, `frames_queued` | About every 250 ms. `frames_played` counts **mixed output frames the mixer consumed for this stream**, silence included: it advances on every mixer tick for any open, unpaused playback, so it is not evidence that the producer is still feeding the stream. `frames_queued` is this stream's own daemon-side backlog in input frames, at most the queue bound below. |
 | `AudioNotice` | `code`, `detail` | `STREAM_CLOSED` when the stream finishes; `DAEMON_SHUTDOWN` on shutdown; `APP_EXITED` when the owning run is gone. There is no playback underrun notice: a starved live stream keeps contributing mixed silence instead of ending, so an app that must notice a dead producer has to use its own signal (queue depth plus producer liveness) rather than `frames_played`. |
 
 ### Drain on success, discard on cancel
@@ -218,9 +228,20 @@ release) so overlapping apps or a framework cue stay below full scale instead of
   pause/abort when you need an immediate audible stop, because the chunk already handed to the
   mixer may still play.
 
-Backpressure is real: `Write` blocks when the 32-chunk playback queue is full. A stalled client
-blocks its own writer, not the mixer. Chunks larger than 1 MiB are rejected
-(`RESOURCE_EXHAUSTED`).
+Backpressure is real and bounded by **audio duration**, not by message count. Each playback
+stream queues at most **750 ms** of audio in its input format (capped at **1 MiB** of PCM, which
+binds only for high-rate or many-channel float input, such as stereo `PCM_F32LE` above about
+175 kHz); one app's four streams therefore hold at most
+4 MiB in the daemon. When the queue is full the daemon stops reading the stream until the mixer
+consumes audio, so a stalled or paused client blocks its own writer, not the mixer. A message longer
+than the free space is accepted in whole-frame pieces as space frees, never rejected or partly
+dropped. Messages larger than 1 MiB are rejected (`RESOURCE_EXHAUSTED`).
+
+The daemon queue is one of three buffers: the gRPC stream window and the SDK's outbound queue sit
+in front of it. A native SDK `Write` does not block; it fails with `BUSY` once all three are
+full. Pace writes to real time (a few hundred milliseconds ahead is plenty) instead of bursting a
+whole file, or retry `BUSY` after a short wait. Because the daemon queue is short, a FLUSH reaches
+only the audio already in the daemon queue; audio still in transit behind the command is played.
 
 ### Complete Go example
 
@@ -331,6 +352,7 @@ The gain stages, in order:
 | Playback chunk size | 1 MiB maximum. |
 | Playback sample amplitude | Clamped to full scale at the mixer input; out-of-range `PCM_F32LE` is not an error. |
 | Concurrent playback streams per app | 4; the fifth open fails with `RESOURCE_EXHAUSTED`. |
-| Playback queue | 32 chunks with backpressure; a paused writer blocks. |
+| Playback queue | 750 ms of audio per stream (at most 1 MiB) with backpressure; a paused or stalled writer blocks. |
+| Playback input format | `PCM_S16LE`/`PCM_F32LE`, at most 384 kHz and 8 channels. |
 | Latency hint | `target_latency_ms` is accepted and ignored. |
 | Recording to disk | No framework recording service and no writable app data directory in the sandbox contract. Keep only bounded in-memory state, or persist small values as app settings. |

@@ -113,8 +113,9 @@ the app bus — routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app p
 A software mixer makes master volume a ceiling on each app's contribution: the persisted 0–1
 volume is a control position mapped once to an exponential 60 dB taper (linear in dB, so 5% is
 about −57 dBFS) rather than used as a linear amplitude. Hot float input is clamped, one app may
-hold four concurrent streams, and a soft limiter (0.95 threshold, 5 ms attack, 150 ms release)
-holds the bus below full scale. The mixer fans out playback, ducks during a conversation, bounds
+hold four concurrent streams, each playback queue is bounded to 750 ms of audio with writer
+backpressure, non-48 kHz input is resampled by a 16-tap polyphase windowed-sinc filter, and a
+soft limiter (0.95 threshold, 5 ms attack, 150 ms release) holds the bus below full scale. The mixer fans out playback, ducks during a conversation, bounds
 capture queues and gates microphone capture on a visible, audible indication. The PulseAudio sink
 is pinned at unity so the mixer's tapered master is the only gain stage.
 
@@ -208,6 +209,7 @@ brightness and an audible cue the mixer consumed and drained.
 
 On the RK3308 stock kernel the sandbox is mount-only: a mount namespace with a distinct UID, no
 user or network namespace, and no seccomp. Native apps are trusted code; provenance verification
-is evidence, not runtime isolation. Apps share the device network stack, so there is no
-per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
+is evidence, not runtime isolation, and the Sigstore verifier is only in a daemon built with
+`PROVENANCE=1` (the default build reports declared evidence as unverified). Apps share the
+device network stack, so there is no per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
 for the full boundary and [VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.

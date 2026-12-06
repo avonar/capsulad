@@ -111,9 +111,18 @@ activation carries what a turn needs).
 |---|---|---|
 | `GetSettings` | unary `SettingsSnapshot` | Current values and revision. |
 | `UpdateSettings` | unary `SettingsSnapshot` | Compare-and-swap partial update. |
-| `WatchSettings` | server stream `SettingsSnapshot` | Snapshot first, then each change. |
+| `WatchSettings` | server stream `SettingsSnapshot` | Snapshot first, then changes. Every snapshot is a whole state; a slow reader may skip intermediate revisions but always converges on the newest. |
 
 `SettingsSnapshot` = `{revision: uint64, values: UserSettings}`.
+
+A successful update is the accepted state: every reader, `WatchSettings` and the live device
+follow it at once. An update that changes anything other than `master_volume` is written to flash
+before it returns and fails without effect if the write fails. An update whose only effect is
+`master_volume` (and `AudioService.SetMasterVolume`, the keys, Bluetooth and assistant volume
+controls) is applied immediately and written behind, coalesced to at most one write per second and
+always written within about a second of the last change and on orderly shutdown; a power cut can
+lose only the volume set in that last second. Every accepted commit advances the revision, even
+one that sets the current value.
 
 `UserSettings`:
 
@@ -205,7 +214,7 @@ has_valid_frame}` or `visibility{visible, reason}`.
 | `Capture` | request then server stream `CaptureAudioEvent` | app identity, indication required | Microphone PCM. |
 | `Playback` | bidi `PlaybackRequest` → `PlaybackEvent` | app identity | Speaker PCM. |
 | `GetAudioState` | unary `AudioState` | any local caller | Mixer and mute state. |
-| `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Persisted device volume position; the mixer applies the tapered gain. |
+| `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Device volume position, applied before the reply and persisted write-behind (see `SettingsService`); the mixer applies the tapered gain. |
 | `SetMicrophoneMuted` | unary `AudioState` | administrator | Persisted mute. |
 
 `AudioEndpointInfo` = `{endpoint_id, direction, supported_formats[], processing_tap}`.
@@ -317,6 +326,13 @@ client that only waits for the stream result does not hang:
 `{partition, index, sample_id, cause, detail}`, where `partition` is `word`, `room`, `speech` or
 `false_activation` and `index` is the 1-based position in the submitted selection for that
 partition (`sample_id` is empty; the trainer reports positions).
+
+The fit runs in a short-lived child process of the daemon; the stages, fractions, events and
+failure shapes are unchanged. A child that crashes or is killed by the system (for example out of
+memory), or returns output the daemon cannot verify, ends the run as an `internal` failure whose
+`detail` names what happened (`INTERNAL`); nothing is installed and the daemon keeps running. Besides
+the caller's own deadline, the daemon ends a run after 45 minutes with `DEADLINE_EXCEEDED`, and a
+daemon shutdown ends it with `CANCELLED`.
 
 Error codes: `INVALID_ARGUMENT` for an unusable or insufficient selection, `FAILED_PRECONDITION`
 for gate, policy, corpus or configuration refusals, `INTERNAL` for a trainer or artifact fault,
@@ -432,7 +448,10 @@ declared interfaces, and a Web UI provider needs `APP_READY`.
 verified_repository_id, verified_workflow, verified_commit_sha, verified_at_unix_ms,
 trusted_root_current}`. Status values are `PROVENANCE_NOT_PROVIDED`,
 `PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`, `PROVENANCE_UNVERIFIED` and
-`PROVENANCE_UNSUPPORTED_RUNTIME`.
+`PROVENANCE_UNSUPPORTED_RUNTIME`; a daemon built without the Sigstore verifier (the default)
+reports declared evidence as `PROVENANCE_UNVERIFIED` (see
+[security.md](security.md#provenance-and-trust)). `GetBinaryProvenance` returns `NOT_FOUND` for
+an unknown app and `ABORTED` when package replacements keep overlapping the check; retry.
 
 ## ApplicationConfigurationService
 

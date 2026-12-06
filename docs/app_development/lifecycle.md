@@ -340,6 +340,10 @@ An app can read **its own** records through `DiagnosticsService.WatchLogs` (pass
 administrator-only. Administrators read the same stream with
 `capsulad-cli logs -app ID -n N`.
 
+App records are kept only in the daemon's in-memory ring (6000 records, shared with framework
+records) and are lost when the daemon restarts. The daemon's on-disk log holds `ERROR` records
+only, and `stdout`/`stderr` lines are `info`, so app output never reaches the device's flash.
+
 ## Assistant and provider lifecycle rules
 
 - A provider is selected by app ID in device settings, never by a port or a stable output

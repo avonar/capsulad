@@ -31,8 +31,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -317,9 +315,7 @@ func (s *Store) SetPassword(password string) error {
 	const t, memory, threads, keyLen = 3, 32 * 1024, 2, 32
 	// One KDF at a time: each call allocates 32 MiB, and two concurrent logins
 	// on this 240 MiB board can push the daemon into the OOM killer.
-	kdfMu.Lock()
-	hash := argon2.IDKey([]byte(password), salt, t, memory, threads, keyLen)
-	kdfMu.Unlock()
+	hash := deriveKey(password, salt, t, memory, threads, keyLen)
 	rec := &passwordRecord{
 		Salt: base64.StdEncoding.EncodeToString(salt),
 		Hash: base64.StdEncoding.EncodeToString(hash),
@@ -358,15 +354,9 @@ func verifyRecord(rec *passwordRecord, password string) bool {
 	if err != nil {
 		return false
 	}
-	kdfMu.Lock()
-	got := argon2.IDKey([]byte(password), salt, rec.Time, rec.Memory, rec.Threads, rec.KeyLen)
-	kdfMu.Unlock()
+	got := deriveKey(password, salt, rec.Time, rec.Memory, rec.Threads, rec.KeyLen)
 	return subtle.ConstantTimeCompare(want, got) == 1
 }
-
-// kdfMu serializes password hashing, whose working memory is device-scale
-// significant.
-var kdfMu sync.Mutex
 
 // --- API keys --------------------------------------------------------------
 

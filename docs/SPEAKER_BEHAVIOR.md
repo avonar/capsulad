@@ -281,6 +281,13 @@ feedback.
   music/quiet-speech limitation, not an accuracy benchmark. Loud music or lyrics can open or satisfy
   a turn, quiet speech can be missed, and there is no automatic music cancellation, AEC or speaker
   identification.
+- **Volume persistence.** A volume change from any source (keys, Fat ring, Bluetooth, AirPlay,
+  assistant, Web UI) takes effect as soon as the settings store accepts it and never waits for
+  flash. The level is written behind: a ramp reaches `settings.json` at most once per second, the
+  last level within about a second of the last change, and pending changes are written on orderly
+  shutdown. A level equal to the stored one writes nothing. A power cut can lose only the volume
+  set in that last second; every other setting is written before it is accepted. A failed write
+  keeps the level applied, logs one warning per failure streak and is retried every 5 s.
 - **Audio cues.** A volume step plays the embedded volume cue at the new level; the microphone key
   plays distinct mute and unmute cues; a Bluetooth source that connects while the speaker accepts
   inbound links (speaker mode) plays the embedded connection cue (`question.wav`) once. The startup
@@ -865,13 +872,14 @@ Animated trace on the Rockchip service:
 
 ```sh
 CAPSULAD_OUTPUT_TRACE=1 /etc/init.d/S99btctl.sh restart
-tail -f /data/capsdemo/capsulad.log
+capsulad-cli -data-dir /data/capsdemo logs -n 100000 -timeout 10m
 /etc/init.d/S99btctl.sh restart   # end high-rate tracing
 ```
 
 A direct daemon launch uses `-output-trace`. Animation samples are limited to four successful writes
-per second per resource; ownership/brightness transitions are recorded separately. The active
-daemon log is capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total.
+per second per resource; ownership/brightness transitions are recorded separately. Trace records
+stay in the daemon's in-memory log, which `capsulad-cli logs` follows; the on-disk
+`capsulad.log` keeps only `ERROR` records.
 Traces contain output/control metadata, not microphone PCM.
 
 A released ring with no baseline must be followed by a successful all-zero ring write. A countdown
