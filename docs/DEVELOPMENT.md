@@ -808,7 +808,7 @@ Operating consequences:
 /data/capsulad/assets/
 /data/capsulad/run/hal.sock
 /data/capsulad/security/
-/data/capsulad/capsulad.log       active daemon log (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
+/data/capsulad/capsulad.log       ERROR records only (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
 /etc/init.d/S99capsulad.sh
 /etc/init.d/S99sysmon.sh          pre-listed dispatcher
 ```
@@ -846,7 +846,14 @@ simulator accepts no injected input.
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
 `-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
-`-wakeword-trace`, `-watchdog`.
+`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`.
+
+The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
+6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or
+`-log-file`), so routine records do not wear the flash. `-log-errors-to-disk=false` opens no log
+file or archive at all. Read the full log from the running daemon with
+`capsulad-cli -data-dir DIR logs [-app ID] [-n N] [-timeout D]` (the `DiagnosticsService.WatchLogs`
+stream, which the Web UI log view also uses); it does not survive a daemon restart.
 
 `-single-app <app-id>` is a launch policy for a dedicated speaker deployment: the daemon
 starts that application at boot — even when its manifest does not set `start_on_boot` or
