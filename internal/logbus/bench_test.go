@@ -23,3 +23,18 @@ func BenchmarkLogRingFull(b *testing.B) {
 		bus.Infof("bench", "", "record %d", i)
 	}
 }
+
+// BenchmarkLogRepeatSuppressed measures an identical record collapsed into
+// the repeat counter: the cost a broken hot loop pays per iteration.
+func BenchmarkLogRepeatSuppressed(b *testing.B) {
+	bus, err := Open(Options{Clock: ids.NewClock(), MaxEntries: 6000})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer bus.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		bus.Warnf("audio", "", "hardware playback write failed: %s", "device gone")
+	}
+}

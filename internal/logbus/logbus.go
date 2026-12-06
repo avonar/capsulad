@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"capsulad/internal/ids"
 )
@@ -63,6 +64,10 @@ type Entry struct {
 type subscriber struct {
 	appID string
 	ch    chan Entry
+	// dropped counts records this subscriber missed because its channel was
+	// full. The next successful send is preceded by a notice carrying the
+	// count, so a slow reader can see that its view has a gap.
+	dropped uint64
 }
 
 const (
@@ -120,13 +125,23 @@ const (
 	// reach the file. An orderly close normally drains in microseconds; a
 	// blocked disk must not hang daemon shutdown forever.
 	closeDrainTimeout = 5 * time.Second
+
+	// RepeatWindow is how long identical consecutive records are collapsed
+	// into one "last message repeated N times" summary. A broken hot loop that
+	// logs the same line every tick leaves its first record and one summary
+	// per window instead of evicting the ring.
+	RepeatWindow = 10 * time.Second
+
+	// repeatSummaryMessageMax bounds the copy of the repeated message carried
+	// by a summary, so it stays readable after the original record has been
+	// evicted from the ring or rotated out of the file.
+	repeatSummaryMessageMax = 160
 )
 
 // Bus is the daemon's log ring, subscriber fan-out and optional file mirror.
-// mu protects the ring and subscribers only; file I/O happens on a separate
-// writer goroutine fed by a bounded queue in record order, so a slow flash
-// write never stalls a logger.
-
+// mu protects the ring, subscribers and repeat state only; file I/O happens on
+// a separate writer goroutine fed by a bounded queue in record order, so a
+// slow flash write never stalls a logger.
 type Bus struct {
 	mu sync.Mutex
 	// ring is filled by append up to max entries and then used as a circular
@@ -141,6 +156,22 @@ type Bus struct {
 	outMin Level
 	closed bool
 	file   *fileWriter
+	rep    repeatState
+	// afterFunc arms the repeat-window flush; tests replace it to drive the
+	// window with a controlled clock instead of real time.
+	afterFunc func(time.Duration, func()) *time.Timer
+}
+
+// repeatState tracks the last record shown and how many identical records
+// have been collapsed since its current window opened. Protected by Bus.mu.
+type repeatState struct {
+	valid    bool
+	last     Entry
+	level    Level
+	count    int
+	windowNS uint64
+	timer    *time.Timer
+	armed    bool
 }
 
 // fileWriter owns the log file. Records reach it through queue in the order
@@ -178,7 +209,7 @@ func Open(opts Options) (*Bus, error) {
 	if archiveMax <= 0 {
 		archiveMax = DefaultArchiveMaxBytes
 	}
-	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel}
+	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel, afterFunc: time.AfterFunc}
 	if opts.Path == "" {
 		return b, nil
 	}
@@ -513,14 +544,20 @@ func (l *logFile) Close() error {
 	return l.f.Close()
 }
 
-// Close ends every subscription and drains the records queued for the file
-// before closing it. Records logged after Close stay in the ring only.
+// Close flushes a pending repeat summary, ends every subscription and drains
+// the records queued for the file before closing it. Records logged after
+// Close stay in the ring only.
 func (b *Bus) Close() error {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return nil
 	}
+	b.flushRepeatLocked(b.clock.NowNS(), time.Now())
+	if b.rep.timer != nil {
+		b.rep.timer.Stop()
+	}
+	b.rep.armed = false
 	b.closed = true
 	for id, sub := range b.subs {
 		close(sub.ch)
@@ -554,6 +591,9 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.suppressRepeatLocked(e, level) {
+		return
+	}
 	b.emitLocked(e, level)
 }
 
@@ -566,6 +606,111 @@ func (b *Bus) emitLocked(e Entry, level Level) {
 		b.file.enqueue(e)
 	}
 	b.publishLocked(e)
+}
+
+// suppressRepeatLocked collapses a record identical to the last one shown —
+// same component, app, severity and message — that arrives within
+// RepeatWindow of the window start. A different record, an identical one
+// after the window, or Close first emits the pending "last message repeated N
+// times" summary. The common path is one string comparison and no
+// allocation.
+func (b *Bus) suppressRepeatLocked(e Entry, level Level) bool {
+	r := &b.rep
+	same := r.valid && r.last.Message == e.Message && r.last.Component == e.Component &&
+		r.last.AppID == e.AppID && r.level == level
+	if same && !b.closed {
+		elapsed := e.TimeNS - r.windowNS
+		if e.TimeNS < r.windowNS {
+			elapsed = 0
+		}
+		switch {
+		case elapsed < uint64(RepeatWindow):
+			r.count++
+		case r.count > 0:
+			// The flood outlived its window before the timer ran: report the
+			// window and keep collapsing into the next one.
+			b.flushRepeatLocked(e.TimeNS, e.wall)
+			r.count = 1
+			elapsed = 0
+		default:
+			// The same record after a quiet window is shown again.
+			same = false
+		}
+		if same {
+			if !r.armed {
+				b.armRepeatLocked(uint64(RepeatWindow) - elapsed)
+			}
+			return true
+		}
+	}
+	b.flushRepeatLocked(e.TimeNS, e.wall)
+	r.valid = true
+	r.last = Entry{Component: e.Component, AppID: e.AppID, Severity: e.Severity, Message: e.Message}
+	r.level = level
+	r.count = 0
+	r.windowNS = e.TimeNS
+	return false
+}
+
+// flushRepeatLocked emits the summary for collapsed repeats, if any, and
+// starts a new window at nowNS that still matches the same record, so a
+// continuing flood leaves one summary per window.
+func (b *Bus) flushRepeatLocked(nowNS uint64, wall time.Time) {
+	r := &b.rep
+	if r.count == 0 {
+		return
+	}
+	msg := r.last.Message
+	if len(msg) > repeatSummaryMessageMax {
+		msg = truncateUTF8(msg, repeatSummaryMessageMax) + "…"
+	}
+	times := "times"
+	if r.count == 1 {
+		times = "time"
+	}
+	summary := Entry{
+		TimeNS:    nowNS,
+		Component: r.last.Component,
+		AppID:     r.last.AppID,
+		Severity:  r.last.Severity,
+		Message:   fmt.Sprintf("last message repeated %d %s: %s", r.count, times, msg),
+		wall:      wall,
+	}
+	r.count = 0
+	r.windowNS = nowNS
+	b.emitLocked(summary, r.level)
+}
+
+func (b *Bus) armRepeatLocked(after uint64) {
+	b.rep.armed = true
+	b.rep.timer = b.afterFunc(time.Duration(after), b.repeatWindowElapsed)
+}
+
+// repeatWindowElapsed is the window timer: it emits the pending summary once
+// the window has passed on the bus clock and re-arms otherwise.
+func (b *Bus) repeatWindowElapsed() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rep.armed = false
+	if b.closed || b.rep.count == 0 {
+		return
+	}
+	now := b.clock.NowNS()
+	if elapsed := now - b.rep.windowNS; now >= b.rep.windowNS && elapsed < uint64(RepeatWindow) {
+		b.armRepeatLocked(uint64(RepeatWindow) - elapsed)
+		return
+	}
+	b.flushRepeatLocked(now, time.Now())
+}
+
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // appendLocked stores e in the ring. Once the ring is full it overwrites the
@@ -587,10 +732,29 @@ func (b *Bus) publishLocked(e Entry) {
 		if sub.appID != "" && e.AppID != sub.appID && e.AppID != "" {
 			continue
 		}
+		if sub.dropped > 0 {
+			notice := Entry{
+				TimeNS:    e.TimeNS,
+				Component: "logbus",
+				AppID:     sub.appID,
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("%d log records were dropped because this reader fell behind", sub.dropped),
+				wall:      e.wall,
+			}
+			select {
+			case sub.ch <- notice:
+				sub.dropped = 0
+			default:
+				sub.dropped++
+				continue
+			}
+		}
 		select {
 		case sub.ch <- e:
 		default:
-			// Slow log consumers are dropped rather than blocking the daemon.
+			// Slow log consumers lose records rather than blocking the daemon;
+			// the loss is reported to them on their next successful send.
+			sub.dropped++
 		}
 	}
 }
