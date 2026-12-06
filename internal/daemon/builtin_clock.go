@@ -301,6 +301,11 @@ func (c *builtinClock) start() error {
 	}
 	c.mu.Unlock()
 	if openErr != nil {
+		if c.d.systemRunEnding(ctx) {
+			// Shutdown or a stop cancelled the open; not a failure.
+			c.d.logs.Debugf(clockAppID, "", "open baseline presentation ended by stop: %v", openErr)
+			return openErr
+		}
 		c.d.logs.Errorf(clockAppID, "", "open baseline presentation: %v", openErr)
 		return openErr
 	}
@@ -315,13 +320,21 @@ func (c *builtinClock) start() error {
 // failRun recovers an internal stream failure by failing this run; the daemon
 // schedules a bounded restart. Recovery is claimed at most once per run
 // generation: a callback from an earlier start or a normal stop is ignored, so
-// a stale stream can never fail a newer run.
+// a stale stream can never fail a newer run. A stream that ended because its
+// run was asked to stop (its generation context is cancelled, for example by
+// daemon shutdown) is not a failure: the supervisor stops that run normally.
 func (c *builtinClock) failRun(gen uint64, err error) {
 	c.failureMu.Lock()
 	c.mu.Lock()
 	if c.runGen != gen || !c.running || c.failedGen == gen {
 		c.mu.Unlock()
 		c.failureMu.Unlock()
+		return
+	}
+	if c.d.systemRunEnding(c.ctx) {
+		c.mu.Unlock()
+		c.failureMu.Unlock()
+		c.d.logs.Debugf(clockAppID, "", "internal stream ended while the run is stopping: %v", err)
 		return
 	}
 	c.failedGen = gen

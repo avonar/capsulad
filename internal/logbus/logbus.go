@@ -22,7 +22,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"capsulad/internal/ids"
 )
@@ -62,6 +64,10 @@ type Entry struct {
 type subscriber struct {
 	appID string
 	ch    chan Entry
+	// dropped counts records this subscriber missed because its channel was
+	// full. The next successful send is preceded by a notice carrying the
+	// count, so a slow reader can see that its view has a gap.
+	dropped uint64
 }
 
 const (
@@ -101,17 +107,84 @@ type Options struct {
 	// ArchiveMaxBytes bounds all archives together; zero means
 	// DefaultArchiveMaxBytes.
 	ArchiveMaxBytes int64
+
+	// fileQueue bounds the records waiting for the file writer; zero means
+	// defaultFileQueue. Tests that mirror thousands of records in a tight loop
+	// raise it so a rotation test does not depend on writer scheduling.
+	fileQueue int
 }
 
+const (
+	// defaultFileQueue bounds the records waiting for the file writer. The
+	// daemon mirrors only errors, so this is an error storm's worth of
+	// records; beyond it records are counted and reported in the file instead
+	// of blocking the loggers on a slow or stuck flash write.
+	defaultFileQueue = 256
+
+	// closeDrainTimeout bounds how long Close waits for queued records to
+	// reach the file. An orderly close normally drains in microseconds; a
+	// blocked disk must not hang daemon shutdown forever.
+	closeDrainTimeout = 5 * time.Second
+
+	// RepeatWindow is how long identical consecutive records are collapsed
+	// into one "last message repeated N times" summary. A broken hot loop that
+	// logs the same line every tick leaves its first record and one summary
+	// per window instead of evicting the ring.
+	RepeatWindow = 10 * time.Second
+
+	// repeatSummaryMessageMax bounds the copy of the repeated message carried
+	// by a summary, so it stays readable after the original record has been
+	// evicted from the ring or rotated out of the file.
+	repeatSummaryMessageMax = 160
+)
+
+// Bus is the daemon's log ring, subscriber fan-out and optional file mirror.
+// mu protects the ring, subscribers and repeat state only; file I/O happens on
+// a separate writer goroutine fed by a bounded queue in record order, so a
+// slow flash write never stalls a logger.
 type Bus struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// ring is filled by append up to max entries and then used as a circular
+	// buffer: head is the index of the oldest entry and the next slot
+	// overwritten. Overwriting releases the evicted record's strings.
 	ring   []Entry
+	head   int
 	max    int
 	subs   map[int]*subscriber
 	nextID int
 	clock  *ids.Clock
-	out    *logFile
 	outMin Level
+	closed bool
+	file   *fileWriter
+	rep    repeatState
+	// afterFunc arms the repeat-window flush; tests replace it to drive the
+	// window with a controlled clock instead of real time.
+	afterFunc func(time.Duration, func()) *time.Timer
+}
+
+// repeatState tracks the last record shown and how many identical records
+// have been collapsed since its current window opened. Protected by Bus.mu.
+type repeatState struct {
+	valid    bool
+	last     Entry
+	level    Level
+	count    int
+	windowNS uint64
+	timer    *time.Timer
+	armed    bool
+}
+
+// fileWriter owns the log file. Records reach it through queue in the order
+// they entered the ring; one goroutine writes them, so rotation and its
+// one-shot failure notice run outside Bus.mu.
+type fileWriter struct {
+	bus     *Bus
+	out     *logFile
+	queue   chan Entry
+	dropped atomic.Uint64
+	done    chan struct{}
+	// beforeWrite is a test seam called before each record is written.
+	beforeWrite func()
 }
 
 // New creates a bus with the default rotation layout. It is shorthand for
@@ -136,7 +209,7 @@ func Open(opts Options) (*Bus, error) {
 	if archiveMax <= 0 {
 		archiveMax = DefaultArchiveMaxBytes
 	}
-	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel}
+	b := &Bus{max: max, subs: map[int]*subscriber{}, clock: opts.Clock, outMin: opts.FileMinLevel, afterFunc: time.AfterFunc}
 	if opts.Path == "" {
 		return b, nil
 	}
@@ -151,7 +224,12 @@ func Open(opts Options) (*Bus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("log file: %w", err)
 	}
-	b.out = f
+	queue := opts.fileQueue
+	if queue <= 0 {
+		queue = defaultFileQueue
+	}
+	b.file = &fileWriter{bus: b, out: f, queue: make(chan Entry, queue), done: make(chan struct{})}
+	go b.file.run()
 	return b, nil
 }
 
@@ -466,17 +544,39 @@ func (l *logFile) Close() error {
 	return l.f.Close()
 }
 
+// Close flushes a pending repeat summary, ends every subscription and drains
+// the records queued for the file before closing it. Records logged after
+// Close stay in the ring only.
 func (b *Bus) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.flushRepeatLocked(b.clock.NowNS(), time.Now())
+	if b.rep.timer != nil {
+		b.rep.timer.Stop()
+	}
+	b.rep.armed = false
+	b.closed = true
 	for id, sub := range b.subs {
 		close(sub.ch)
 		delete(b.subs, id)
 	}
-	if b.out != nil {
-		return b.out.Close()
+	file := b.file
+	b.mu.Unlock()
+	if file == nil {
+		return nil
 	}
-	return nil
+	// No sender remains: every send happens under mu while !closed.
+	close(file.queue)
+	select {
+	case <-file.done:
+	case <-time.After(closeDrainTimeout):
+		// The writer is stuck in a write; it still owns the file.
+		return errors.New("logbus: log file writer did not drain before close")
+	}
+	return file.out.Close()
 }
 
 func (b *Bus) Log(component, appID string, level Level, format string, args ...any) {
@@ -491,37 +591,139 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.appendLocked(e)
-	if b.out != nil && level >= b.outMin {
-		writeEntry(b.out, now, e)
-	}
-	b.publishLocked(e)
-	if b.out == nil {
+	if b.suppressRepeatLocked(e, level) {
 		return
 	}
-	if err := b.out.takeRotateError(); err != nil {
-		// Rotation failures are surfaced once in the ring so the Log RPC and
-		// the file both show why archives stopped; appending continues. The
-		// warning describes the file itself, so it is written there whatever
-		// FileMinLevel is: it is rare and explains an oversized file.
-		w := Entry{
-			TimeNS:    b.clock.NowNS(),
-			Component: "logbus",
-			Severity:  Warn.String(),
-			Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, b.out.path),
-			wall:      now,
-		}
-		b.appendLocked(w)
-		writeEntry(b.out, now, w)
-		b.publishLocked(w)
-	}
+	b.emitLocked(e, level)
 }
 
+// emitLocked stores one record in the ring, queues it for the file when its
+// level is mirrored, and delivers it to subscribers, in that order for every
+// record so the ring, the file and each subscriber agree on ordering.
+func (b *Bus) emitLocked(e Entry, level Level) {
+	b.appendLocked(e)
+	if b.file != nil && !b.closed && level >= b.outMin {
+		b.file.enqueue(e)
+	}
+	b.publishLocked(e)
+}
+
+// suppressRepeatLocked collapses a record identical to the last one shown —
+// same component, app, severity and message — that arrives within
+// RepeatWindow of the window start. A different record, an identical one
+// after the window, or Close first emits the pending "last message repeated N
+// times" summary. The common path is one string comparison and no
+// allocation.
+func (b *Bus) suppressRepeatLocked(e Entry, level Level) bool {
+	r := &b.rep
+	same := r.valid && r.last.Message == e.Message && r.last.Component == e.Component &&
+		r.last.AppID == e.AppID && r.level == level
+	if same && !b.closed {
+		elapsed := e.TimeNS - r.windowNS
+		if e.TimeNS < r.windowNS {
+			elapsed = 0
+		}
+		switch {
+		case elapsed < uint64(RepeatWindow):
+			r.count++
+		case r.count > 0:
+			// The flood outlived its window before the timer ran: report the
+			// window and keep collapsing into the next one.
+			b.flushRepeatLocked(e.TimeNS, e.wall)
+			r.count = 1
+			elapsed = 0
+		default:
+			// The same record after a quiet window is shown again.
+			same = false
+		}
+		if same {
+			if !r.armed {
+				b.armRepeatLocked(uint64(RepeatWindow) - elapsed)
+			}
+			return true
+		}
+	}
+	b.flushRepeatLocked(e.TimeNS, e.wall)
+	r.valid = true
+	r.last = Entry{Component: e.Component, AppID: e.AppID, Severity: e.Severity, Message: e.Message}
+	r.level = level
+	r.count = 0
+	r.windowNS = e.TimeNS
+	return false
+}
+
+// flushRepeatLocked emits the summary for collapsed repeats, if any, and
+// starts a new window at nowNS that still matches the same record, so a
+// continuing flood leaves one summary per window.
+func (b *Bus) flushRepeatLocked(nowNS uint64, wall time.Time) {
+	r := &b.rep
+	if r.count == 0 {
+		return
+	}
+	msg := r.last.Message
+	if len(msg) > repeatSummaryMessageMax {
+		msg = truncateUTF8(msg, repeatSummaryMessageMax) + "…"
+	}
+	times := "times"
+	if r.count == 1 {
+		times = "time"
+	}
+	summary := Entry{
+		TimeNS:    nowNS,
+		Component: r.last.Component,
+		AppID:     r.last.AppID,
+		Severity:  r.last.Severity,
+		Message:   fmt.Sprintf("last message repeated %d %s: %s", r.count, times, msg),
+		wall:      wall,
+	}
+	r.count = 0
+	r.windowNS = nowNS
+	b.emitLocked(summary, r.level)
+}
+
+func (b *Bus) armRepeatLocked(after uint64) {
+	b.rep.armed = true
+	b.rep.timer = b.afterFunc(time.Duration(after), b.repeatWindowElapsed)
+}
+
+// repeatWindowElapsed is the window timer: it emits the pending summary once
+// the window has passed on the bus clock and re-arms otherwise.
+func (b *Bus) repeatWindowElapsed() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rep.armed = false
+	if b.closed || b.rep.count == 0 {
+		return
+	}
+	now := b.clock.NowNS()
+	if elapsed := now - b.rep.windowNS; now >= b.rep.windowNS && elapsed < uint64(RepeatWindow) {
+		b.armRepeatLocked(uint64(RepeatWindow) - elapsed)
+		return
+	}
+	b.flushRepeatLocked(now, time.Now())
+}
+
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// appendLocked stores e in the ring. Once the ring is full it overwrites the
+// oldest slot in O(1); the evicted record's strings become collectable.
 func (b *Bus) appendLocked(e Entry) {
-	b.ring = append(b.ring, e)
-	if len(b.ring) > b.max {
-		copy(b.ring, b.ring[len(b.ring)-b.max:])
-		b.ring = b.ring[:b.max]
+	if len(b.ring) < b.max {
+		b.ring = append(b.ring, e)
+		return
+	}
+	b.ring[b.head] = e
+	b.head++
+	if b.head == len(b.ring) {
+		b.head = 0
 	}
 }
 
@@ -530,10 +732,78 @@ func (b *Bus) publishLocked(e Entry) {
 		if sub.appID != "" && e.AppID != sub.appID && e.AppID != "" {
 			continue
 		}
+		if sub.dropped > 0 {
+			notice := Entry{
+				TimeNS:    e.TimeNS,
+				Component: "logbus",
+				AppID:     sub.appID,
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("%d log records were dropped because this reader fell behind", sub.dropped),
+				wall:      e.wall,
+			}
+			select {
+			case sub.ch <- notice:
+				sub.dropped = 0
+			default:
+				sub.dropped++
+				continue
+			}
+		}
 		select {
 		case sub.ch <- e:
 		default:
-			// Slow log consumers are dropped rather than blocking the daemon.
+			// Slow log consumers lose records rather than blocking the daemon;
+			// the loss is reported to them on their next successful send.
+			sub.dropped++
+		}
+	}
+}
+
+func (w *fileWriter) enqueue(e Entry) {
+	select {
+	case w.queue <- e:
+	default:
+		w.dropped.Add(1)
+	}
+}
+
+// run writes queued records in order. It also reports, in the file, records
+// dropped because the queue was full, and surfaces a rotation failure once in
+// the file and the ring.
+func (w *fileWriter) run() {
+	defer close(w.done)
+	for e := range w.queue {
+		if w.beforeWrite != nil {
+			w.beforeWrite()
+		}
+		writeEntry(w.out, e.wall, e)
+		if n := w.dropped.Swap(0); n > 0 {
+			now := time.Now()
+			writeEntry(w.out, now, Entry{
+				TimeNS:    w.bus.clock.NowNS(),
+				Component: "logbus",
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("%d log records were not written to this file because the writer fell behind", n),
+			})
+		}
+		if err := w.out.takeRotateError(); err != nil {
+			// Rotation failures are surfaced once in the ring so the Log RPC and
+			// the file both show why archives stopped; appending continues. The
+			// warning describes the file itself, so it is written there whatever
+			// FileMinLevel is: it is rare and explains an oversized file.
+			now := time.Now()
+			warn := Entry{
+				TimeNS:    w.bus.clock.NowNS(),
+				Component: "logbus",
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, w.out.path),
+				wall:      now,
+			}
+			writeEntry(w.out, now, warn)
+			w.bus.mu.Lock()
+			w.bus.appendLocked(warn)
+			w.bus.publishLocked(warn)
+			w.bus.mu.Unlock()
 		}
 	}
 }
@@ -556,18 +826,23 @@ func (b *Bus) Errorf(component, appID, format string, args ...any) {
 	b.Log(component, appID, Error, format, args...)
 }
 
-// Snapshot returns the retained entries with the given app filter applied.
-// An empty appID means all entries; framework entries have an empty app ID and
-// are included when filtering by app so diagnostics show surrounding context.
+// Snapshot returns the retained entries, oldest first, with the given app
+// filter applied. An empty appID means all entries; framework entries have an
+// empty app ID and are included when filtering by app so diagnostics show
+// surrounding context.
 func (b *Bus) Snapshot(appID string) []Entry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make([]Entry, 0, len(b.ring))
-	for _, e := range b.ring {
-		if appID == "" || e.AppID == appID || e.AppID == "" {
-			out = append(out, e)
+	keep := func(part []Entry) {
+		for _, e := range part {
+			if appID == "" || e.AppID == appID || e.AppID == "" {
+				out = append(out, e)
+			}
 		}
 	}
+	keep(b.ring[b.head:])
+	keep(b.ring[:b.head])
 	return out
 }
 

@@ -321,6 +321,8 @@ device's sandbox or hardware backends.
 | `capsulad-cli -data-dir $D app list` | Installed apps, versions and runtimes. |
 | `capsulad-cli -data-dir $D app runs <id>` | Run IDs, states (`APP_STARTING`, `APP_READY`, `APP_EXITED`, `APP_FAILED`), PIDs and detail. |
 | `capsulad-cli -data-dir $D logs -app <id> -n 100` | Recent structured records for the app and supervisor. |
+| `output lines suppressed from <app>` in the log | The app exceeded its output budget (burst 200 lines, then 20 lines/s for `stdout` and `stderr` together); the dropped lines are gone. Print less, or print a summary instead of a line per iteration. See [lifecycle](lifecycle.md#what-the-app-sees-as-logs). |
+| `last message repeated N times` in the log | N identical consecutive records were collapsed into this count; nothing else was hidden. |
 | `capsulad-cli -data-dir $D settings app <id>` | Current app settings and revision (masked values redacted). |
 | `capsulad-cli -data-dir $D settings show` | Device settings, including default apps and microphone state. |
 | `capsulad-cli -data-dir $D app provenance <id>` | Computed native-binary provenance status and detail. |
