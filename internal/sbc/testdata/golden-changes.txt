@@ -15,3 +15,18 @@ SBC_GOLDEN_ORIGINAL=1 SBC_GOLDEN_DEBUG=<key prefix>.
    - changed garbage/461: only its shared-decoder record, whose synthesis
      history came from garbage/460's frame.
    All fmt/*, full/*, switch, trunc/* and fixture/* entries are unchanged.
+
+2. Four-subband decoding (frames with 4 subbands were rejected with "only
+   8-subband frames are supported"; they now decode).
+   - changed: every fmt/*-s0-* entry (1280), switch (it contains a
+     4-subband mono frame), trunc/frame/4 and trunc/stream/4 (a 4-subband
+     spec), fixture/chunk120, chunk121 and chunk240 (misaligned packets
+     whose sample bytes read as a 4-subband header), 37 garbage/* and 125
+     garbage-hang/* entries (random or corrupted input containing such a
+     header).
+   - proof of scope: with the 4-subband rejection temporarily restored, the
+     decoder reproduces the previous golden.txt exactly (all 3202 entries),
+     so nothing else changed. All fmt/*-s1-* (8-subband) and full/* entries
+     are unchanged.
+   - the 4-subband output itself is checked against FFmpeg's decoder
+     (reference_test.go, testdata/reference).

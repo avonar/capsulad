@@ -60,16 +60,20 @@ func TestOverBudgetBitpoolFailsPromptly(t *testing.T) {
 // mode and both subband counts.
 func TestBitpoolStructuralLimits(t *testing.T) {
 	r := testRand(5)
-	for mode := 0; mode < 4; mode++ {
-		max := MaxBitpool(mode, 8)
-		for bp, ok := range map[int]bool{0: false, 1: false, 2: true, max: true, max + 1: false} {
-			if bp > 255 {
-				continue
-			}
-			s := frameSpec{rateIdx: 2, blkIdx: 3, mode: mode, alloc: 0, sbIdx: 1, bitpool: bp, sfMax: 15}
-			_, _, _, err := NewDecoder().DecodeFrame(buildFrame(&r, s))
-			if (err == nil) != ok {
-				t.Errorf("mode %d bitpool %d: err = %v, want accepted=%t", mode, bp, err, ok)
+	for sbIdx, subbands := range []int{4, 8} {
+		for mode := 0; mode < 4; mode++ {
+			max := MaxBitpool(mode, subbands)
+			for bp, ok := range map[int]bool{0: false, 1: false, 2: true, max: true, max + 1: false} {
+				if bp > 255 {
+					continue
+				}
+				s := frameSpec{rateIdx: 2, blkIdx: 3, mode: mode, alloc: 0, sbIdx: sbIdx, bitpool: bp, sfMax: 15}
+				promptly(t, s.name(), func() {
+					_, _, _, err := NewDecoder().DecodeFrame(packFrame(&r, s))
+					if (err == nil) != ok {
+						t.Errorf("%d subbands mode %d bitpool %d: err = %v, want accepted=%t", subbands, mode, bp, err, ok)
+					}
+				})
 			}
 		}
 	}

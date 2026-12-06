@@ -367,15 +367,20 @@ force a release of the previous key. The operations used are `0x4b` (Forward), `
 object; `MediaControl1` has no such method, so a source exposing only that interface answers
 "does not support this operation" and the daemon reports it instead of pretending to have sent it.
 
-RTP is depacketized and decoded in-process by `internal/sbc`, a pure-Go 8-subband SBC decoder ported
-from the Apache-2.0 Android reference (`internal/sbc/NOTICE`). It keeps synthesis filter history
+RTP is depacketized and decoded in-process by `internal/sbc`, a pure-Go SBC decoder whose 8-subband
+path is ported from the Apache-2.0 Android reference (`internal/sbc/NOTICE`) and whose 4-subband path
+implements the specification's 40-tap synthesis in the same fixed point (within 4 LSB, RMS ≤ 1.1 LSB
+of FFmpeg's decoder, closer than the 8-subband path's 6 LSB / 1.6 LSB on the same vectors). It keeps synthesis filter history
 across A2DP packets and writes S16LE straight to the mixer — no `sbcdec` process, temp file, chunk
 boundary or warm-up — and matches the system `sbcdec` and the Android reference sample-for-sample on
 the 172-frame fixture (correlation 1.0, RMS 6936). Configuration: 44.1 kHz joint stereo, 16 blocks,
 8 subbands, loudness allocation, bitpool 2..53, negotiated from the remote SEP's four-octet SBC
 capabilities. The local SEP advertises the spec's four-octet media codec capabilities
 (`F3 7F 02 35`: 44.1/48/32/16 kHz with joint stereo and stereo, 16/12/8 blocks, 8/4 subbands,
-loudness and SNR, bitpool 2..53). The maximum is 53 because that is the A2DP-recommended
+loudness and SNR, bitpool 2..53). The decoder handles every SBC configuration, including the mono,
+dual-channel and 4-block modes this capability does not offer although the A2DP specification makes
+them mandatory for a sink; widening the advertisement is a separate, device-verified change. The
+maximum is 53 because that is the A2DP-recommended
 high-quality ceiling for 44.1 kHz joint stereo and every SBC source must support it; a higher
 advertiseable value (some sources offer 250) buys no audible quality for SBC and only spends
 airtime. PA keeps app playback and the microphones. Negotiation reached CONFIGURED/OPEN and

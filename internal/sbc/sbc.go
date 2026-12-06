@@ -4,6 +4,9 @@
 // follow the Apache-2.0 Android SBC decoder (Copyright 2014 The Android Open
 // Source Project, Copyright 2003-2004 Open Interface North America, Inc.);
 // the implementation here is a Go translation for the framework's A2DP sink.
+// The 4-subband synthesis (synthesis4.go) implements the filterbank of the
+// A2DP specification's SBC appendix directly, in the same fixed-point
+// manner, and is checked against FFmpeg's decoder.
 package sbc
 
 import (
@@ -30,7 +33,8 @@ type Decoder struct {
 	rate      int
 	channels  int
 	subbands  int
-	filter    [2][768]int16
+	filter    [2][768]int16 // 8-subband synthesis history
+	v4        [2][400]int32 // 4-subband synthesis history (V, as a sliding window)
 	offset    int
 	started   bool
 	lastError error
@@ -88,6 +92,7 @@ func (d *Decoder) checkBitpool(fi frameInfo) error {
 func (d *Decoder) reset(rate, channels, subbands int) {
 	d.rate, d.channels, d.subbands = rate, channels, subbands
 	d.filter = [2][768]int16{}
+	d.v4 = [2][400]int32{}
 	d.offset = 0
 	d.started = true
 }
@@ -161,14 +166,7 @@ func decodedSize(data []byte) int {
 		if err != nil || n > len(data) {
 			break
 		}
-		d1 := data[1]
-		if d1&1 == 1 { // 8 subbands; 4-subband frames are rejected
-			channels := 1
-			if (d1>>2)&3 != 0 {
-				channels = 2
-			}
-			size += blockValues[int(d1>>4)&3] * 8 * channels * 2
-		}
+		size += pcmSize(data[1])
 		data = data[n:]
 	}
 	return size
@@ -323,6 +321,15 @@ func dequant(raw uint32, scaleFactor, bits int) int32 {
 	return result >> uint(15-scaleFactor)
 }
 
+// offset4 and offset8 are the SBC loudness-allocation offsets per sampling
+// frequency (16, 32, 44.1, 48 kHz) for 4 and 8 subbands (A2DP appendix B).
+var offset4 = [4][4]int8{
+	{-1, 0, 0, 0},
+	{-2, 0, 0, 1},
+	{-2, 0, 0, 1},
+	{-2, 0, 0, 1},
+}
+
 var offset8 = [4][8]int8{
 	{-2, 0, 0, 0, 0, 0, 0, 1},
 	{-3, 0, 0, 0, 0, 0, 1, 2},
@@ -416,7 +423,10 @@ func bitneed(fi frameInfo, sf []int8, ch int, need []uint8) ([]uint8, int) {
 	case 48000:
 		freqIndex = 3
 	}
-	off := offset8[freqIndex]
+	off := offset8[freqIndex][:]
+	if n == 4 {
+		off = offset4[freqIndex][:]
+	}
 	for sb := 0; sb < n; sb++ {
 		v := int(sf[base+sb])
 		if v != 0 {

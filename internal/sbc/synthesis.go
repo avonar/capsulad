@@ -25,9 +25,6 @@ func (d *Decoder) decodeFrame(dst, frame []byte) ([]byte, int, int, error) {
 	if err != nil {
 		return dst, 0, 0, err
 	}
-	if fi.subbands != 8 {
-		return dst, 0, 0, errors.New("sbc: only 8-subband frames are supported")
-	}
 	if fi.frameLen == 0 || len(frame) < fi.frameLen {
 		return dst, 0, 0, errors.New("sbc: short frame")
 	}
@@ -40,26 +37,50 @@ func (d *Decoder) decodeFrame(dst, frame []byte) ([]byte, int, int, error) {
 	n := fi.subbands
 	ch := fi.channels
 	sf := d.sf[:ch*n]
-	pos := 4
-	if fi.mode == 3 {
-		fi.join = frame[pos]
-		pos++
-	}
-	scaleBytes := ch * n / 2
-	if pos+scaleBytes > fi.frameLen {
-		return dst, 0, 0, errors.New("sbc: short scale factors")
-	}
-	for i := 0; i < scaleBytes; i++ {
-		b := frame[pos]
-		pos++
-		sf[2*i] = int8(b >> 4)
-		sf[2*i+1] = int8(b & 0x0f)
+	var br bitReader
+	if n == 8 {
+		// The join field and scale factors are octet-aligned.
+		pos := 4
+		if fi.mode == 3 {
+			fi.join = frame[pos]
+			pos++
+		}
+		scaleBytes := ch * n / 2
+		if pos+scaleBytes > fi.frameLen {
+			return dst, 0, 0, errors.New("sbc: short scale factors")
+		}
+		for i := 0; i < scaleBytes; i++ {
+			b := frame[pos]
+			pos++
+			sf[2*i] = int8(b >> 4)
+			sf[2*i+1] = int8(b & 0x0f)
+		}
+		br = newBitReader(frame[pos:fi.frameLen])
+	} else {
+		// Four subbands: a 4-bit join field puts the scale factors
+		// on nibble boundaries, so read the side information as bits.
+		joinBits := 0
+		if fi.mode == 3 {
+			joinBits = n
+		}
+		if 32+joinBits+4*len(sf) > 8*fi.frameLen {
+			return dst, 0, 0, errors.New("sbc: short scale factors")
+		}
+		br = newBitReader(frame[4:fi.frameLen])
+		if joinBits > 0 {
+			// Subband 0 in bit 7, as for 8 subbands.
+			j, _ := br.read(uint(joinBits))
+			fi.join = byte(j << (8 - joinBits))
+		}
+		for i := range sf {
+			v, _ := br.read(4)
+			sf[i] = int8(v)
+		}
 	}
 	bits, err := d.bitAllocation(fi, sf)
 	if err != nil {
 		return dst, 0, 0, err
 	}
-	br := newBitReader(frame[pos:fi.frameLen])
 	// Every element is written below before the synthesis reads it.
 	sub := d.sub[:fi.blocks*ch*n]
 	if fi.mode == 3 {
@@ -106,6 +127,10 @@ func (d *Decoder) decodeFrame(dst, frame []byte) ([]byte, int, int, error) {
 	size := fi.blocks * n * ch * 2
 	dst = slices.Grow(dst, size)[:start+size]
 	raw := dst[start:]
+	if n == 4 {
+		d.synthesize4(raw, sub, fi.blocks, ch)
+		return dst, fi.rate, ch, nil
+	}
 	var out [8]int16
 	for blk := 0; blk < fi.blocks; blk++ {
 		if d.offset == 0 {
