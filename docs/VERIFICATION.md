@@ -334,6 +334,24 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `active`, so a replaced or suspended transport falls back to `MediaPlayer1.Status`. How the
   stock BlueZ on the device numbers transports across a source's suspend/start (same object or a
   new one) and whether a suspended transport's descriptor ever reports hangup are not observed.
+- Paused Now Playing rows are covered at host level only. `internal/bluetooth` pins the
+  per-connection latch over BlueZ object trees (a phone that connects already paused with a track is
+  not resumable; AVRCP `playing` or an active transport latches it; `paused` and seek states stay
+  resumable, `stopped`/`error`, lost metadata and a disconnect do not; a reconnect starts unlatched;
+  command memory never latches) and that a remembered Play is confirmed by the peer's status. A
+  running simulator daemon with the fake A2DP transport model drives the Web UI's exact
+  `BluetoothMediaService.Command` calls over the socket: playing row, Pause (the phone suspends) →
+  `observed_paused` with title, artist, position and duration kept and the change published on
+  `WatchState`; Play → one AVRCP play sent and the row still paused until the phone acts; the phone
+  resumes on a reconfigured transport → acquired once, decoded audio on the simulator output,
+  `observed_playing`; two round trips leave one stream and no double release; a Play the phone
+  ignores leaves the row paused with no stream; a disconnect while paused removes it. The Web UI
+  package proves the projection against a fake framework: the paused Bluetooth row with Play, the
+  BLUETOOTH_MEDIA_PLAY command, the live flip to playing, no row for an idle connected phone,
+  application rows for playing/buffering/paused-with-Play but not stopped or paused-without-Play,
+  provider order equal to the circle key's priority, and the MCP assistant overview carrying
+  `PLAYBACK_PAUSED`. The SPA's pending-Play rule is a Node unit test; the rendered card, its
+  spinner and the 10 s fallback toast are not observed in a browser.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
@@ -615,6 +633,17 @@ device, acoustic or optical gate.
     `master_volume` equal to the last level, and no output-loop or watchdog-beat stall while it
     writes. Time one synchronous commit (file + directory fsync) on UBIFS/ext4, then `restart`
     through the boot service right after a ramp and confirm the level survived.
+23. **Paused Now Playing card with a real phone.** On the unit with an iPhone (and one Android
+    phone): play → Pause on the Web UI card → the card stays, shows the track as paused with Play
+    and a frozen position, and the phone shows paused; Play on the card → the phone resumes, the
+    daemon logs the new transport being acquired, and the card turns to playing within a second
+    or two (no fallback toast). Pause on the phone itself → the card turns paused; resume on the
+    phone → playing. Disconnect the phone while paused → the card reads "Nothing is playing".
+    Connect a phone that is already paused (not playing since it connected) → no card. With two
+    phones connected, pause one and play the other → the card follows the playing one. Record
+    `busctl introspect org.bluez <player path>` while paused to confirm the phone keeps its
+    `MediaPlayer1` with `Status=paused` and its `Track`; a phone that drops the player on pause
+    shows no paused row, which is the documented limit.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 

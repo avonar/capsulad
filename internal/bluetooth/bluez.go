@@ -68,7 +68,13 @@ type BlueZ struct {
 	devices   []Device
 	media     MediaState
 	connected map[string]string
-	revision  uint64
+	// played is the per-connection playback latch behind
+	// MediaState.Resumable, keyed by upper-case device address. An entry is
+	// set when a refresh observes the source playing (AVRCP status or an
+	// active transport) and removed when the device is no longer connected,
+	// so it is bounded by the connected set.
+	played   map[string]bool
+	revision uint64
 	subs      map[int]chan Event
 	nextID    int
 	closed    bool
@@ -1091,6 +1097,52 @@ func (b *BlueZ) mediaTarget(objs map[dbus.ObjectPath]map[string]map[string]dbus.
 	return mediaTarget{}, false
 }
 
+// settleResumableLocked maintains the per-connection playback latch and derives
+// media.Resumable from it. Evidence that sets the latch is the peer's own: its
+// AVRCP status saying playing, or an active A2DP transport for the device. A
+// command this daemon sent never sets it. A device that is no longer connected
+// loses its entry, so reconnecting starts a new session. The source is
+// resumable only while it still publishes a MediaPlayer1 whose status is
+// neither stopped nor error and still carries track metadata. Callers hold
+// b.mu.
+func (b *BlueZ) settleResumableLocked(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, connected map[string]string, media *MediaState) {
+	live := make(map[string]bool, len(connected))
+	for addr := range connected {
+		live[strings.ToUpper(addr)] = true
+	}
+	for addr := range b.played {
+		if !live[addr] {
+			delete(b.played, addr)
+		}
+	}
+	media.Resumable = false
+	if !media.Present || media.DeviceAddress == "" {
+		return
+	}
+	key := strings.ToUpper(media.DeviceAddress)
+	if !live[key] {
+		return
+	}
+	if media.Playing || transportPlaying(objs, media.DeviceAddress) {
+		if b.played == nil {
+			b.played = make(map[string]bool, len(live))
+		}
+		b.played[key] = true
+	}
+	if !b.played[key] || !media.hasTrack() {
+		return
+	}
+	path, props := findPlayer(objs)
+	if path == "" {
+		return
+	}
+	switch strProp(props, "Status") {
+	case "", "stopped", "error":
+		return
+	}
+	media.Resumable = true
+}
+
 // playingFor resolves playback direction from the strongest evidence available
 // and names it. It is the single resolver both consumers use: mediaTarget for a
 // toggle, and PlaybackDirection for a published playback state, so a consumer
@@ -1115,6 +1167,13 @@ func (b *BlueZ) playingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.V
 		// the opposite. This is the inversion, not a repetition of the cache.
 		return method == "Play", EvidenceMemory
 	}
+	return b.observedPlayingFor(objs, playerProps, device)
+}
+
+// observedPlayingFor is playingFor without command memory: the peer's and the
+// sink's own evidence only. PlaybackDirection uses it to tell whether a Play
+// this daemon remembers has already been acted on.
+func (b *BlueZ) observedPlayingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, playerProps map[string]dbus.Variant, device string) (bool, string) {
 	if b.ownsA2DPTransportFor(objs, device) {
 		return b.audioStreaming(device), EvidenceReceipt
 	}
@@ -1147,9 +1206,14 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 	if err != nil {
 		return Direction{}, err
 	}
+	return b.directionFrom(objs), nil
+}
+
+// directionFrom is PlaybackDirection over one object-tree read.
+func (b *BlueZ) directionFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) Direction {
 	media := mediaFrom(objs)
 	if !media.Present {
-		return Direction{}, nil
+		return Direction{}
 	}
 	// Mirror mediaTarget: a MediaPlayer1 exists for this source on the player
 	// path, so its status is read; the MediaControl1 path has none.
@@ -1158,7 +1222,13 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 		playerProps = objs[path]["org.bluez.MediaPlayer1"]
 	}
 	playing, evidence := b.playingFor(objs, playerProps, media.DeviceAddress)
-	return Direction{Present: true, Playing: playing, Evidence: evidence}, nil
+	direction := Direction{Present: true, Playing: playing, Evidence: evidence}
+	if playing && evidence == EvidenceMemory {
+		// A remembered Play keeps the next toggle a Pause, but whether the
+		// source has started is the peer's evidence, not the memory.
+		direction.Confirmed, _ = b.observedPlayingFor(objs, playerProps, media.DeviceAddress)
+	}
+	return direction
 }
 
 // --- A2DP repair -------------------------------------------------------------
@@ -1346,6 +1416,7 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 		}
 	}
 	b.connected = nextConnected
+	b.settleResumableLocked(objs, nextConnected, &media)
 
 	if prevStatus.Present != status.Present || prevStatus.Powered != status.Powered ||
 		prevStatus.Discoverable != status.Discoverable || prevStatus.Name != status.Name ||
@@ -2186,6 +2257,7 @@ func controlMethod(cmd Command, playing bool) string {
 func mediaChanged(prev, next MediaState) bool {
 	return prev.Present != next.Present ||
 		prev.Playing != next.Playing ||
+		prev.Resumable != next.Resumable ||
 		prev.DeviceAddress != next.DeviceAddress ||
 		prev.DeviceName != next.DeviceName ||
 		prev.Title != next.Title ||
