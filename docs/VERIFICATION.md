@@ -368,6 +368,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   failed write without another event, and keeps the liveness gauge fresh at a quarter of a 400 ms
   stall window with and without a presentation. Timed stock tables report their exact frame
   boundaries. Wakeup rates on a device and physical frame timing under load are not measured.
+- `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
+  sends the current state, each change within 100 ms, nothing while nothing changes (including a
+  recompute of another resource), and converges on the latest revision after a blocked send.
 
 ## Environmental limits and unavailable paths
 

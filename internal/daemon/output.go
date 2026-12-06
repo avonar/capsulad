@@ -25,8 +25,10 @@ func (d *Daemon) applyRouting(resourceID string) {
 	signature := sel.SelectedAppID + "\x00" + sel.SelectedPresentation + "\x00" + sel.SelectedCaptureID
 	d.lastSel[resourceID] = signature
 	d.selMu.Unlock()
-	// Wake the physical writer; it re-reads the router's current state.
+	// Wake the physical writer and any WatchRouting stream for this resource;
+	// both re-read the router's current state.
 	d.output.kick()
+	d.output.routing.notify(resourceID)
 	if prev != signature {
 		d.logs.Infof("routing", sel.SelectedAppID,
 			"%s selected app=%s presentation=%s reason=%s capture=%s",
@@ -176,6 +178,42 @@ type outputSignal struct {
 	wakeSignal
 	// steps counts completed writer steps (diagnostics and tests).
 	steps atomic.Uint64
+	// routing is closed per resource on every routing recompute, so
+	// WatchRouting streams follow changes without polling.
+	routing changeSignal
+}
+
+// changeSignal is a per-key broadcast: wait returns a channel closed by the
+// next notify for that key. Callers take the channel before reading state, so
+// a change between the read and the wait is never missed, and any number of
+// notifications coalesce into one wake-up; nothing is queued, so nothing can
+// be dropped.
+type changeSignal struct {
+	mu sync.Mutex
+	ch map[string]chan struct{}
+}
+
+func (s *changeSignal) wait(key string) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch == nil {
+		s.ch = map[string]chan struct{}{}
+	}
+	ch := s.ch[key]
+	if ch == nil {
+		ch = make(chan struct{})
+		s.ch[key] = ch
+	}
+	return ch
+}
+
+func (s *changeSignal) notify(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch := s.ch[key]; ch != nil {
+		close(ch)
+		delete(s.ch, key)
+	}
 }
 
 // outputPlan is what one writer step learned about when output can next
