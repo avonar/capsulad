@@ -74,6 +74,16 @@ feedback.
   window (`schedule_enabled` with local `HH:MM` bounds) turns the baseline into an explicit blank
   frame outside those hours while volume, mute, alert and application captures keep priority; the
   selected effect returns at the next boundary without reopening the presentation.
+- **Idle work.** Blank and static outputs render on changes to content, ownership or brightness;
+  animated baselines and overlays keep their normal cadence. The output writer still answers the
+  watchdog while idle. The mixer waits when no playback is open; it opens the backend only for PCM
+  and releases it after the last playback, allowing already submitted audio to drain. Capture and
+  wakeword inference keep their existing timing and privacy gates.
+- **Volume save.** The accepted level and its feedback change immediately. Volume-only changes
+  share one disk write per 1.5-second window, and an orderly shutdown saves a pending level.
+  An abrupt power loss before the write can restore the previous saved level.
+- **Build provenance.** App details report **Unverified** for installed apps. The daemon does not
+  run a verifier, and the status does not block installation or launch.
 - **Provider stop and recovery.** A killed, crashed or framework-disconnected selected default
   provider (display, ring or assistant) is restarted immediately; later abnormal exits back off
   1/2/4/8 s and the manifest does not need `restart_on_failure`. Backoff resets only after 30 s of

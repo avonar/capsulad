@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"capsulad/internal/backend"
 )
@@ -19,10 +20,13 @@ import (
 // until the whole buffer is accepted, so a short write is completed instead of
 // silently dropping samples.
 type PipeSink struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	w      io.WriteCloser
-	closed bool
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	w        io.WriteCloser
+	closed   bool
+	aborted  bool
+	waitOnce sync.Once
+	waitErr  error
 }
 
 // NewPipeSink starts cmd with a stdin pipe and returns the sink.
@@ -62,23 +66,45 @@ func (s *PipeSink) WritePCM(p []byte) error {
 	return nil
 }
 
-// Close closes the pipe and reaps the child without holding the lock.
-func (s *PipeSink) Close() error {
+func (s *PipeSink) closeInput() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil
+		return
 	}
 	s.closed = true
-	w, cmd := s.w, s.cmd
-	s.w, s.cmd = nil, nil
+	w := s.w
 	s.mu.Unlock()
 
 	_ = w.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
+}
+
+func (s *PipeSink) wait() error {
+	s.waitOnce.Do(func() { s.waitErr = s.cmd.Wait() })
+	return s.waitErr
+}
+
+// Drain sends EOF so pacat/aplay can finish submitted audio, with a bound
+// for a wedged child. Close can interrupt this wait during daemon shutdown.
+func (s *PipeSink) Drain() error {
+	s.closeInput()
+	timer := time.AfterFunc(time.Second, func() { _ = s.cmd.Process.Kill() })
+	defer timer.Stop()
+	return s.wait()
+}
+
+// Close aborts the pipe and reaps the child, including during a drain.
+func (s *PipeSink) Close() error {
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		return nil
 	}
-	return cmd.Wait()
+	s.aborted = true
+	s.mu.Unlock()
+	s.closeInput()
+	_ = s.cmd.Process.Kill()
+	return s.wait()
 }
 
 // PipeSource is a PCM source backed by a child process's stdout (parec,

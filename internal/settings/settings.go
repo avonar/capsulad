@@ -9,6 +9,7 @@ package settings
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -128,12 +129,17 @@ type UserStore struct {
 	logs     *logbus.Bus
 	validate func(UserSettings) error
 
-	mu     sync.Mutex
-	rev    uint64
-	volumeRev uint64
-	values UserSettings
-	subs   map[int]chan UserSnapshot
-	nextID int
+	// diskMu serializes file replacements. A deferred flush snapshots under
+	// mu, then drops it before I/O so live changes do not wait for the flush.
+	diskMu      sync.Mutex
+	volumeTimer *time.Timer
+	durableRev  uint64
+	mu          sync.Mutex
+	rev         uint64
+	volumeRev   uint64
+	values      UserSettings
+	subs        map[int]chan UserSnapshot
+	nextID      int
 }
 
 // OpenUser loads or initializes the device settings store.
@@ -171,6 +177,7 @@ func OpenUser(path string, logs *logbus.Bus, validate func(UserSettings) error) 
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	s.durableRev = s.rev
 	return s, nil
 }
 
@@ -232,6 +239,16 @@ func cloneUser(v UserSettings) UserSettings {
 // replace; an empty list replaces the whole object. Map fields are replaced as
 // a whole when included.
 func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string) (UserSnapshot, error) {
+	if len(fields) == 1 && fields[0] == "master_volume" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if expected != 0 && expected != s.rev {
+			return UserSnapshot{}, fmt.Errorf("settings revision %d is stale (current %d)", expected, s.rev)
+		}
+		return s.setMasterVolumeLocked(patch.MasterVolume)
+	}
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if expected != 0 && expected != s.rev {
@@ -239,7 +256,7 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 	}
 	next := cloneUser(s.values)
 	if len(fields) == 0 {
-		next = normalize(patch)
+		next = cloneUser(normalize(patch))
 		// This browser-owned field is not part of the framework settings message.
 		next.StartOnBootOverrides = cloneMap(s.values.StartOnBootOverrides)
 	} else {
@@ -316,13 +333,10 @@ func containsUserField(fields []string, field string) bool {
 	return false
 }
 
-// SetMasterVolume replaces only the device master volume. check runs after the
-// store lock is acquired and before any mutation, so an authorization or
-// context check cannot go stale while waiting for another settings writer; its
-// error leaves the stored snapshot, revision and subscribers untouched. check
-// must not call back into this store. Unlike Update there is no expected
-// revision: a serialized scalar control commits the value current under the
-// lock.
+// SetMasterVolume publishes only the device master volume, with deferred
+// persistence. check runs inside the state lock immediately before mutation;
+// a refusal leaves the revision and subscribers untouched. check must not
+// call back into this store.
 func (s *UserStore) SetMasterVolume(v float64, check func() error) (UserSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -331,13 +345,7 @@ func (s *UserStore) SetMasterVolume(v float64, check func() error) (UserSnapshot
 			return UserSnapshot{}, err
 		}
 	}
-	next := cloneUser(s.values)
-	next.MasterVolume = v
-	snap, err := s.commitLocked(next)
-	if err == nil {
-		s.volumeRev++
-	}
-	return snap, err
+	return s.setMasterVolumeLocked(v)
 }
 
 // TransformMasterVolume computes a volume from the current snapshot under the
@@ -349,40 +357,121 @@ func (s *UserStore) TransformMasterVolume(transform func(UserSettings, uint64) (
 	if err != nil {
 		return UserSnapshot{}, 0, err
 	}
-	next := cloneUser(s.values)
+	snap, err := s.setMasterVolumeLocked(v)
+	return snap, s.volumeRev, err
+}
+
+const volumeFlushInterval = 1500 * time.Millisecond
+
+func (s *UserStore) setMasterVolumeLocked(v float64) (UserSnapshot, error) {
+	next := s.values // only the scalar changes; committed maps are immutable
 	next.MasterVolume = v
-	snap, err := s.commitLocked(next)
-	if err == nil {
-		s.volumeRev++
-		return snap, s.volumeRev, nil
+	if err := s.checkUser(next); err != nil {
+		return UserSnapshot{}, err
 	}
-	return snap, 0, err
+	// Even an identical explicit setting invalidates an older gesture or
+	// conversation's authority to restore a level.
+	s.volumeRev++
+	snap := s.publishLocked(next)
+	s.scheduleVolumeFlushLocked()
+	return snap, nil
+}
+
+func (s *UserStore) scheduleVolumeFlushLocked() {
+	if s.path == "" || s.volumeTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(volumeFlushInterval, func() {
+		s.diskMu.Lock()
+		defer s.diskMu.Unlock()
+		s.mu.Lock()
+		if s.volumeTimer != timer {
+			s.mu.Unlock()
+			return
+		}
+		next, rev := s.values, s.rev
+		s.mu.Unlock()
+		err := s.persistLocked(next, rev)
+		s.mu.Lock()
+		s.volumeTimer = nil
+		if err == nil {
+			s.durableRev = rev
+		}
+		if rev != s.rev {
+			s.scheduleVolumeFlushLocked()
+		}
+		s.mu.Unlock()
+		if err != nil && s.logs != nil {
+			s.logs.Warnf("settings", "", "saving master volume: %v", err)
+		}
+	})
+	s.volumeTimer = timer
+}
+
+// FlushMasterVolume saves the last accepted level at orderly shutdown after
+// the daemon has stopped its settings writers.
+func (s *UserStore) FlushMasterVolume() error {
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.path == "" || s.durableRev == s.rev {
+		return nil
+	}
+	s.stopVolumeTimerLocked()
+	if err := s.persistLocked(s.values, s.rev); err != nil {
+		return err
+	}
+	s.durableRev = s.rev
+	return nil
+}
+
+func (s *UserStore) stopVolumeTimerLocked() {
+	if s.volumeTimer != nil {
+		s.volumeTimer.Stop()
+		s.volumeTimer = nil
+	}
 }
 
 // commitLocked validates, persists and publishes next. The caller holds s.mu.
 func (s *UserStore) commitLocked(next UserSettings) (UserSnapshot, error) {
 	next = normalize(next)
-	if err := validateUser(next); err != nil {
+	if err := s.checkUser(next); err != nil {
 		return UserSnapshot{}, err
-	}
-	if s.validate != nil {
-		if err := s.validate(next); err != nil {
-			return UserSnapshot{}, err
-		}
 	}
 	if err := s.persistLocked(next, s.rev+1); err != nil {
 		return UserSnapshot{}, err
 	}
+	s.durableRev = s.rev + 1
+	s.stopVolumeTimerLocked()
+	return s.publishLocked(next), nil
+}
+
+func (s *UserStore) checkUser(next UserSettings) error {
+	if err := validateUser(next); err != nil {
+		return err
+	}
+	if s.validate != nil {
+		return s.validate(next)
+	}
+	return nil
+}
+
+func (s *UserStore) publishLocked(next UserSettings) UserSnapshot {
 	s.values = next
 	s.rev++
-	snap := UserSnapshot{Revision: s.rev, Values: cloneUser(next)}
 	for _, ch := range s.subs {
+		snap := UserSnapshot{Revision: s.rev, Values: cloneUser(next)}
+		// Notifications are whole snapshots; a slow reader must see the
+		// last change even if it missed earlier changes in a volume burst.
 		select {
-		case ch <- snap:
+		case <-ch:
 		default:
 		}
+		ch <- snap
 	}
-	return snap, nil
+	return UserSnapshot{Revision: s.rev, Values: cloneUser(next)}
 }
 
 // cloneBindings deep-copies the per-word list. nil stays nil: it is the legacy
@@ -407,7 +496,7 @@ func cloneMap[T any](in map[string]T) map[string]T {
 }
 
 func validateUser(v UserSettings) error {
-	if v.MasterVolume < 0 || v.MasterVolume > 1 {
+	if v.MasterVolume < 0 || v.MasterVolume > 1 || math.IsNaN(v.MasterVolume) {
 		return fmt.Errorf("master_volume must be in [0,1]")
 	}
 	for id, b := range v.DisplayBrightness {
@@ -493,7 +582,7 @@ func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	defer s.mu.Unlock()
 	s.nextID++
 	id := s.nextID
-	ch := make(chan UserSnapshot, 8)
+	ch := make(chan UserSnapshot, 1)
 	s.subs[id] = ch
 	ch <- UserSnapshot{Revision: s.rev, Values: cloneUser(s.values)}
 	return UserSnapshot{Revision: s.rev, Values: cloneUser(s.values)}, ch, func() {

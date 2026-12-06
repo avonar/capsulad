@@ -297,6 +297,7 @@ func (d *Daemon) showStockVolumeRingOSD(pct int, ringID string, ringBusy bool) {
 			}
 		}
 		d.stockVolumeState.set(d.stockVolume, pct, time.Now())
+		d.wakeOutput(ringID)
 		return
 	}
 	// Fat keeps its existing full ring capture; it has no segment display, so
@@ -320,23 +321,24 @@ func (d *Daemon) showStockVolumeRingOSD(pct int, ringID string, ringBusy bool) {
 		}
 	}
 	d.stockVolumeState.set(d.stockVolume, pct, time.Now())
+	d.wakeOutput(ringID)
 }
 
 // advanceStockVolume runs once per physical output tick, including while
 // another capture obscures the volume indication, so its ownership expires.
-func (d *Daemon) advanceStockVolume(now time.Time) {
+func (d *Daemon) advanceStockVolume(now time.Time) bool {
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()
 	if d.stockVolume == nil || !d.stockVolumeState.active {
-		return
+		return false
 	}
 	if _, active := d.stockVolumeState.sample(d.stockVolume, now); active {
-		return
+		return true
 	}
 	d.stockVolumeState = stockVolumeState{}
 	if d.stockVolume.mini {
 		d.closeVolumeRingOSD()
-		return
+		return false
 	}
 	if d.osdCapture != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.osdCapture)
@@ -347,6 +349,7 @@ func (d *Daemon) advanceStockVolume(now time.Time) {
 		d.closeAppPresentation(routing.SystemAppID, "", d.osdPres)
 		d.osdPres = nil
 	}
+	return false
 }
 
 func (d *Daemon) stockVolumePixels(presentation string, out *[12]backend.RGB) bool {

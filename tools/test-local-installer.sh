@@ -13,7 +13,7 @@ for step in core apps installer; do
     printf "printf 'building %s\\\\n'\n" "$step" > "tools/build-$step.sh"
 done
 for file in bin/capsulad bin/capsulad-cli lib/capsulad-native.json \
-    lib/capsulad-quickjs lib/capsulad-micropython lib/libcapsulad.so.1.0.0; do
+    lib/capsulad-quickjs lib/capsulad-micropython lib/capsulad-waketrain lib/libcapsulad.so.1.0.0; do
     touch "build/gnu/release/$file"
 done
 for n in 0 1 2 3 4 5 6 7 8 9; do

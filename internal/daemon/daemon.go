@@ -41,7 +41,6 @@ import (
 	"capsulad/internal/manifest"
 	"capsulad/internal/presentations"
 	"capsulad/internal/presets"
-	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/routing"
 	"capsulad/internal/sandbox"
@@ -85,7 +84,8 @@ type Config struct {
 	AssetsDir       string
 	SandboxMode     string
 	SandboxUIDBase  int
-	TrustedRootPath string
+	PasswordWorker  string
+	WakewordTrainer string
 	DeviceModel     string
 	DeviceID        string
 	LogFile         string
@@ -228,9 +228,6 @@ type Daemon struct {
 	assets      *assets.Catalog
 	websec      *websecurity.Store
 
-	provMu sync.Mutex
-	prov   map[string]provenance.Result
-
 	// pkgMu serialises starting an application against replacing or removing
 	// its package. One lock, not one per app: the registry rescan a package
 	// mutation performs is global, and package operations are rare compared
@@ -297,6 +294,7 @@ type Daemon struct {
 	osdTimer         *time.Timer
 	osdGen           uint64
 	stockVolume      *stockVolumeAnimation
+	outputWake       chan struct{}
 	stockVolumeState stockVolumeState
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
@@ -438,8 +436,12 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	}
 	cfg.DataDir, cfg.RunDir = abs(cfg.DataDir), abs(cfg.RunDir)
 	cfg.SocketPath, cfg.AppsDir, cfg.AssetsDir = abs(cfg.SocketPath), abs(cfg.AppsDir), abs(cfg.AssetsDir)
-	cfg.LogFile, cfg.LogArchiveDir, cfg.TrustedRootPath = abs(cfg.LogFile), abs(cfg.LogArchiveDir), abs(cfg.TrustedRootPath)
+	cfg.LogFile, cfg.LogArchiveDir = abs(cfg.LogFile), abs(cfg.LogArchiveDir)
 	ctx, cancel := context.WithCancel(parent)
+	if cfg.WakewordTrainer == "" {
+		cfg.WakewordTrainer = filepath.Join(cfg.DataDir, "lib", "capsulad-waketrain")
+	}
+	cfg.WakewordTrainer = abs(cfg.WakewordTrainer)
 	clock := ids.NewClock()
 	for _, dir := range []string{cfg.DataDir, cfg.RunDir, cfg.AppsDir} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -487,7 +489,6 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		cfg: cfg, ctx: ctx, cancel: cancel, clock: clock, logs: logs, bootID: ids.New("boot"),
 		hardwareSerial:   readHardwareSerialAt(serialPath, serialFields),
 		internalToken:    internalToken,
-		prov:             map[string]provenance.Result{},
 		invocations:      map[string]*invocationRecord{},
 		pending:          map[string][]*invocationRecord{},
 		delivery:         map[string]runDelivery{},
@@ -583,14 +584,18 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.websec = websecurity.Open(filepath.Join(cfg.DataDir, "security"), websecurity.DefaultOptions())
+	authOptions := websecurity.DefaultOptions()
+	authOptions.PasswordWorker = cfg.PasswordWorker
+	d.websec = websecurity.Open(filepath.Join(cfg.DataDir, "security"), authOptions)
 	if err := d.websec.Load(); err != nil {
 		return nil, err
 	}
 	d.watchWebCredentials()
+	d.outputWake = make(chan struct{}, 1)
 	d.pres = presentations.NewManager(clock, logs, func(resourceID string) {
 		d.router.Recompute(resourceID, "presentation changed")
 	})
+	d.pres.SetContentChanged(d.wakeOutput)
 	stockRing, stockRingErrs := loadStockAssistantRings(cfg.Profile.LED)
 	for _, err := range stockRingErrs {
 		logs.Warnf("daemon", "", "stock assistant ring unavailable: %v", err)
@@ -1147,6 +1152,9 @@ func (d *Daemon) shutdown() {
 		d.resetBluetoothRoutes()
 		if d.bt != nil {
 			_ = d.bt.Close()
+		}
+		if err := d.user.FlushMasterVolume(); err != nil {
+			d.logs.Warnf("settings", "", "saving master volume at shutdown: %v", err)
 		}
 		if d.wd != nil {
 			// disarm is a barrier and Wait covers an open or release that was

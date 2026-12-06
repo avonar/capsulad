@@ -3,6 +3,7 @@ package audio
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 
 	"capsulad/internal/backend"
 )
@@ -32,11 +33,12 @@ func (r *resampler) feed(pcm []byte) {
 	if len(pcm) == 0 || r.in.RateHz <= 0 || r.outRate <= 0 {
 		return
 	}
-	r.src = append(r.src, decodeStereo(pcm, r.in)...)
+	r.src = appendStereo(r.src, pcm, r.in)
 }
 
-func (r *resampler) pull(n int) []float32 {
-	out := make([]float32, n*2)
+func (r *resampler) pull(out []float32) {
+	n := len(out) / 2
+	clear(out)
 	if r.in.RateHz == r.outRate {
 		avail := n
 		if avail > r.srcFrames() {
@@ -45,7 +47,7 @@ func (r *resampler) pull(n int) []float32 {
 		copy(out, r.src[:avail*2])
 		copy(r.src, r.src[avail*2:])
 		r.src = r.src[:(r.srcFrames()-avail)*2]
-		return out
+		return
 	}
 	ratio := float64(r.in.RateHz) / float64(r.outRate)
 	frames := r.srcFrames()
@@ -81,7 +83,6 @@ func (r *resampler) pull(n int) []float32 {
 		r.pos = 0
 		r.src = r.src[:0]
 	}
-	return out
 }
 
 // decodeStereo converts one interleaved input frame to float32 stereo. The
@@ -91,15 +92,17 @@ func (r *resampler) pull(n int) []float32 {
 // become silence. The clamp is a contract, not a convenience: the master
 // volume is applied after this decode, so without it an app could exceed the
 // configured ceiling simply by writing large float samples.
-func decodeStereo(pcm []byte, format backend.AudioFormat) []float32 {
+func appendStereo(dst []float32, pcm []byte, format backend.AudioFormat) []float32 {
 	channels := format.Channels
 	if channels <= 0 {
-		return nil
+		return dst
 	}
 	if format.Format == backend.F32LE {
 		frameBytes := 4 * channels
 		n := len(pcm) / frameBytes
-		out := make([]float32, n*2)
+		start := len(dst)
+		dst = slices.Grow(dst, n*2)[:start+n*2]
+		out := dst[start:]
 		for i := range n {
 			base := i * frameBytes
 			l := decodeF32Sample(binary.LittleEndian.Uint32(pcm[base:]))
@@ -110,11 +113,13 @@ func decodeStereo(pcm []byte, format backend.AudioFormat) []float32 {
 			out[i*2] = l
 			out[i*2+1] = r
 		}
-		return out
+		return dst
 	}
 	frameBytes := 2 * channels
 	n := len(pcm) / frameBytes
-	out := make([]float32, n*2)
+	start := len(dst)
+	dst = slices.Grow(dst, n*2)[:start+n*2]
+	out := dst[start:]
 	for i := range n {
 		base := i * frameBytes
 		l := float32(int16(binary.LittleEndian.Uint16(pcm[base:]))) / 32768
@@ -125,7 +130,7 @@ func decodeStereo(pcm []byte, format backend.AudioFormat) []float32 {
 		out[i*2] = l
 		out[i*2+1] = r
 	}
-	return out
+	return dst
 }
 
 // decodeF32Sample bounds one little-endian float32 sample to the mixer's

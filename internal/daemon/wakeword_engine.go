@@ -13,6 +13,7 @@ import (
 	"capsulad/internal/audio"
 	"capsulad/internal/settings"
 	"capsulad/internal/wakeword"
+	"capsulad/internal/wakeword/worker"
 )
 
 // negativesPath resolves the license-clean negative-training corpus. It ships
@@ -148,7 +149,7 @@ func (d *Daemon) TrainWakeword(ctx context.Context, sel trainSelection, progress
 	if language == "" {
 		language = "ru"
 	}
-	clf, err := wakeword.Train(ctx, en, wakeword.TrainOptions{
+	clf, err := worker.Train(ctx, d.cfg.WakewordTrainer, en, wakeword.TrainOptions{
 		ID:                modelID,
 		Display:           sel.Display,
 		Language:          language,
@@ -156,8 +157,7 @@ func (d *Daemon) TrainWakeword(ctx context.Context, sel trainSelection, progress
 		NegativesPath:     d.negativesPath(),
 		InputProcessing:   inputs.Tap,
 		RawTakesConverted: inputs.RawTakesConverted,
-		Progress:          report,
-	})
+	}, report)
 	if err != nil {
 		return nil, err
 	}

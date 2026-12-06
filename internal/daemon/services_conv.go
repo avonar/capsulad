@@ -3,7 +3,6 @@ package daemon
 import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/manifest"
-	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
@@ -180,32 +179,6 @@ func settingTypeProto(t string) frameworkv1.SettingType {
 	default:
 		return frameworkv1.SettingType_SETTING_TYPE_UNSPECIFIED
 	}
-}
-
-func provenanceProto(res provenance.Result) *frameworkv1.BinaryProvenanceResult {
-	status := frameworkv1.ProvenanceStatus_PROVENANCE_STATUS_UNSPECIFIED
-	switch res.Status {
-	case provenance.StatusNotProvided:
-		status = frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED
-	case provenance.StatusVerified:
-		status = frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED
-	case provenance.StatusFailed:
-		status = frameworkv1.ProvenanceStatus_PROVENANCE_VERIFICATION_FAILED
-	case provenance.StatusUnverified:
-		status = frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED
-	case provenance.StatusUnsupported:
-		status = frameworkv1.ProvenanceStatus_PROVENANCE_UNSUPPORTED_RUNTIME
-	}
-	out := &frameworkv1.BinaryProvenanceResult{
-		AppId: res.AppID, Status: status, Detail: res.Detail,
-		SubjectSha256Hex: res.SubjectSHA256, VerifiedRepository: res.Repository,
-		VerifiedWorkflow: res.Workflow, VerifiedCommitSha: res.CommitSHA,
-		TrustedRootCurrent: res.TrustedRootCurrent,
-	}
-	if !res.VerifiedAt.IsZero() {
-		out.VerifiedAtUnixMs = uint64(res.VerifiedAt.UnixMilli())
-	}
-	return out
 }
 
 func touchModeProto(m routing.TouchMode) frameworkv1.TouchCaptureMode {

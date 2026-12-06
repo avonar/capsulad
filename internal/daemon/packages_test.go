@@ -22,7 +22,6 @@ import (
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
-	"capsulad/internal/provenance"
 	"capsulad/internal/settings"
 	"capsulad/internal/uichanges"
 )
@@ -316,22 +315,44 @@ func TestUninstallPackageRefusesBuiltinAndUnknown(t *testing.T) {
 	}
 }
 
-func TestInstallPackageDropsCachedProvenance(t *testing.T) {
+func TestBinaryProvenanceIsUnverified(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
-	const appID = "test.uploaded"
-	d.provMu.Lock()
-	d.prov = map[string]provenance.Result{appID: {AppID: appID, Detail: "stale"}}
-	d.provMu.Unlock()
-
-	archive := packageArchiveForTest(t, packageDirForTest(t, appID, "1.0.0", "first"))
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive)); err != nil {
+	const appID = "test.attested"
+	dir := packageDirForTest(t, appID, "1.0.0", "package with evidence")
+	path := filepath.Join(dir, "manifest.toml")
+	manifest, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	d.provMu.Lock()
-	_, cached := d.prov[appID]
-	d.provMu.Unlock()
-	if cached {
-		t.Fatal("cached provenance survived a package replacement")
+	manifest = append(manifest, []byte(`
+[github_attestation]
+subject = "app"
+bundle = "attestation.jsonl"
+repository = "example/app"
+`)...)
+	if err := os.WriteFile(path, manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "attestation.jsonl"), []byte("not an attestation"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir))); err != nil {
+		t.Fatal(err)
+	}
+	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
+	for _, id := range []string{appID, "test.probe", clockAppID} {
+		result, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: id})
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if result.GetAppId() != id || result.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED ||
+			result.GetVerifiedAtUnixMs() != 0 || result.GetVerifiedRepository() != "" || result.GetSubjectSha256Hex() != "" {
+			t.Fatalf("%s: expected unverified provenance with no verification metadata, got %v", id, result)
+		}
+	}
+	if _, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.absent"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("unknown application = %v, want NotFound", err)
 	}
 }
 
@@ -524,42 +545,6 @@ func TestInstallStreamReleasesAdmissionOnSuccessAndFailure(t *testing.T) {
 	}
 	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive)); err != nil {
 		t.Fatalf("install after a rejected archive: %v", err)
-	}
-}
-
-func TestProvenanceReadSerializesWithPackageSwap(t *testing.T) {
-	// test.probe is installed by the harness with a real host binary.
-	d, _, _ := newTestDaemon(t)
-	svc := &applicationService{d: d}
-
-	// A replacement holds the package mutex while it swaps and invalidates the
-	// cache. A provenance read that ran concurrently could verify a mixed tree
-	// and cache the result after the invalidation, so it must wait.
-	d.pkgMu.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, err := svc.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("provenance read completed while a package swap held the mutex: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	d.pkgMu.Unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("provenance read after the swap: %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("provenance read did not resume after the swap released the mutex")
-	}
-	d.provMu.Lock()
-	_, cached := d.prov["test.probe"]
-	d.provMu.Unlock()
-	if !cached {
-		t.Fatal("provenance result was not cached for the installed package")
 	}
 }
 

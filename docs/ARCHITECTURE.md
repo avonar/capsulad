@@ -34,6 +34,11 @@ This page is the system-level overview. The application contract is the
    sensors · Bluetooth · GPIO
 ```
 
+The daemon launches the wakeword fitter only on request. Binary provenance is reported as
+unverified; there is no verification backend.
+Browser password verification and hashing use a short-lived invocation of the daemon executable,
+so Argon2id's working memory is released by process exit without changing the saved hash format.
+
 ## One local API
 
 Seventeen framework services — device, settings, routing, presentation, audio, input, assistant,

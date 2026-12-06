@@ -240,11 +240,9 @@ Optional provenance declaration for a native binary.
 | `repository` | string | — | Required. Expected repository identity, for example `org/repo`. |
 | `workflow` | string | `""` | Optional expected workflow identity. |
 
-The manifest only *declares* evidence. Verified status is computed independently by the
-framework and reported through `ApplicationService.GetBinaryProvenance`, which returns
-`PROVENANCE_NOT_PROVIDED`, `PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`,
-`PROVENANCE_UNVERIFIED` or `PROVENANCE_UNSUPPORTED_RUNTIME`. Declaring an attestation never
-changes what an app may do.
+The manifest only *declares* evidence. The daemon does not evaluate it:
+`ApplicationService.GetBinaryProvenance` reports `PROVENANCE_UNVERIFIED` for installed apps.
+Declaring an attestation never changes what an app may do.
 
 ## Paths
 

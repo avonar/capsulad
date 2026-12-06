@@ -127,7 +127,7 @@ core)
     [ -n "$VERSION" ] || VERSION=$(default_version)
     absolute_out
     SRC="$ROOT/build/$LIBC/$PROFILE"
-    for f in bin/capsulad bin/capsulad-cli lib/capsulad-native.json lib/capsulad-quickjs lib/capsulad-micropython; do
+    for f in bin/capsulad bin/capsulad-cli lib/capsulad-native.json lib/capsulad-quickjs lib/capsulad-micropython lib/capsulad-waketrain; do
         [ -e "$SRC/$f" ] || {
             echo "release: missing $SRC/$f; run 'make core LIBC=$LIBC'" >&2
             exit 1
@@ -158,7 +158,7 @@ core)
             dest="$tmp/bundle/lib/$(basename "$f")"
             cp "$f" "$dest"
             case "$(basename "$f")" in
-            capsulad-quickjs | capsulad-micropython | libcapsulad.so.*) chmod 0755 "$dest" ;;
+            capsulad-quickjs | capsulad-micropython | capsulad-waketrain | libcapsulad.so.*) chmod 0755 "$dest" ;;
             *) chmod 0644 "$dest" ;;
             esac
         fi

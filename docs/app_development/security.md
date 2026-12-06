@@ -352,21 +352,13 @@ repository = "example/myapp"
 workflow = ".github/workflows/release.yml"
 ```
 
-The manifest only **declares** evidence. The framework computes the status independently and
-reports it through `ApplicationService.GetBinaryProvenance` / `capsulad-cli app provenance ID`:
-
-| Status | Meaning |
-|---|---|
-| `PROVENANCE_NOT_PROVIDED` | No declaration in the manifest. |
-| `PROVENANCE_VERIFIED` | The executable digest, DSSE signature, certificate chain, transparency-log inclusion, timestamp and repository/workflow identity all verified against the configured offline Sigstore trusted root. |
-| `PROVENANCE_VERIFICATION_FAILED` | Evidence exists but does not verify: bad bundle, digest mismatch, wrong repository/workflow, or no trusted root. |
-| `PROVENANCE_UNVERIFIED` | A declaration exists but no trusted root is configured, so the evidence cannot be evaluated. |
-| `PROVENANCE_UNSUPPORTED_RUNTIME` | The package is not a native binary (script packages). |
-
-Verification uses an offline trusted root (`capsulad -trusted-root FILE`); it never depends on
-GitHub being reachable. Verified origin attests build integrity under that policy. It is **not**
-a statement that the code or its runtime behavior is safe, and it never changes what the app may
-do. Script packages cannot carry provenance evidence in this contract.
+The manifest only **declares** evidence. `ApplicationService.GetBinaryProvenance` and
+`capsulad-cli app provenance ID` report `PROVENANCE_UNVERIFIED` for every installed app.
+The daemon does not evaluate the declaration or report verification metadata; an unknown app ID
+returns `NOT_FOUND`. This status is not a rejection of the evidence and does not change whether an
+app may be installed, launched, or granted access. Script packages cannot carry provenance evidence
+in this contract.
+A replacement provenance verification mechanism is in development.
 
 ## Native SDK ABI requirement
 

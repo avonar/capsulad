@@ -226,9 +226,6 @@ func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *
 		verb = "updated"
 	}
 	d.logs.Infof("daemon", app.ID(), "%s package version=%s dir=%s", verb, app.Manifest.Version, app.Dir)
-	// The cached provenance is keyed by app ID alone, so a replaced binary
-	// would otherwise keep reporting the old subject hash.
-	d.forgetProvenance(m.ID)
 	// A new or replaced package is not started here. start_on_boot and
 	// background describe what the daemon does at start; an administrator who
 	// just uploaded a package decides by launching it, and an update must not
@@ -260,7 +257,6 @@ func (d *Daemon) UninstallPackage(appID string) error {
 		return status.Errorf(codes.Internal, "%v", err)
 	}
 	d.logs.Infof("daemon", appID, "removed package")
-	d.forgetProvenance(appID)
 	d.publishUI(uichanges.Apps)
 	return nil
 }
@@ -299,12 +295,4 @@ func (d *Daemon) checkNativeSDKRequirement(m *manifest.Manifest) error {
 		return fmt.Errorf("app %s: %w", m.ID, err)
 	}
 	return nil
-}
-
-// forgetProvenance drops the cached binary-provenance result for an app whose
-// package tree was replaced or removed.
-func (d *Daemon) forgetProvenance(appID string) {
-	d.provMu.Lock()
-	delete(d.prov, appID)
-	d.provMu.Unlock()
 }

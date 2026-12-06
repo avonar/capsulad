@@ -144,4 +144,30 @@ func TestPipeSinkCloseIsIdempotentAndRejectsWrites(t *testing.T) {
 	}
 }
 
+func TestPipeSinkDrainDeliversSubmittedTail(t *testing.T) {
+	path := t.TempDir() + "/tail"
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cmd := exec.Command("cat")
+	cmd.Stdout = out
+	sink, err := NewPipeSink(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	if err := sink.WritePCM([]byte("last PCM frame")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "last PCM frame" {
+		t.Fatalf("drained child output = %q, %v", got, err)
+	}
+}
+
 var _ io.WriteCloser = (*partialWriter)(nil)

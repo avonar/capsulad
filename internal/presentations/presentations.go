@@ -267,6 +267,15 @@ func (p *Presentation) ContentKind() ContentType {
 	return p.content.Type
 }
 
+// Animated reports whether a ready ring presentation changes with time even
+// without content updates.
+func (p *Presentation) Animated() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hasContent && !p.closed && p.content.Type == ContentRingEffect &&
+		p.content.PresetID != "system.ring.static"
+}
+
 func fitPixels(in []backend.RGB, n int) []backend.RGB {
 	out := make([]backend.RGB, n)
 	copy(out, in)
@@ -300,13 +309,14 @@ func stockRingLevel(params presets.Params) float64 {
 // Manager owns all live presentations and notifies the router when eligibility
 // or existence changes.
 type Manager struct {
-	clock     *ids.Clock
-	logs      *logbus.Bus
-	mu        sync.Mutex
-	byID      map[string]*Presentation
-	byRes     map[string][]*Presentation
-	stockRing map[string]*StockRingAnimation
-	onChange  func(resourceID string)
+	clock          *ids.Clock
+	logs           *logbus.Bus
+	mu             sync.Mutex
+	byID           map[string]*Presentation
+	byRes          map[string][]*Presentation
+	stockRing      map[string]*StockRingAnimation
+	onChange       func(resourceID string)
+	contentChanged func(string)
 }
 
 func NewManager(clock *ids.Clock, logs *logbus.Bus, onChange func(resourceID string)) *Manager {
@@ -326,6 +336,10 @@ func (m *Manager) SetStockRingAnimations(animations map[string]*StockRingAnimati
 // OnChange replaces the eligibility/removal callback. Used during wiring so the
 // router and manager can reference each other safely.
 func (m *Manager) OnChange(fn func(resourceID string)) { m.onChange = fn }
+
+// SetContentChanged adds a render invalidation callback, configured before
+// any presentation is opened. Content changes do not require re-arbitration.
+func (m *Manager) SetContentChanged(fn func(string)) { m.contentChanged = fn }
 
 func (m *Manager) Open(resourceID, appID, runID string, kind Kind) *Presentation {
 	p := &Presentation{
@@ -382,6 +396,9 @@ func (m *Manager) Update(p *Presentation, c Content) error {
 		p.mu.Lock()
 		p.emitLocked(Event{Type: EventReady, HasContent: true})
 		p.mu.Unlock()
+	}
+	if m.contentChanged != nil {
+		m.contentChanged(p.ResourceID)
 	}
 	m.checkBaselineContract(p)
 	return nil

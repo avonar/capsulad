@@ -119,6 +119,13 @@ func (s *settingsService) UpdateSettings(ctx context.Context, req *frameworkv1.U
 		// explicit state is built here rather than lost at the wire.
 		patch.Wakewords = []settings.WakewordBinding{}
 	}
+	// The browser's volume slider uses a volume-only CAS patch. Apply it in
+	// the same order as the direct controls, without waiting for the watcher.
+	volumeOnly := len(req.UpdateFields) == 1 && req.UpdateFields[0] == "master_volume"
+	if volumeOnly {
+		s.d.volumeMu.Lock()
+		defer s.d.volumeMu.Unlock()
+	}
 	micChange := ownsUpdateField(req.UpdateFields, "microphone_muted")
 	if micChange {
 		s.d.physicalMicMu.Lock()
@@ -136,6 +143,9 @@ func (s *settingsService) UpdateSettings(ctx context.Context, req *frameworkv1.U
 			return nil, status.Error(codes.Aborted, err.Error())
 		}
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if volumeOnly {
+		s.d.applyLiveMasterVolumeLocked(snap.Values.MasterVolume)
 	}
 	if micChange {
 		s.d.applyEffectiveMicMute()

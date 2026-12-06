@@ -187,6 +187,7 @@ func (d *Daemon) autoBrightnessLoop() {
 			}
 		}
 		d.autoMu.Lock()
+		changed := false
 		for id, target := range targets {
 			if values.BrightnessMode[id] != settings.BrightnessAuto {
 				continue
@@ -195,8 +196,13 @@ func (d *Daemon) autoBrightnessLoop() {
 			if !ok {
 				current = target // the first sample applies immediately
 			}
-			d.autoLvl[id] = stepToward(current, target, curve.AnimationStep)
+			next := stepToward(current, target, curve.AnimationStep)
+			d.autoLvl[id] = next
+			changed = changed || !ok || next != current
 		}
 		d.autoMu.Unlock()
+		if changed {
+			d.wakeOutput("")
+		}
 	}
 }

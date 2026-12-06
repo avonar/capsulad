@@ -202,12 +202,14 @@ release) so overlapping apps or a framework cue stay below full scale instead of
 |---|---|---|
 | `PlaybackStarted` | `stream_id`, `actual_format` | Sent once, before any progress. |
 | `PlaybackProgress` | `frames_played`, `frames_queued` | About every 250 ms. `frames_played` counts **mixed output frames the mixer consumed for this stream**, silence included: it advances on every mixer tick for any open, unpaused playback, so it is not evidence that the producer is still feeding the stream. `frames_queued` is this stream's own backlog in frames. |
-| `AudioNotice` | `code`, `detail` | `STREAM_CLOSED` when the stream finishes; `DAEMON_SHUTDOWN` on shutdown; `APP_EXITED` when the owning run is gone. There is no playback underrun notice: a starved live stream keeps contributing mixed silence instead of ending, so an app that must notice a dead producer has to use its own signal (queue depth plus producer liveness) rather than `frames_played`. |
+| `AudioNotice` | `code`, `detail` | `STREAM_CLOSED` when the stream finishes; `OUTPUT_FAILED` if the backend cannot open or accept PCM; `DAEMON_SHUTDOWN` on shutdown; `APP_EXITED` when the owning run is gone. There is no playback underrun notice: a starved live stream stays open and can report mixed silence, so an app that must notice a dead producer has to use its own signal (queue depth plus producer liveness) rather than `frames_played`. |
 
 ### Drain on success, discard on cancel
 
 - **Half-close after a successful write**: the daemon drains everything already queued,
   including the resampler tail, then ends the event stream. Use this when the last words matter.
+  Once the last playback closes, the backend drains its submitted tail and releases the output.
+  A stream event is not an acoustic playback acknowledgement.
 - **Cancel or abort**: queued audio is discarded immediately, writers are unblocked, and the
   event stream ends. Use this for barge-in, stop buttons and errors.
 - **Pause**: the queue stays bounded; writers experience backpressure. A paused stream is not a
@@ -284,6 +286,10 @@ tolerate volume and mute changing at any time. The Web UI, the physical keys and
 AirPlay mirrors all exchange the same 0–1 position and display it as a percentage; the framework
 converts the position to gain once per volume change. Scaling PCM by `master_volume` inside an app
 therefore applies a second, linear factor and is not equivalent to the device level.
+
+A successful volume-only control is live immediately; the daemon coalesces disk writes on a
+1.5-second interval and flushes pending volume on orderly shutdown. Abrupt power loss before a
+save can restore the previous saved level.
 
 The AirPlay exception is fixed daemon policy, not a manifest feature. A phone or Mac changing
 the sender volume is controlling the speaker's physical level, so the installed AirPlay 2 receiver

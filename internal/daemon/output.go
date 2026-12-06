@@ -18,6 +18,7 @@ import (
 // router; this method handles touch ownership cancellation, diagnostics and
 // the internal clock/ring baseline state.
 func (d *Daemon) applyRouting(resourceID string) {
+	d.wakeOutput(resourceID)
 	sel := d.router.Current(resourceID)
 	d.selMu.Lock()
 	prev := d.lastSel[resourceID]
@@ -122,6 +123,20 @@ func (s *ringSubmissionState) status(expected ringSubmission) indicationStatus {
 	return indicationReady
 }
 
+func (d *Daemon) wakeOutput(resourceID string) {
+	if resourceID != "" {
+		info := d.resources[resourceID]
+		if info == nil || (info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING &&
+			info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY) {
+			return
+		}
+	}
+	select {
+	case d.outputWake <- struct{}{}:
+	default:
+	}
+}
+
 // outputLoop renders the selected presentation into the physical backend.
 // Effects are executed here so apps do not need to stream animation frames.
 func (d *Daemon) outputLoop() {
@@ -129,26 +144,41 @@ func (d *Daemon) outputLoop() {
 	if d.stockVolume != nil {
 		interval = 16600 * time.Microsecond
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	// Seed the gauge with the loop's own start so a slow daemon bootstrap does
-	// not read as a hung runtime before the first tick.
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	var due <-chan time.Time = timer.C
+	// A sleeping writer still answers the watchdog. A blocked hardware write
+	// cannot reach this select and therefore cannot fake a healthy heartbeat.
+	heartbeat := time.NewTicker(500 * time.Millisecond)
+	defer heartbeat.Stop()
 	d.live.beat()
 	last := map[string]*lastWrite{}
+	var renderedAt time.Time
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-heartbeat.C:
+			d.live.beat()
+			continue
+		case <-d.outputWake:
+			if due == nil {
+				timer.Reset(max(0, interval-time.Since(renderedAt)))
+				due = timer.C
+			}
+			continue
+		case <-due:
+			due = nil
 		}
+		renderedAt = time.Now()
+		var next time.Duration
 		// The hardware watchdog reads this as the daemon's liveness: the output
 		// loop is the physical writer, so a step that stops completing is
 		// exactly the failure the timer exists to end.
 		d.live.beat()
-		if d.stockVolume != nil {
-			d.advanceStockVolume(time.Now())
+		if d.stockVolume != nil && d.advanceStockVolume(renderedAt) {
+			next = interval
 		}
-		d.updateSystemRing()
 		for _, info := range d.resources {
 			var (
 				key  string
@@ -206,6 +236,10 @@ func (d *Daemon) outputLoop() {
 					Cells: cells, Colon: colonTop && colonBottom,
 					ColonTop: colonTop, ColonBottom: colonBottom, Brightness: b,
 				}); err != nil {
+					lw.valid = false
+					if next == 0 {
+						next = 250 * time.Millisecond
+					}
 					d.logWriteError(lw, info.ResourceId, err)
 					continue
 				}
@@ -218,6 +252,9 @@ func (d *Daemon) outputLoop() {
 				if stock {
 					pixels, rendered = lw.stockPixels[:], true
 				} else if p != nil {
+					if p.Animated() {
+						next = interval
+					}
 					pixels, rendered = p.RenderRing(ring.Caps(), d.clock.NowNS())
 				}
 				if !rendered {
@@ -243,6 +280,9 @@ func (d *Daemon) outputLoop() {
 				}
 				if err != nil {
 					lw.valid = false
+					if next == 0 {
+						next = 250 * time.Millisecond
+					}
 					d.logWriteError(lw, info.ResourceId, err)
 					continue
 				}
@@ -272,6 +312,10 @@ func (d *Daemon) outputLoop() {
 						key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.cells, lw.colonTop, lw.colonBottom)
 				}
 			}
+		}
+		if next != 0 {
+			timer.Reset(max(0, next-time.Since(renderedAt)))
+			due = timer.C
 		}
 	}
 }

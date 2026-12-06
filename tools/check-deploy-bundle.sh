@@ -26,6 +26,8 @@ cat > "$work/bin/capsulad-cli" <<'EOF'
 echo 'capsulad-cli stub'
 EOF
 chmod 0755 "$work/bin/capsulad" "$work/bin/capsulad-cli"
+printf '#!/bin/sh\nexit 0\n' > "$work/lib/capsulad-waketrain"
+chmod 0755 "$work/lib/capsulad-waketrain"
 
 # Paths contain no spaces (mktemp under TMPDIR), so unquoted expansion is the
 # intended word split.
@@ -33,7 +35,7 @@ chmod 0755 "$work/bin/capsulad" "$work/bin/capsulad-cli"
 MAKE_ARGS="BUNDLE_NATIVE=0 DEPLOY_PLATFORM=rockchip-stock BINDIR=$work/bin DEPLOYDIR=$work/bundle DEPLOY_TARBALL=$work/bundle.tar.gz LIBDIR=$work/lib INCLUDEDIR=$work/include APPDIR=$work/apps"
 
 assemble() {
-	make -o capsulad -o capsulad-cli deploy-bundle $MAKE_ARGS "$@"
+	make -o capsulad -o capsulad-cli -o capsulad-waketrain deploy-bundle $MAKE_ARGS "$@"
 }
 
 in_tar() {
@@ -57,6 +59,7 @@ assemble > "$work/default.log" 2>&1
 [ -f "$work/bundle/capsulad" ] || fail "default bundle has no daemon"
 in_tar capsulad-cli || fail "default tarball has no CLI"
 in_tar capsulad || fail "default tarball has no daemon"
+in_tar lib/capsulad-waketrain || fail "default tarball has no on-demand trainer"
 in_tar boot/S99capsulad.sh || fail "default tarball has no service"
 in_tar boot/S99sysmon.sh || fail "default tarball has no dispatcher"
 
@@ -88,6 +91,7 @@ if in_tar capsulad-cli; then
 	fail "BUNDLE_CLI=0 tarball contains a CLI"
 fi
 in_tar capsulad || fail "BUNDLE_CLI=0 tarball has no daemon"
+in_tar lib/capsulad-waketrain || fail "CLI-free tarball has no on-demand trainer"
 in_tar boot/S99capsulad.sh || fail "BUNDLE_CLI=0 tarball has no service"
 in_tar boot/S99sysmon.sh || fail "BUNDLE_CLI=0 tarball has no dispatcher"
 grep -qF 'no CLI (BUNDLE_CLI=0)' "$work/omit.log" ||

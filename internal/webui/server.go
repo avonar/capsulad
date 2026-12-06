@@ -522,7 +522,13 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, "too many failed attempts; wait and try again")
 		return
 	}
-	if !s.Auth.VerifyPassword(body.Password) {
+	valid, err := s.Auth.CheckPassword(body.Password)
+	if err != nil {
+		s.Logs.Warnf("webui", "", "password verification unavailable: %v", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "password verification unavailable")
+		return
+	}
+	if !valid {
 		s.limiter.Fail(host)
 		s.Logs.Warnf("webui", "", "failed login from %s", host)
 		writeJSONError(w, http.StatusUnauthorized, "incorrect password")
@@ -565,7 +571,13 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if !s.Auth.VerifyPassword(body.Current) {
+	valid, err := s.Auth.CheckPassword(body.Current)
+	if err != nil {
+		s.Logs.Warnf("webui", "", "password verification unavailable: %v", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "password verification unavailable")
+		return
+	}
+	if !valid {
 		writeJSONError(w, http.StatusForbidden, "current password is incorrect")
 		return
 	}

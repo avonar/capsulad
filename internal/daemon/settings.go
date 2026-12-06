@@ -169,6 +169,7 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	// when the mode changes keeps a re-enabled automatic display from adopting
 	// the level from an earlier automatic period before the next sample.
 	d.resetAutoLevels(prev, &v)
+	d.wakeOutput("")
 
 	d.lastApplied = &v
 	if timezoneChanged {

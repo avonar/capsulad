@@ -31,8 +31,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -44,6 +42,9 @@ const (
 type Options struct {
 	SessionIdle     time.Duration
 	SessionAbsolute time.Duration
+	// PasswordWorker is the absolute daemon executable, which handles the
+	// private KDF command. The admin CLI uses the in-process implementation.
+	PasswordWorker string
 }
 
 func DefaultOptions() Options {
@@ -169,7 +170,8 @@ type session struct {
 
 func Open(root string, opts Options) *Store {
 	if opts.SessionIdle <= 0 {
-		opts = DefaultOptions()
+		defaults := DefaultOptions()
+		opts.SessionIdle, opts.SessionAbsolute = defaults.SessionIdle, defaults.SessionAbsolute
 	}
 	return &Store{root: root, opts: opts, sessions: map[string]session{}}
 }
@@ -315,11 +317,10 @@ func (s *Store) SetPassword(password string) error {
 		return err
 	}
 	const t, memory, threads, keyLen = 3, 32 * 1024, 2, 32
-	// One KDF at a time: each call allocates 32 MiB, and two concurrent logins
-	// on this 240 MiB board can push the daemon into the OOM killer.
-	kdfMu.Lock()
-	hash := argon2.IDKey([]byte(password), salt, t, memory, threads, keyLen)
-	kdfMu.Unlock()
+	hash, err := s.derivePassword(password, salt, t, memory, threads, keyLen)
+	if err != nil {
+		return err
+	}
 	rec := &passwordRecord{
 		Salt: base64.StdEncoding.EncodeToString(salt),
 		Hash: base64.StdEncoding.EncodeToString(hash),
@@ -340,33 +341,32 @@ func (s *Store) SetPassword(password string) error {
 
 // VerifyPassword checks a candidate in constant time.
 func (s *Store) VerifyPassword(password string) bool {
+	valid, _ := s.CheckPassword(password)
+	return valid
+}
+
+// CheckPassword distinguishes invalid credentials from a failed KDF worker.
+func (s *Store) CheckPassword(password string) (bool, error) {
 	s.mu.Lock()
 	rec := s.doc.Password
 	s.mu.Unlock()
-	if rec == nil {
-		return false
+	if rec == nil || len(password) > 1024 {
+		return false, nil
 	}
-	return verifyRecord(rec, password)
-}
-
-func verifyRecord(rec *passwordRecord, password string) bool {
 	salt, err := base64.StdEncoding.DecodeString(rec.Salt)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	want, err := base64.StdEncoding.DecodeString(rec.Hash)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	kdfMu.Lock()
-	got := argon2.IDKey([]byte(password), salt, rec.Time, rec.Memory, rec.Threads, rec.KeyLen)
-	kdfMu.Unlock()
-	return subtle.ConstantTimeCompare(want, got) == 1
+	got, err := s.derivePassword(password, salt, rec.Time, rec.Memory, rec.Threads, rec.KeyLen)
+	if err != nil {
+		return false, err
+	}
+	return subtle.ConstantTimeCompare(want, got) == 1, nil
 }
-
-// kdfMu serializes password hashing, whose working memory is device-scale
-// significant.
-var kdfMu sync.Mutex
 
 // --- API keys --------------------------------------------------------------
 

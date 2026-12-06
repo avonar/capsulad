@@ -16,9 +16,9 @@ import (
 // a key press, an app call and an AVRCP event from racing into divergent
 // hardware states or bypassing the muted-indicator policy.
 
-// applyMasterVolume persists one validated master-volume level and applies it
-// to the local mixer immediately. The settings watcher also applies it, making
-// the call idempotent. volumeMu orders every canonical caller (physical keys,
+// applyMasterVolume publishes one validated master-volume level and applies
+// it to the local mixer immediately. Disk persistence is coalesced separately.
+// volumeMu orders every canonical caller (physical keys,
 // Bluetooth adoption, the Web UI's audio control and the AirPlay 2 receiver), so
 // two identical requests cannot race into divergent durable or live states.
 func (d *Daemon) applyMasterVolume(v float64) error {
@@ -30,12 +30,11 @@ func (d *Daemon) applyMasterVolume(v float64) error {
 	return d.applyMasterVolumeLocked(v)
 }
 
-// applyMasterVolumeLocked is the durable-write boundary. The caller holds
-// volumeMu from the mutation through the live apply, and v is already validated
+// applyMasterVolumeLocked is the live commit boundary. The caller holds
+// volumeMu from mutation through the live apply, and v is already validated
 // as a finite [0,1] level. check runs under the settings store lock immediately
-// before the commit, so a queued request cannot persist after its context or
-// AirPlay run identity went away while it waited for an independent settings
-// writer.
+// before the commit, so a queued request cannot apply after its context or
+// AirPlay run identity went away while it waited for an independent writer.
 func (d *Daemon) applyMasterVolumeLocked(v float64) error {
 	return d.applyMasterVolumeCheckedLocked(v, nil)
 }
@@ -56,13 +55,12 @@ func (d *Daemon) applyLiveMasterVolumeLocked(v float64) {
 	d.applyBluetoothGain(v)
 }
 
-// applyLatestMasterVolume applies the newest durable master level to the mixer
-// and Bluetooth gain. The settings watcher can still be holding an older
-// queued snapshot when a physical key, a Bluetooth report or the AirPlay
-// receiver has already committed a newer level; reading the durable value
-// under volumeMu keeps that queued snapshot from briefly restoring the older
-// level. The watcher's unrelated settings reconciliation stays outside the
-// lock.
+// applyLatestMasterVolume applies the newest accepted master level to the mixer
+// and Bluetooth gain. The settings watcher can still hold an older snapshot
+// when a key, a Bluetooth report or the AirPlay receiver has already committed
+// a newer level; reading the live setting under volumeMu keeps the queued
+// snapshot from restoring the older level. Unrelated reconciliation stays
+// outside the lock.
 func (d *Daemon) applyLatestMasterVolume() {
 	d.volumeMu.Lock()
 	defer d.volumeMu.Unlock()

@@ -27,6 +27,7 @@ import (
 
 	"capsulad/internal/audio"
 	"capsulad/internal/wakeword"
+	"capsulad/internal/wakeword/worker"
 )
 
 func main() {
@@ -37,6 +38,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == worker.Command {
+		return runWorker()
+	}
 	var (
 		samplesDir = flag.String("samples", "", "directory with *_word.wav and *_background.wav recordings (required)")
 		ambientDir = flag.String("ambient", "", "extra directory of room/background *.wav recordings")

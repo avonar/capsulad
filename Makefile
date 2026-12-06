@@ -238,8 +238,8 @@ installer:
 installer-artifacts:
 	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)"
 
-# Complete device core: both binaries, the shared runtime and the script hosts.
-_core: capsulad capsulad-cli native interpreter
+# Complete device core: both binaries, the shared runtime, script hosts and the trainer.
+_core: capsulad capsulad-cli native interpreter capsulad-waketrain
 
 # The app packages need the runtime metadata/library and a packager, but not the
 # daemon or the script hosts.
@@ -257,10 +257,10 @@ release:
 debug:
 	$(MAKE) PROFILE=debug all-targets
 
-all-targets: capsulad capsulad-cli native sdk
+all-targets: capsulad capsulad-cli native sdk capsulad-waketrain
 
 # Go-only build, including cross targets without a native SDK or cgo.
-daemon: capsulad capsulad-cli
+daemon: capsulad capsulad-cli capsulad-waketrain
 
 daemon-release:
 	$(MAKE) PROFILE=release daemon
@@ -281,6 +281,11 @@ capsulad-cli:
 	rm -f $(BINDIR)/capsulad-cli
 	$(GOBUILD) -tags=$(CLI_TAGS) -o $(BINDIR)/capsulad-cli ./cmd/capsulad-cli
 
+.PHONY: capsulad-waketrain
+capsulad-waketrain:
+	mkdir -p $(LIBDIR)
+	$(GOBUILD) -o $(LIBDIR)/capsulad-waketrain ./cmd/waketrain
+
 # Host-executable CLI used to package app artifacts when GOOS/GOARCH is not the
 # build host. It is a build-time tool only: it never enters a deployment bundle.
 capsulad-cli-host:
@@ -298,7 +303,7 @@ capsulad-cli-host:
 # amlogic-alpine); pass the same value to `capsulad-cli deploy -platform`.
 # Native runtime symlinks are rebuilt from capsulad-native.json during deploy;
 # the bundle carries only the regular runtime files so its tarball is extractable.
-deploy-bundle: capsulad $(CLI_PREREQ) $(NATIVE_PREREQ)
+deploy-bundle: capsulad capsulad-waketrain $(CLI_PREREQ) $(NATIVE_PREREQ)
 	rm -rf $(DEPLOYDIR) $(DEPLOY_TARBALL)
 	mkdir -p $(DEPLOYDIR)/lib/include $(DEPLOYDIR)/apps $(DEPLOYDIR)/boot
 	@if [ -e "$(APPDIR)/org.capsulad.radio.tuner" ] || \

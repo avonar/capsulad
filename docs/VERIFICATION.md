@@ -391,10 +391,35 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   pristine HEAD is environmental or pre-existing: record that comparison instead of treating it as
   a regression.
 
+## Idle-work and helper isolation (host evidence)
+
+- The simulator Web UI rejected an incorrect password, accepted the existing credential, and
+  restored a browser volume change from 60% to 61% after restarting the daemon. A settings-store
+  test held the disk writer during a volume burst, then checked that the final revision was
+  written and that an unrelated settings save retained the latest volume.
+- A host sink test observed no device open without PCM, the complete submitted tail at idle,
+  and a fresh sink for the next stream. A real child pipe test checked that EOF drains submitted
+  bytes. Simulator output tests checked blank restoration, static content updates and brightness.
+- The packaged trainer process returned structured refusal and progress; cancellation returned
+  without a model.
+- A stripped Linux/ARM64 cross-build used matching flags for the baseline and candidate. The
+  daemon went from about 28.6 MiB to 21.8 MiB; the bundled trainer is about 4.0 MiB.
+  The daemon dependency list no longer contains Sigstore, and the inspected daemon binary does
+  not link the fitter. These are build artifacts, not device RSS.
+
+The current daemon reports **Unverified** for all installed apps. A simulator gRPC regression
+covers a native package with declared evidence, a native package without it, a built-in app, and
+an unknown app ID.
+
 ## Open gates
 
 Each gate needs evidence beyond a host-only pass; a simulator or unit-test result never closes a
 device, acoustic or optical gate.
+
+The idle-work changes need a before/after device trace: compare resident memory, binary and bundle
+footprints, idle CPU/wakeups with wakeword enabled, PulseAudio sink state after the last queued
+playback, and volume persistence across normal restart and abrupt power loss. Host PCM submission
+and simulator display frames cannot certify physical audio drain, suspend or power savings.
 
 1. **Optical output and brightness.** Measure emitted light and gamma for the ring and segment
    display, including the 5 % auto-brightness floor, and compare the standby baseline with the

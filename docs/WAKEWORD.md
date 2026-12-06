@@ -446,11 +446,16 @@ next to the binary.
 `/data` is 78.5 MiB and the corpus is training input only, so it need not be resident: copy it in
 only for a training session, or start the daemon with `-wakeword-negatives /tmp/negatives.bin` on
 tmpfs. Never leave a partial `negatives.bin` — remove the old file, stage `.tmp`, then rename. The
-daemon loads the corpus through the gzip path under the same 32 MiB logical bound.
+trainer loads the corpus through the gzip path under the same 32 MiB logical bound.
+
+For Web UI and RPC enrollment, the daemon validates the selected takes and starts the bundled
+`lib/capsulad-waketrain` worker on demand. Audio and progress stay on local pipes. Cancellation
+terminates the worker; only the daemon can atomically install its validated result. A missing
+worker prevents fitting, not detection with installed words.
 
 ## Offline training
 
-`cmd/waketrain` uses the same augmentation, embedding, fitting and gates as the daemon:
+`cmd/waketrain` uses the same augmentation, embedding, fitting and gates as Web UI enrollment:
 
 ```sh
 go run ./cmd/waketrain \

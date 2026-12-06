@@ -21,9 +21,16 @@ import (
 	"capsulad/internal/daemon"
 	"capsulad/internal/sandbox"
 	"capsulad/internal/version"
+	"capsulad/internal/websecurity"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == websecurity.PasswordWorkerCommand {
+		if err := websecurity.RunPasswordWorker(os.Stdin, os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "restart" {
 		dataDir := ""
 		platform := ""
@@ -78,7 +85,7 @@ func main() {
 	fs.StringVar(&cfg.NativeLibDir, "native-lib-dir", "", "shared native SDK runtime directory (default <daemon-dir>/lib, else <daemon-dir>/../lib)")
 	fs.StringVar(&cfg.SandboxMode, "sandbox", "auto", "sandbox mode: auto, namespaces, mountns, uid, none")
 	fs.IntVar(&cfg.SandboxUIDBase, "sandbox-uid-base", 20000, "first host UID assigned to sandboxed apps")
-	fs.StringVar(&cfg.TrustedRootPath, "trusted-root", "", "offline Sigstore trusted_root.json for provenance verification")
+	fs.StringVar(&cfg.WakewordTrainer, "wakeword-trainer", "", "wakeword training worker executable (default: lib/capsulad-waketrain under data-dir)")
 	fs.StringVar(&cfg.LogFile, "log-file", "", "daemon log file (default <data-dir>/capsulad.log)")
 	fs.StringVar(&cfg.LogArchiveDir, "log-archive-dir", filepath.Join(os.TempDir(), "capsulad-logs"), "directory for rotated daemon logs")
 	fs.StringVar(&cfg.DevAdminSocket, "dev-admin", "", "development-only admin Unix socket (simulator); empty disables")
@@ -132,6 +139,11 @@ func main() {
 		cfg.NewBackend = amlogicBackend
 	}
 	cfg.Profile = &selected
+	executable, err := os.Executable()
+	if err != nil {
+		log.Fatalf("locate password worker: %v", err)
+	}
+	cfg.PasswordWorker = executable
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 

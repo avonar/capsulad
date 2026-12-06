@@ -76,4 +76,13 @@ func TestOutputAppliesBrightnessToStaticFrames(t *testing.T) {
 			return len(frame.Pixels) > 0 && frame.Pixels[0].R == 100 && frame.Brightness == brightness
 		})
 	}
+	// With the static capture already selected, a new frame does not change
+	// the route or brightness. The presentation itself must wake the writer.
+	if err := d.pres.Update(p, presentations.RingFrame([]backend.RGB{{B: 95}})); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, "selected static content wakes output", func() bool {
+		frame := sim.RingSnapshot()
+		return len(frame.Pixels) != 0 && frame.Pixels[0] == (backend.RGB{B: 95}) && frame.Brightness == 0.5
+	})
 }

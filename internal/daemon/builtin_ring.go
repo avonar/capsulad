@@ -134,9 +134,8 @@ func (r *builtinRing) start() error {
 	r.failureMu.Unlock()
 	client.SetFailureHandler(func(err error) { go r.failRun(gen, err) })
 
-	// Opening the stream talks to the daemon's own gRPC endpoint. Doing that
-	// outside the lock keeps the output loop, which reasserts the baseline on
-	// every tick, from stalling if the stream is slow or fails.
+	// Opening the stream talks to the daemon's own gRPC endpoint; never hold
+	// the ring state lock while that I/O is in flight.
 	pres, err := client.OpenPresentation(ctx, r.ringID)
 
 	r.mu.Lock()
@@ -381,8 +380,7 @@ func (r *builtinRing) setDeviceTimezone(name string) {
 func (r *builtinRing) reassert() {
 	// Compute and send under one frame lock so concurrent settings/output
 	// callbacks cannot deliver an older frame after a newer one. applied is
-	// updated only after a successful write; a failed stream keeps the old
-	// signature so the next tick retries.
+	// updated only after a successful write.
 	r.frameMu.Lock()
 	defer r.frameMu.Unlock()
 	r.mu.Lock()

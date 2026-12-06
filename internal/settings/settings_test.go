@@ -47,6 +47,9 @@ func TestUserSettingsCASAndValidation(t *testing.T) {
 	if _, err := store.Update(0, patch, []string{"master_volume"}); err == nil {
 		t.Fatal("out-of-range volume was accepted")
 	}
+	if err := store.FlushMasterVolume(); err != nil {
+		t.Fatal(err)
+	}
 	// Reload from disk.
 	reopened, err := OpenUser(filepath.Join(dir, "settings.json"), testLogs(t), nil)
 	if err != nil {
@@ -480,6 +483,9 @@ func TestLegacyWakewordsStayNilAcrossRoundTrip(t *testing.T) {
 	if _, err := store.Update(0, UserSettings{MasterVolume: 0.4}, []string{"master_volume"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.FlushMasterVolume(); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := OpenUser(path, testLogs(t), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -535,5 +541,88 @@ func TestSetMasterVolumeCheckRunsAtStoreCommit(t *testing.T) {
 	}
 	if got := store.Get().Values.MasterVolume; got != 0.4 {
 		t.Fatalf("committed master = %v, want 0.4", got)
+	}
+}
+
+func TestMasterVolumeCoalescesAndPublishesLatest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	store, err := OpenUser(path, testLogs(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.FlushMasterVolume(); err != nil {
+			t.Error(err)
+		}
+	})
+	base, err := store.Update(0, UserSettings{Timezone: "UTC"}, []string{"timezone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, changes, cancel := store.Watch()
+	defer cancel()
+	// Hold the disk writer to prove the controls cannot wait for an fsync.
+	store.diskMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		for i := 1; i <= 20; i++ {
+			if _, err := store.SetMasterVolume(float64(i)/100, nil); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err = <-done:
+		store.diskMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		store.diskMu.Unlock()
+		<-done
+		t.Fatal("live volume waited for the disk writer")
+	}
+	select {
+	case got := <-changes:
+		if got.Values.MasterVolume != 0.2 || got.Revision != base.Revision+20 {
+			t.Fatalf("slow watcher did not converge: %+v", got)
+		}
+	default:
+		t.Fatal("latest live level not published")
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		disk, err := OpenUser(path, testLogs(t), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := disk.Get()
+		if got.Revision == base.Revision+20 {
+			if got.Values.MasterVolume != 0.2 || got.Values.Timezone != "UTC" {
+				t.Fatalf("deferred flush lost settings: %+v", got)
+			}
+			break
+		}
+		if got.Revision != base.Revision || time.Now().After(deadline) {
+			t.Fatalf("unexpected persisted revision %d", got.Revision)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// An unrelated synchronous write must carry the last live volume too.
+	if _, err := store.SetMasterVolume(0.75, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(0, UserSettings{Timezone: "Europe/Moscow"}, []string{"timezone"}); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := OpenUser(path, testLogs(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := disk.Get().Values; got.MasterVolume != 0.75 || got.Timezone != "Europe/Moscow" {
+		t.Fatalf("synchronous settings write lost live volume: %+v", got)
 	}
 }

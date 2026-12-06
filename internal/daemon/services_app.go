@@ -18,7 +18,6 @@ import (
 	"capsulad/internal/artifact"
 	"capsulad/internal/bus"
 	"capsulad/internal/manifest"
-	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/settings"
 	"capsulad/internal/supervisor"
@@ -61,35 +60,15 @@ func (s *applicationService) ListRuntimes(ctx context.Context, _ *frameworkv1.Li
 	return out, nil
 }
 
-func (s *applicationService) GetBinaryProvenance(ctx context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
-	// The result describes exactly one package tree. A replacement sets the old
-	// tree aside and drops the cached result, so the lookup, the verification
-	// and the cache store all happen under the package mutex: otherwise a
-	// verification that began before a swap could observe a mixed tree and
-	// cache a stale result after the invalidation, and the daemon would keep
-	// reporting the old binary for the new package.
-	s.d.pkgMu.Lock()
-	defer s.d.pkgMu.Unlock()
-	app, ok := s.d.reg.Get(req.AppId)
-	if !ok {
+func (s *applicationService) GetBinaryProvenance(_ context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
+	appID := req.GetAppId()
+	if _, ok := s.d.reg.Get(appID); !ok {
 		return nil, status.Error(codes.NotFound, "application is not installed")
 	}
-	if app.Manifest.Entrypoint.Runtime == manifest.RuntimeBuiltin {
-		return &frameworkv1.BinaryProvenanceResult{
-			AppId: req.AppId, Status: frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED,
-			Detail: "compiled-in system application; there is no package binary to verify",
-		}, nil
-	}
-	s.d.provMu.Lock()
-	cached, ok := s.d.prov[req.AppId]
-	s.d.provMu.Unlock()
-	if !ok {
-		cached = provenance.Verify(app.Manifest.ID, app.Dir, app.Manifest, provenance.Config{TrustedRootPath: s.d.cfg.TrustedRootPath})
-		s.d.provMu.Lock()
-		s.d.prov[req.AppId] = cached
-		s.d.provMu.Unlock()
-	}
-	return provenanceProto(cached), nil
+	return &frameworkv1.BinaryProvenanceResult{
+		AppId: appID, Status: frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED,
+		Detail: "The daemon does not currently verify build provenance.",
+	}, nil
 }
 
 func (s *applicationService) Launch(ctx context.Context, req *frameworkv1.LaunchRequest) (*frameworkv1.LaunchResult, error) {

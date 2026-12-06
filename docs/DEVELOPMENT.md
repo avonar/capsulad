@@ -64,7 +64,7 @@ The three public targets are:
 
 | Command | Builds |
 |---|---|
-| `make core LIBC=gnu\|musl` | daemon, CLI, `libcapsulad` + metadata, QuickJS and MicroPython hosts |
+| `make core LIBC=gnu\|musl` | daemon, CLI, `libcapsulad` + metadata, QuickJS and MicroPython hosts, and the wakeword trainer |
 | `make apps LIBC=gnu\|musl` | all ten first-party app archives, including AirPlay |
 | `make installer` | the terminal installer for darwin/linux/windows on amd64 and arm64 |
 
@@ -87,6 +87,12 @@ AirPlay is still built by its own pinned container recipe inside `make apps`.
 `tools/release.sh core|apps|installer` turns those outputs into the flat GitHub release
 assets and `release.json`/`apps.json`. Platform and boot-hook selection lives in that
 script, not in Make.
+
+Core bundles install `lib/capsulad-waketrain`; the daemon starts it only for training. When running
+from a build directory with a separate data directory, pass `-wakeword-trainer "$PWD/build/lib/capsulad-waketrain"`.
+
+Build provenance verification is disabled while a replacement mechanism is in development.
+The Web UI and `capsulad-cli app provenance` report **Unverified** for all installed apps.
 
 ### Local builds for the installer
 

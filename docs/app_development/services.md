@@ -144,6 +144,10 @@ revision returns `ABORTED`. Validation failures (volume outside `[0,1]`, unknown
 hostname, unknown field, more than eight wake words, a duplicate `model_id`) return
 `INVALID_ARGUMENT`.
 
+A `master_volume`-only patch returns the new live revision immediately. Disk persistence is
+coalesced as described under [Volume and mute](audio.md#volume-and-mute). An update that touches
+other fields saves the whole settings snapshot before returning.
+
 ## RoutingService
 
 | RPC | Shape | Access | Purpose |
@@ -295,6 +299,8 @@ enablement, its binding and its gate untouched. A newly installed word is switch
 word's own `enabled` is set. Training a new word when eight artifacts are already installed is
 refused before the fit starts (`configuration`, so `FAILED_PRECONDITION`): the settings layer accepts
 at most eight entries, so a ninth artifact could never be named by a binding.
+The installed core trainer is required for this RPC. A missing trainer returns `configuration`
+(`FAILED_PRECONDITION`) without changing existing models or detection.
 
 `DeleteWakewordClassifierRequest` = `{model_id}`. It removes the artifact and, when `wakewords` is
 present, the entry; it never deletes recordings, which are shared training data. Deleting the last
@@ -338,7 +344,7 @@ the app bus; see [lifecycle.md](lifecycle.md#assistant-activations).
 |---|---|---|---|
 | `ListApplications` | unary | any local caller | Installed apps with lifecycle metadata. |
 | `ListRuntimes` | unary | any local caller | Which runtimes the daemon can run. |
-| `GetBinaryProvenance` | unary | any local caller | Computed provenance status. |
+| `GetBinaryProvenance` | unary | any local caller | `PROVENANCE_UNVERIFIED` for installed apps, without verification metadata; `NOT_FOUND` for unknown IDs. |
 | `Launch` | unary | administrator | Start a run or deliver an invocation. |
 | `Stop` | unary | administrator | Graceful stop of one run. |
 | `ListRuns` | unary | app scope (own app) or administrator | Runs. |
