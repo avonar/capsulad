@@ -18,6 +18,11 @@ func openTestBus(t *testing.T, opts Options) *Bus {
 	t.Helper()
 	opts.Clock = ids.NewClock()
 	opts.MaxEntries = 64
+	if opts.fileQueue == 0 {
+		// Rotation tests mirror thousands of records in a tight loop; keep
+		// them lossless whatever the writer's scheduling.
+		opts.fileQueue = 1 << 14
+	}
 	b, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

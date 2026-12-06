@@ -851,7 +851,10 @@ disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`
 The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
 6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or
 `-log-file`), so routine records do not wear the flash. `-log-errors-to-disk=false` opens no log
-file or archive at all. Read the full log from the running daemon with
+file or archive at all. File writes happen on one writer goroutine, in record order, outside the
+lock every logger takes; at most 256 records wait for it, and if the flash stalls beyond that the
+writer appends a `logbus` WARN line with the number of records it could not write. An orderly
+shutdown drains the queue (bounded at 5 s). Read the full log from the running daemon with
 `capsulad-cli -data-dir DIR logs [-app ID] [-n N] [-timeout D]` (the `DiagnosticsService.WatchLogs`
 stream, which the Web UI log view also uses); it does not survive a daemon restart.
 

@@ -2,7 +2,12 @@ package logbus
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"capsulad/internal/ids"
 )
@@ -84,3 +89,88 @@ func TestSubscriberOrderAcrossWrap(t *testing.T) {
 	}
 }
 
+// TestSlowFileWriteDoesNotBlockLoggers holds the file writer inside a write
+// and checks that loggers and Snapshot still make progress, that overflow is
+// bounded and reported with an exact count, and that Close drains the rest in
+// order.
+func TestSlowFileWriteDoesNotBlockLoggers(t *testing.T) {
+	base := t.TempDir()
+	active := filepath.Join(base, testLogName)
+	b := openTestBus(t, Options{Path: active, ArchiveDir: filepath.Join(base, "a"), FileMinLevel: Error, fileQueue: 4})
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	b.file.beforeWrite = func() {
+		once.Do(func() {
+			entered <- struct{}{}
+			<-release
+		})
+	}
+	b.Errorf("test", "", "MARK %04d", 0)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("file writer never started")
+	}
+	// The writer is now blocked inside its first write. Four records fit the
+	// queue; the next three overflow.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 7; i++ {
+			b.Errorf("test", "", "MARK %04d", i)
+		}
+		for i := 8; i < 50; i++ {
+			b.Infof("test", "", "MARK %04d info", i)
+		}
+		_ = b.Snapshot("")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loggers blocked behind a file write in progress")
+	}
+	if got := len(b.Snapshot("")); got != 50 {
+		t.Fatalf("ring holds %d records while the writer is blocked, want 50", got)
+	}
+	close(release)
+	closeBus(t, b)
+
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(markers(string(data))); got != fmt.Sprint([]int{0, 1, 2, 3, 4}) {
+		t.Fatalf("file markers = %s, want the blocked record and the four queued ones in order:\n%s", got, data)
+	}
+	if !strings.Contains(string(data), "3 log records were not written to this file") {
+		t.Fatalf("overflow count missing from the file:\n%s", data)
+	}
+}
+
+func TestFileOrderMatchesRingOrderUnderConcurrency(t *testing.T) {
+	base := t.TempDir()
+	active := filepath.Join(base, testLogName)
+	b := openTestBus(t, Options{Path: active, ArchiveDir: filepath.Join(base, "a")})
+	b.max = 1 << 12
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				b.Errorf("test", "", "MARK %04d", g*1000+i)
+			}
+		}()
+	}
+	wg.Wait()
+	ring := snapshotMarkers(b.Snapshot(""))
+	closeBus(t, b)
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(markers(string(data))); got != ring {
+		t.Fatalf("file order differs from ring order")
+	}
+}

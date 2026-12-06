@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"capsulad/internal/ids"
@@ -101,7 +102,30 @@ type Options struct {
 	// ArchiveMaxBytes bounds all archives together; zero means
 	// DefaultArchiveMaxBytes.
 	ArchiveMaxBytes int64
+
+	// fileQueue bounds the records waiting for the file writer; zero means
+	// defaultFileQueue. Tests that mirror thousands of records in a tight loop
+	// raise it so a rotation test does not depend on writer scheduling.
+	fileQueue int
 }
+
+const (
+	// defaultFileQueue bounds the records waiting for the file writer. The
+	// daemon mirrors only errors, so this is an error storm's worth of
+	// records; beyond it records are counted and reported in the file instead
+	// of blocking the loggers on a slow or stuck flash write.
+	defaultFileQueue = 256
+
+	// closeDrainTimeout bounds how long Close waits for queued records to
+	// reach the file. An orderly close normally drains in microseconds; a
+	// blocked disk must not hang daemon shutdown forever.
+	closeDrainTimeout = 5 * time.Second
+)
+
+// Bus is the daemon's log ring, subscriber fan-out and optional file mirror.
+// mu protects the ring and subscribers only; file I/O happens on a separate
+// writer goroutine fed by a bounded queue in record order, so a slow flash
+// write never stalls a logger.
 
 type Bus struct {
 	mu sync.Mutex
@@ -114,8 +138,22 @@ type Bus struct {
 	subs   map[int]*subscriber
 	nextID int
 	clock  *ids.Clock
-	out    *logFile
 	outMin Level
+	closed bool
+	file   *fileWriter
+}
+
+// fileWriter owns the log file. Records reach it through queue in the order
+// they entered the ring; one goroutine writes them, so rotation and its
+// one-shot failure notice run outside Bus.mu.
+type fileWriter struct {
+	bus     *Bus
+	out     *logFile
+	queue   chan Entry
+	dropped atomic.Uint64
+	done    chan struct{}
+	// beforeWrite is a test seam called before each record is written.
+	beforeWrite func()
 }
 
 // New creates a bus with the default rotation layout. It is shorthand for
@@ -155,7 +193,12 @@ func Open(opts Options) (*Bus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("log file: %w", err)
 	}
-	b.out = f
+	queue := opts.fileQueue
+	if queue <= 0 {
+		queue = defaultFileQueue
+	}
+	b.file = &fileWriter{bus: b, out: f, queue: make(chan Entry, queue), done: make(chan struct{})}
+	go b.file.run()
 	return b, nil
 }
 
@@ -470,17 +513,33 @@ func (l *logFile) Close() error {
 	return l.f.Close()
 }
 
+// Close ends every subscription and drains the records queued for the file
+// before closing it. Records logged after Close stay in the ring only.
 func (b *Bus) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
 	for id, sub := range b.subs {
 		close(sub.ch)
 		delete(b.subs, id)
 	}
-	if b.out != nil {
-		return b.out.Close()
+	file := b.file
+	b.mu.Unlock()
+	if file == nil {
+		return nil
 	}
-	return nil
+	// No sender remains: every send happens under mu while !closed.
+	close(file.queue)
+	select {
+	case <-file.done:
+	case <-time.After(closeDrainTimeout):
+		// The writer is stuck in a write; it still owns the file.
+		return errors.New("logbus: log file writer did not drain before close")
+	}
+	return file.out.Close()
 }
 
 func (b *Bus) Log(component, appID string, level Level, format string, args ...any) {
@@ -495,30 +554,18 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.emitLocked(e, level)
+}
+
+// emitLocked stores one record in the ring, queues it for the file when its
+// level is mirrored, and delivers it to subscribers, in that order for every
+// record so the ring, the file and each subscriber agree on ordering.
+func (b *Bus) emitLocked(e Entry, level Level) {
 	b.appendLocked(e)
-	if b.out != nil && level >= b.outMin {
-		writeEntry(b.out, now, e)
+	if b.file != nil && !b.closed && level >= b.outMin {
+		b.file.enqueue(e)
 	}
 	b.publishLocked(e)
-	if b.out == nil {
-		return
-	}
-	if err := b.out.takeRotateError(); err != nil {
-		// Rotation failures are surfaced once in the ring so the Log RPC and
-		// the file both show why archives stopped; appending continues. The
-		// warning describes the file itself, so it is written there whatever
-		// FileMinLevel is: it is rare and explains an oversized file.
-		w := Entry{
-			TimeNS:    b.clock.NowNS(),
-			Component: "logbus",
-			Severity:  Warn.String(),
-			Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, b.out.path),
-			wall:      now,
-		}
-		b.appendLocked(w)
-		writeEntry(b.out, now, w)
-		b.publishLocked(w)
-	}
 }
 
 // appendLocked stores e in the ring. Once the ring is full it overwrites the
@@ -544,6 +591,55 @@ func (b *Bus) publishLocked(e Entry) {
 		case sub.ch <- e:
 		default:
 			// Slow log consumers are dropped rather than blocking the daemon.
+		}
+	}
+}
+
+func (w *fileWriter) enqueue(e Entry) {
+	select {
+	case w.queue <- e:
+	default:
+		w.dropped.Add(1)
+	}
+}
+
+// run writes queued records in order. It also reports, in the file, records
+// dropped because the queue was full, and surfaces a rotation failure once in
+// the file and the ring.
+func (w *fileWriter) run() {
+	defer close(w.done)
+	for e := range w.queue {
+		if w.beforeWrite != nil {
+			w.beforeWrite()
+		}
+		writeEntry(w.out, e.wall, e)
+		if n := w.dropped.Swap(0); n > 0 {
+			now := time.Now()
+			writeEntry(w.out, now, Entry{
+				TimeNS:    w.bus.clock.NowNS(),
+				Component: "logbus",
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("%d log records were not written to this file because the writer fell behind", n),
+			})
+		}
+		if err := w.out.takeRotateError(); err != nil {
+			// Rotation failures are surfaced once in the ring so the Log RPC and
+			// the file both show why archives stopped; appending continues. The
+			// warning describes the file itself, so it is written there whatever
+			// FileMinLevel is: it is rare and explains an oversized file.
+			now := time.Now()
+			warn := Entry{
+				TimeNS:    w.bus.clock.NowNS(),
+				Component: "logbus",
+				Severity:  Warn.String(),
+				Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, w.out.path),
+				wall:      now,
+			}
+			writeEntry(w.out, now, warn)
+			w.bus.mu.Lock()
+			w.bus.appendLocked(warn)
+			w.bus.publishLocked(warn)
+			w.bus.mu.Unlock()
 		}
 	}
 }
