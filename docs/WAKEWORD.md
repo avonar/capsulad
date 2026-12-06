@@ -58,7 +58,11 @@ error rather than reinterpreted.
   convolution run as one fused pass over each stage's new positions; on ARM64 it is NEON compares
   and bit selects with no data-dependent branch. It matches the two-pass reference bit for bit for
   all 2^32 float32 inputs (including ±0, denormals, ±Inf and NaN payloads; the exhaustive check runs
-  with `OWW_EXHAUSTIVE=1`).
+  with `OWW_EXHAUSTIVE=1`). The mel filterbank sums only each filter's non-zero support (229 of the
+  8,224 dense weights) in the original bin order, bit-identical to the dense sum for every frame
+  with a finite power spectrum (always, for int16 input; any other frame keeps the dense sum). Mel
+  frames are written straight into the frontend's history, so a steady 80 ms hop allocates only
+  the embedding handed to the caller and the slice carrying it (`TestFrontendAllocationCeiling`).
 - **Head.** One 96-dimensional embedding every 80 ms, beginning after 12,512 samples. Sixteen
   embeddings form a keyword context: shared 96→24 ReLU projection, flattened 384→24 ReLU layer,
   sigmoid output. Training and runtime run the same Go forward pass. Version-3 JSON records
@@ -132,8 +136,11 @@ pins every embedding bit for bit per architecture. `tools/export_oww.py` verifie
 upstream ONNX digests and `tools/gen_oww_fixtures.py` regenerates vectors.
 
 Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM, with the earlier
-frequency-vectorised kernels (the output-channel kernels are host-measured only: about 3.7x faster
-streaming frontend on an Apple M1 with identical output; the device figure is not yet re-measured):
+frequency-vectorised kernels, the two-pass activations and the dense mel filterbank. Everything
+since is host-measured only, with identical output: the output-channel kernels made the streaming
+frontend about 3.7x faster on an Apple M1, and on a heavily loaded M1 (process CPU time, median of
+ten interleaved rounds) the fused activation pass cut it a further 19 % and the sparse filterbank
+with allocation-free mel frames another 20 %. None of these device figures is re-measured yet:
 
 | Measurement | Result |
 |---|---|
@@ -316,9 +323,11 @@ The host benchmark below measures the marginal cost of extra heads, not the on-d
 | Measurement (host, Apple arm64) | N=1 | N=2 | N=3 | N=4 | N=5 |
 |---|---|---|---|---|---|
 | `Ensemble.Process` per 80 ms hop | 2.14 ms | 2.04 ms | 2.07 ms | 2.12 ms | 2.16 ms |
-| Allocations per hop | 14 | 14 | 14 | 14 | 14 |
+| Allocations per hop | 2 | 2 | 2 | 2 | 2 |
 
-Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
+The times were measured before the output-channel kernels and are kept as the marginal-cost
+comparison across N; the allocation row is current (it was 14 before the mel frames stopped
+allocating). Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
 allocation count is constant because only the shared frontend allocates; scoring every head allocates
 nothing (`TestEnsembleScoringDoesNotAllocate`), and `TestEnsembleMatchesSingleModelEngine` proves the
 ensemble returns exactly the single-model engine's score for the same artifact and audio.
