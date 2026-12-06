@@ -94,6 +94,10 @@ type Config struct {
 	// Either way every record stays in the in-memory ring that WatchLogs,
 	// `capsulad-cli logs` and the Web UI read.
 	LogErrorsToDisk bool
+	// LogErrorContext is how many unpersisted ring records preceding each
+	// ERROR are written to LogFile before it (budgeted by logbus); 0 writes
+	// error lines only.
+	LogErrorContext int
 	// LogArchiveDir receives rotated daemon logs. Empty means
 	// filepath.Join(os.TempDir(), "capsulad-logs").
 	LogArchiveDir  string
@@ -148,6 +152,7 @@ func logOptions(cfg Config, clock *ids.Clock) logbus.Options {
 	}
 	opts.ArchiveDir = cfg.LogArchiveDir
 	opts.FileMinLevel = logbus.Error
+	opts.ErrorContext = cfg.LogErrorContext
 	return opts
 }
 
@@ -170,6 +175,7 @@ func DefaultConfig() Config {
 		Watchdog:        "auto",
 		DeviceModel:     sim.Model.ModelFallback,
 		LogErrorsToDisk: true,
+		LogErrorContext: logbus.DefaultErrorContext,
 	}
 }
 
