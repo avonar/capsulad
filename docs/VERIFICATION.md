@@ -261,6 +261,17 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
   full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
   echo-suppressed display mirror.
+- Wake-word training in a separate child process (host only, macOS arm64): the real trainer run in
+  the child under the board's training envelope and in-process on a synthetic fixture produced a
+  byte-identical artifact (host child peak RSS about 47 MB on that small corpus; not a device
+  figure); a fast refusal is structurally identical on both paths; the job round-trips PCM and
+  options exactly and the child gets an empty environment; request cancellation, daemon shutdown
+  and the daemon timeout kill and reap the child, install nothing and remove its directory; a
+  self-SIGKILLed, panicking, silent, garbage-writing or wrong-run child and a foreign or mismatched
+  artifact end as `internal` failures; the RPC handler streams the child's progress and installs
+  its exact bytes. Linux-only parts (`PR_SET_PDEATHSIG`, per-thread nice/`SCHED_BATCH`,
+  `oom_score_adj`, `/proc/self/exe`) are cross-compiled, not executed; daemon/child memory and
+  training time on the RK3308 are open (see [WAKEWORD.md](WAKEWORD.md#training-process)).
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).

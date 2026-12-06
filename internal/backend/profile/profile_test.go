@@ -96,6 +96,9 @@ func TestRK3308Rev4StockLiterals(t *testing.T) {
 			MaxGLIBC:    "2.33",
 		},
 		Memory: Memory{PhysicalMiB: 240, HeapLimitMB: 80, GCPercent: 50},
+		WakewordTraining: WakewordTraining{
+			HeapLimitMB: 80, GCPercent: 50, MaxProcs: 0, Nice: 10, Batch: true, OOMScoreAdj: 500,
+		},
 		Brightness: Brightness{
 			Scale:         19.9375,
 			Lambda:        0.05,
