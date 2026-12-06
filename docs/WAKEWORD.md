@@ -82,8 +82,10 @@ error rather than reinterpreted.
   rejected with a regeneration instruction; embeddings are never relabelled as warm.
 - **Ensemble.** Every installed word shares **one** frontend and **one** 16×96 embedding ring; each
   word adds only its weights, scratch and last score. That sharing is mandatory on this device: a
-  complete frontend emits an embedding in 37.9 ms against an 80 ms hop, so N frontends cannot keep
-  up, while N heads over the one embedding stream cost a fraction of a millisecond each. Per-hop
+  complete frontend took 37.9 ms per embedding on the RK3308 against an 80 ms hop (measured with the
+  earlier frequency-vectorised kernels; the current kernels are not yet measured on the device), so
+  N frontends cannot keep up, while N heads over the one embedding stream cost a fraction of a
+  millisecond each. Per-hop
   scoring of N heads allocates nothing; only the frontend keeps its pre-existing per-embedding
   allocation, which does not grow with N.
 - **Runtime policy.** Each word has its own consecutive-window streak and its own calibrated
