@@ -96,7 +96,9 @@ error rather than reinterpreted.
 - **Runtime gates.** Detection runs only on the declared processed tap, and pauses while the
   microphone is muted, while a training take is recording, and while any app an activation could
   address (the selected assistant **or** a bound app) holds capture or playback, including its
-  1.2-second tail. Activations keep the readiness, bounded pre-roll and mute semantics; manual
+  1.2-second tail. A mute or enablement transition resets the runner's context only when it happens
+  after the runner started; a runner built after enablement begins in the current generation and
+  does not reset on its first frame. Activations keep the readiness, bounded pre-roll and mute semantics; manual
   talk-button activation needs no trained keyword model.
 - **Storage.** Words live under `<data-dir>/wakeword/models/<id>.json`, one version-3 artifact per
   word. The file name stem is the identity used by the settings binding, the activation's
