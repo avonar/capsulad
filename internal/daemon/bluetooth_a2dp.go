@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -418,9 +419,26 @@ func (s *a2dpStream) start() error {
 	return nil
 }
 
+// a2dpUnpolledRetry is how long the reader waits before retrying a transport
+// that reported EAGAIN. That only happens when the descriptor could not be
+// registered with the runtime poller; a pollable transport parks inside Read
+// until a packet is ready, so this is a fallback, not the normal cadence.
+const a2dpUnpolledRetry = 10 * time.Millisecond
+
+// readTransport moves packets from the acquired transport to the decoder and
+// the mixer. AcquireA2DP hands over a non-blocking, poller-registered file, so
+// Read parks on the runtime poller between packets and wakes on data, error,
+// or Close. Every stop path closes the file, which ends this goroutine
+// promptly; a read failure stops the stream itself.
 func (s *a2dpStream) readTransport() {
 	buf := make([]byte, 4096)
 	logged := false
+	var retry *time.Timer
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	for {
 		n, err := s.transport.File.Read(buf)
 		if n > 0 {
@@ -431,11 +449,25 @@ func (s *a2dpStream) readTransport() {
 			s.d.logs.Infof("bluetooth", "", "A2DP first transport packet: %d bytes head=%x", n, buf[:min(n, 16)])
 		}
 		if err != nil {
+			if errors.Is(err, os.ErrClosed) {
+				// The owner closed the transport: stopWithRelease, or the
+				// acquire path discarding a stream that lost its generation
+				// (which then stops it without releasing the newer
+				// transport). The closer owns the teardown; stopping here
+				// could release a transport this stream no longer owns.
+				return
+			}
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				// Unpolled descriptor: wait on one reusable timer.
+				if retry == nil {
+					retry = time.NewTimer(a2dpUnpolledRetry)
+				} else {
+					retry.Reset(a2dpUnpolledRetry)
+				}
 				select {
 				case <-s.done:
 					return
-				case <-time.After(10 * time.Millisecond):
+				case <-retry.C:
 				}
 				continue
 			}

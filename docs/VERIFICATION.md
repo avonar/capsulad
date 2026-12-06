@@ -251,6 +251,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
   full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
   echo-suppressed display mirror.
+- The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
+  mode, block count, subband count, allocation method and rate at valid bitpools including the
+  edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
+  result. The A2DP reader is covered on host socket pairs only: it parks on the runtime poller,
+  `stop` ends it promptly, transport EOF still stops the stream, an owner's close of a superseded
+  transport does not release the newer one, and an unpolled descriptor falls back to a reusable
+  10 ms timer. Readiness wake-ups on the real L2CAP transport are not yet observed on the device.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).

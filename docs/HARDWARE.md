@@ -380,6 +380,9 @@ high-quality ceiling for 44.1 kHz joint stereo and every SBC source must support
 advertiseable value (some sources offer 250) buys no audible quality for SBC and only spends
 airtime. PA keeps app playback and the microphones. Negotiation reached CONFIGURED/OPEN and
 created a transport on hardware; audible parity with the vendor chain is a listening gate.
+The acquired transport fd is made non-blocking before it is wrapped, so the reader parks on the Go
+runtime poller between packets (no polling timer) and any stop path's `Close` wakes it. The decoder
+reuses its per-frame scratch; each packet allocates only the PCM slice handed to the mixer.
 
 **Volume.** The framework master is the listening level and the AVRCP absolute-volume register mirrors
 it in both directions. A volume the source reports (BlueZ `PropertiesChanged`, or the coalesced
