@@ -31,8 +31,23 @@ func New(prefix string) string {
 // daemon). Wall-clock values are avoided across the wire for ordering.
 type Clock struct {
 	origin time.Time
+	// manual, when set, replaces the monotonic source. Offline tools that replay
+	// recorded audio faster than real time use it to keep time-based policy
+	// (cooldowns) in stream time.
+	manual *atomic.Uint64
 }
 
 func NewClock() *Clock { return &Clock{origin: time.Now()} }
 
-func (c *Clock) NowNS() uint64 { return uint64(time.Since(c.origin).Nanoseconds()) }
+// NewManualClock returns a clock that only moves when Set is called.
+func NewManualClock() *Clock { return &Clock{manual: new(atomic.Uint64)} }
+
+// Set moves a manual clock to ns. It panics on a clock from NewClock.
+func (c *Clock) Set(ns uint64) { c.manual.Store(ns) }
+
+func (c *Clock) NowNS() uint64 {
+	if c.manual != nil {
+		return c.manual.Load()
+	}
+	return uint64(time.Since(c.origin).Nanoseconds())
+}
