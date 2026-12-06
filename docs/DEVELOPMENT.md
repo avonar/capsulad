@@ -860,7 +860,12 @@ The daemon keeps every log record (all severities, including app `stdout`/`stder
 file or archive at all. File writes happen on one writer goroutine, in record order, outside the
 lock every logger takes; at most 256 records wait for it, and if the flash stalls beyond that the
 writer appends a `logbus` WARN line with the number of records it could not write. An orderly
-shutdown drains the queue (bounded at 5 s). Read the full log from the running daemon with
+shutdown drains the queue (bounded at 5 s). Each app run's `stdout` and `stderr` together are
+limited to a burst of 200 lines and 20 lines/s, with one `supervisor` WARN summary of the
+suppressed lines at most every 10 s, so a print loop cannot cycle the ring in seconds; identical
+consecutive records within 10 s are collapsed into `last message repeated N times: …` (the summary
+keeps the record's severity, so a collapsed run of `ERROR`s leaves the first record and the count
+in the file). Read the full log from the running daemon with
 `capsulad-cli -data-dir DIR logs [-app ID] [-n N] [-timeout D]` (the `DiagnosticsService.WatchLogs`
 stream, which the Web UI log view also uses); it does not survive a daemon restart.
 

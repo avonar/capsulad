@@ -211,6 +211,14 @@ No line here is a device result. Host tests exercise the real framework code, fa
 loopback transports and fixtures; they prove decisions and digital content, not Linux sandboxing,
 physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 
+- Log bus (host unit tests with controlled clocks and barriers only, not measured on the device):
+  the 6000-record ring appends in O(1) once full (about 0.2 µs per record on the host against
+  0.1-0.2 ms with the old shift); file writes run on one writer outside the bus lock, in ring
+  order, behind a bounded queue whose overflow is counted in the file; per-run app output
+  limiting (burst 200, 20 lines/s, summaries) keeps a 10,000-line/s app within its budget without
+  evicting framework records or blocking the app's pipe; identical consecutive records collapse
+  into exact `last message repeated N times` counts, flushed on Close; a slow `WatchLogs` reader
+  is told how many records it lost.
 - The complete virtual backend covers segment display, RGB ring, contacts, keys and audio. The Go
   suites run with `-race` for the root module and the nested modules; the harness pinning and
   focused entry points are in [DEVELOPMENT.md](DEVELOPMENT.md#tests).

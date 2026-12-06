@@ -6,7 +6,6 @@
 package supervisor
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -360,9 +359,10 @@ func (s *Supervisor) start(m *manifest.Manifest, invocationID string) (*Run, boo
 		m.ID, runID, run.PID, m.Entrypoint.Runtime, run.Sandbox)
 	s.notifyState(snapshot)
 
+	lim := newOutputLimiter(s.logs, s.clock, m.ID, 2)
 	s.wg.Add(2)
-	go s.pump(run, stdout, "stdout")
-	go s.pump(run, stderr, "stderr")
+	go s.pump(run, stdout, "stdout", lim)
+	go s.pump(run, stderr, "stderr", lim)
 	s.wg.Add(1)
 	go s.wait(run, m)
 	return &snapshot, true, nil
@@ -426,17 +426,16 @@ func (s *Supervisor) releaseStartLocked(appID string, reservation *startReservat
 	close(reservation.done)
 }
 
-func (s *Supervisor) pump(run *Run, r io.Reader, stream string) {
+// pump forwards one of a run's output streams to the log bus, rate limited
+// per run (see output.go). It keeps draining the pipe whatever the limiter
+// decides, so a chatty app never blocks on a full pipe.
+func (s *Supervisor) pump(run *Run, r io.Reader, stream string, lim *outputLimiter) {
 	defer s.wg.Done()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 4096), 64*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if len(line) > 8000 {
-			line = line[:8000] + "…"
-		}
-		s.logs.Infof("app."+stream, run.AppID, "%s", line)
-	}
+	defer lim.streamDone()
+	component := "app." + stream
+	pumpOutput(r, lim, func(line string) {
+		s.logs.Infof(component, run.AppID, "%s", line)
+	})
 }
 
 func (s *Supervisor) wait(run *Run, m *manifest.Manifest) {

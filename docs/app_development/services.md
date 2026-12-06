@@ -622,7 +622,11 @@ no connected source is `FAILED_PRECONDITION`.
 `WatchLogsRequest` = `{app_id}`. An app may pass its own ID or empty (which is treated as its
 own); any other ID is `PERMISSION_DENIED`, and framework records stay administrator-only.
 
-`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`.
+`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`. The stream first
+replays the retained ring, then follows live records through a 128-record buffer; a reader that
+falls further behind loses records and is told so by a `logbus` `warn` record carrying the count.
+App output is rate limited and identical consecutive records are collapsed; see
+[lifecycle.md](lifecycle.md#what-the-app-sees-as-logs).
 `DiagnosticsSnapshot` = `{routed_resources[] (RoutingState), runs[] (AppRun),
 audio_streams[] ({stream_id, app_id, endpoint_id, input, indication_active,
 opened_monotonic_ns}), monotonic_time_ns}`.
