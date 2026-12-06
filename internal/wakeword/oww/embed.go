@@ -12,8 +12,10 @@ type layerSpec struct {
 	in, out        int
 	kh, kw         int
 	pt, pl, pb, pr int
-	weights        []float32 // [out][in][kh][kw]
+	weights        []float32 // [out][in][kh][kw]; nil when packed
 	bias           []float32
+	packKind       packedKind
+	packed         []float32 // [ocBlock][in][tap][convBlock], see conv.go
 
 	// leakyrelu / clamp floor
 	alpha, floor float32
@@ -45,17 +47,25 @@ func parseLayers(a *Assets) ([]layerSpec, error) {
 				pb: intOf(spec["pb"]), pr: intOf(spec["pr"]),
 			}
 			wName, _ := spec["w"].(string)
-			weights, ok := a.Tensor(wName)
-			if !ok {
-				return nil, fmt.Errorf("oww: missing %s", wName)
-			}
-			l.weights = weights
 			if bName, ok := spec["b"].(string); ok {
 				bias, ok := a.Tensor(bName)
 				if !ok {
 					return nil, fmt.Errorf("oww: missing %s", bName)
 				}
 				l.bias = bias
+			}
+			if p, ok := a.packed[wName]; ok {
+				l.packKind = packableShape(l.kh, l.kw, l.pt, l.pb, l.pl, l.pr, l.in, l.out, l.bias != nil)
+				if l.packKind == packedNone || len(p) != packedLen(l.in, l.out) {
+					return nil, fmt.Errorf("oww: %s is packed for a different layer shape", wName)
+				}
+				l.packed = p
+			} else {
+				weights, ok := a.Tensor(wName)
+				if !ok {
+					return nil, fmt.Errorf("oww: missing %s", wName)
+				}
+				l.weights = weights
 			}
 			layers = append(layers, l)
 		case "leakyrelu":
@@ -113,8 +123,9 @@ func (l *layerSpec) applyWindow(t tensor) tensor {
 		outN := t.n + l.pt + l.pb - l.kh + 1
 		outW := t.w + l.pl + l.pr - l.kw + 1
 		out := tensor{c: l.out, w: outW, n: outN, data: make([]float32, outN*l.out*outW)}
+		scratch := make([]float32, l.scratchLen(t.w))
 		for p := range outN {
-			l.convPosition(out.data[p*l.out*outW:], t.data, t.w, outW, p-l.pt)
+			l.convPosition(out.data[p*l.out*outW:], t.data, scratch, t.w, outW, p-l.pt)
 		}
 		return out
 	case "leakyrelu", "max":
@@ -134,28 +145,38 @@ func (l *layerSpec) applyWindow(t tensor) tensor {
 
 // convPosition computes every output channel for one time position. src holds
 // inW floats per source position and inPos is the first source position it
-// reads.
+// reads. scratch must hold scratchLen(inW) floats.
 //
-// The exported network only uses two convolution shapes in bulk: 3x1 (time)
-// and 1x3 (frequency). Both go through a batched kernel that loops channels,
-// taps and spatial lanes inside one call, so the per-tap function-call and Go
-// indexing overhead that dominated the profile disappears. Any other shape
-// (the 3x3 first layer, or a future asset) uses the generic per-tap path.
-// All paths accumulate in the same (channel, tap) order, so streaming and the
-// full-window reference stay bit-identical.
-func (l *layerSpec) convPosition(dst, src []float32, inW, outW, inPos int) {
-	if l.bias != nil && l.pt == 0 && l.pb == 0 && l.in > 0 && l.out > 0 && inW > 0 && outW > 0 {
-		off := inPos * l.in * inW
-		switch {
-		case l.kh == 3 && l.kw == 1 && l.pl == 0 && l.pr == 0:
-			convTime(dst, src[off:], l.weights, l.bias, l.in, l.out, inW, outW)
-			return
-		case l.kh == 1 && l.kw == 3 && l.pl == 1 && l.pr == 1:
-			convFreq(dst, src[off:], l.weights, l.bias, l.in, l.out, inW, outW)
-			return
-		}
+// The exported network uses two convolution shapes in bulk: 3x1 (time) and 1x3
+// (frequency). Layers of those shapes carry packed weights and go through the
+// output-channel-vectorised kernel in conv.go. The bias-free final 3x1 layer at
+// one bin has its own loop. Any other shape (the 3x3 first layer, or a future
+// asset) uses the generic per-tap path. Every path accumulates bias, then
+// (input channel, tap) in the same order for a given layer, so streaming and
+// the full-window reference stay bit-identical.
+func (l *layerSpec) convPosition(dst, src, scratch []float32, inW, outW, inPos int) {
+	switch l.packKind {
+	case packedTime:
+		convTimePacked(dst, src[inPos*l.in*inW:], l.packed, l.bias, l.in, l.out, outW)
+		return
+	case packedFreq:
+		convFreqPacked(dst, src[inPos*l.in*inW:], l.packed, l.bias, scratch, l.in, l.out, outW)
+		return
+	}
+	if l.bias == nil && l.kh == 3 && l.kw == 1 && l.pt == 0 && l.pb == 0 && l.pl == 0 && l.pr == 0 &&
+		inW == outW && outW > 0 && outW < 4 && inPos >= 0 {
+		convTimeNarrowNoBias(dst, src[inPos*l.in*inW:], l.weights, l.in, l.out, outW)
+		return
 	}
 	l.convGeneric(dst, src, inW, outW, inPos)
+}
+
+// scratchLen is the scratch size convPosition needs for an input width.
+func (l *layerSpec) scratchLen(inW int) int {
+	if l.packKind == packedFreq {
+		return l.in * (inW + 2)
+	}
+	return 0
 }
 
 // convGeneric is the portable per-tap fallback. Edge handling is hoisted out

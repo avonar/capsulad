@@ -25,6 +25,7 @@ type streamStage struct {
 type streamNet struct {
 	stages  []streamStage
 	mel     []float32 // WindowFrames * MelBins
+	scratch []float32 // padded rows for the frequency convolutions
 	started bool
 }
 
@@ -49,6 +50,7 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 			continue
 		}
 		st := streamStage{spec: l}
+		inW := w // this layer's input width
 		switch l.op {
 		case "conv":
 			rf += (l.kh - 1) * stride
@@ -70,6 +72,9 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 		st.pos = span/stride + 1
 		st.c, st.w = c, w
 		st.buf = make([]float32, st.pos*c*w)
+		if need := l.scratchLen(inW); need > len(n.scratch) {
+			n.scratch = make([]float32, need)
+		}
 		if len(n.stages) > 0 {
 			prev := &n.stages[len(n.stages)-1]
 			if (st.pos-1)*st.ratio+l.kh > prev.pos {
@@ -138,7 +143,7 @@ func (n *streamNet) compute(i, from, to int) {
 		dst := st.buf[pos:]
 		switch l.op {
 		case "conv":
-			l.convPosition(dst, src, inW, st.w, p*st.ratio-l.pt)
+			l.convPosition(dst, src, n.scratch, inW, st.w, p*st.ratio-l.pt)
 			for _, post := range st.post {
 				post.applyElementwise(dst[:st.c*st.w])
 			}
