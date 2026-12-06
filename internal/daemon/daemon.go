@@ -172,6 +172,8 @@ type Daemon struct {
 	ringSubmission ringSubmissionState
 	// output wakes the physical writer on state changes (output.go).
 	output outputSignal
+	// autoWake wakes the auto-brightness loop on a brightness-mode change.
+	autoWake wakeSignal
 
 	pres     *presentations.Manager
 	builtins *builtinProviders
