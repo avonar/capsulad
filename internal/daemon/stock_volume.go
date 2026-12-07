@@ -155,7 +155,11 @@ func stockEase(x float64) float64 {
 	for range 20 {
 		t := (lo + hi) / 2
 		xc := 3*(1-t)*(1-t)*t*0.25 + 3*(1-t)*t*t*0.25 + t*t*t
-		if xc < x { lo = t } else { hi = t }
+		if xc < x {
+			lo = t
+		} else {
+			hi = t
+		}
 	}
 	t := (lo + hi) / 2
 	return 3*(1-t)*(1-t)*t*0.1 + 3*(1-t)*t*t + t*t*t
@@ -164,20 +168,32 @@ func stockEase(x float64) float64 {
 func (a *stockVolumeAnimation) frame(pct int, elapsed time.Duration) ([12]backend.RGB, bool) {
 	if pct <= 0 {
 		i := sort.Search(len(a.muteTimes), func(i int) bool { return a.muteTimes[i] > elapsed }) - 1
-		if i < 0 { i = 0 }
-		if i >= len(a.mute) || elapsed >= a.muteTimes[len(a.muteTimes)-1]+a.muteTimes[len(a.muteTimes)-1]-a.muteTimes[len(a.muteTimes)-2] { return [12]backend.RGB{}, false }
+		if i < 0 {
+			i = 0
+		}
+		if i >= len(a.mute) || elapsed >= a.muteTimes[len(a.muteTimes)-1]+a.muteTimes[len(a.muteTimes)-1]-a.muteTimes[len(a.muteTimes)-2] {
+			return [12]backend.RGB{}, false
+		}
 		return a.mute[i], true
 	}
-	if pct > 100 { pct = 100 }
+	if pct > 100 {
+		pct = 100
+	}
 	const in, still, out = 330 * time.Millisecond, 270 * time.Millisecond, 730 * time.Millisecond
-	if elapsed >= in+still+out { return [12]backend.RGB{}, false }
-	target := (len(a.volume)-1)*pct/100
+	if elapsed >= in+still+out {
+		return [12]backend.RGB{}, false
+	}
+	target := (len(a.volume) - 1) * pct / 100
 	index := target
-	if elapsed < in { index = int(float64(target) * stockEase(float64(elapsed)/float64(in))) }
+	if elapsed < in {
+		index = int(float64(target) * stockEase(float64(elapsed)/float64(in)))
+	}
 	frame := a.volume[index]
 	if elapsed >= in+still {
 		level := 1 - float64(elapsed-in-still)/float64(out)
-		for i, c := range frame { frame[i] = backend.RGB{R: uint8(float64(c.R)*level), G: uint8(float64(c.G)*level), B: uint8(float64(c.B)*level)} }
+		for i, c := range frame {
+			frame[i] = backend.RGB{R: uint8(float64(c.R) * level), G: uint8(float64(c.G) * level), B: uint8(float64(c.B) * level)}
+		}
 	}
 	return frame, true
 }
@@ -185,16 +201,20 @@ func (a *stockVolumeAnimation) frame(pct int, elapsed time.Duration) ([12]backen
 // stockVolumeState is guarded by osdMu. The output loop is its sole frame
 // writer; no per-step timers or goroutines survive a superseding step.
 type stockVolumeState struct {
-	active bool
-	initial bool
-	pct int
+	active                      bool
+	initial                     bool
+	pct                         int
 	start, holdUntil, muteUntil time.Time
-	from, last [12]backend.RGB
+	from, last                  [12]backend.RGB
 }
 
 func (s *stockVolumeState) set(a *stockVolumeAnimation, pct int, now time.Time) {
-	if pct < 0 { pct = 0 }
-	if pct > 100 { pct = 100 }
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
 	if s.active && s.pct == pct {
 		if pct == 0 {
 			duration := a.muteTimes[len(a.muteTimes)-1] + a.muteTimes[len(a.muteTimes)-1] - a.muteTimes[len(a.muteTimes)-2]
@@ -210,7 +230,9 @@ func (s *stockVolumeState) set(a *stockVolumeAnimation, pct int, now time.Time) 
 	}
 	initial := !s.active
 	from := s.last
-	if initial { from = [12]backend.RGB{} }
+	if initial {
+		from = [12]backend.RGB{}
+	}
 	*s = stockVolumeState{active: true, initial: initial, pct: pct, start: now, from: from, last: from}
 	s.holdUntil = now.Add(600 * time.Millisecond)
 	if pct == 0 {
@@ -220,17 +242,27 @@ func (s *stockVolumeState) set(a *stockVolumeAnimation, pct int, now time.Time) 
 }
 
 func (s *stockVolumeState) sample(a *stockVolumeAnimation, now time.Time) ([12]backend.RGB, bool) {
-	if !s.active { return [12]backend.RGB{}, false }
+	if !s.active {
+		return [12]backend.RGB{}, false
+	}
 	elapsed := now.Sub(s.start)
-	if elapsed < 0 { elapsed = 0 }
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	if s.pct == 0 {
-		if !now.Before(s.muteUntil) { return [12]backend.RGB{}, false }
+		if !now.Before(s.muteUntil) {
+			return [12]backend.RGB{}, false
+		}
 		frame, ok := a.frame(0, elapsed)
-		if !ok { frame = a.mute[len(a.mute)-1] }
+		if !ok {
+			frame = a.mute[len(a.mute)-1]
+		}
 		s.last = frame
 		return frame, true
 	}
-	if !now.Before(s.holdUntil.Add(730 * time.Millisecond)) { return [12]backend.RGB{}, false }
+	if !now.Before(s.holdUntil.Add(730 * time.Millisecond)) {
+		return [12]backend.RGB{}, false
+	}
 	target := a.volume[(len(a.volume)-1)*s.pct/100]
 	frame := target
 	if elapsed < 330*time.Millisecond {
@@ -238,19 +270,19 @@ func (s *stockVolumeState) sample(a *stockVolumeAnimation, now time.Time) ([12]b
 		if s.initial {
 			frame = a.volume[int(float64((len(a.volume)-1)*s.pct/100)*mix)]
 		} else {
-		for i, to := range target {
-			from := s.from[i]
-			frame[i] = backend.RGB{
-				R: uint8(float64(from.R) + (float64(to.R)-float64(from.R))*mix),
-				G: uint8(float64(from.G) + (float64(to.G)-float64(from.G))*mix),
-				B: uint8(float64(from.B) + (float64(to.B)-float64(from.B))*mix),
+			for i, to := range target {
+				from := s.from[i]
+				frame[i] = backend.RGB{
+					R: uint8(float64(from.R) + (float64(to.R)-float64(from.R))*mix),
+					G: uint8(float64(from.G) + (float64(to.G)-float64(from.G))*mix),
+					B: uint8(float64(from.B) + (float64(to.B)-float64(from.B))*mix),
+				}
 			}
-		}
 		}
 	} else if now.After(s.holdUntil) {
 		level := 1 - float64(now.Sub(s.holdUntil))/float64(730*time.Millisecond)
 		for i, c := range frame {
-			frame[i] = backend.RGB{R: uint8(float64(c.R)*level), G: uint8(float64(c.G)*level), B: uint8(float64(c.B)*level)}
+			frame[i] = backend.RGB{R: uint8(float64(c.R) * level), G: uint8(float64(c.G) * level), B: uint8(float64(c.B) * level)}
 		}
 	}
 	s.last = frame
