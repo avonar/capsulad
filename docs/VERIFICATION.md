@@ -43,9 +43,104 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Script hosts | Device: QuickJS run; MicroPython reached `APP_READY` | What a MicroPython app does after readiness on the unit | [app_development/manifest.md](app_development/manifest.md) |
 | Personal wakewords | Device: native training and replay | Per-word acoustic acceptance, daily false-alarm rate, multi-word cadence on the RK3308 | [WAKEWORD.md](WAKEWORD.md#numerical-and-device-evidence) |
 | Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY` | Radio playback, real MQTT broker, install-while-stopped | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
+| Online provenance verifier | Host: verifier and deployment-tooling tests, byte-identical prebuilt archives, signed packaged-handler smoke, Go-to-Node signature and nonce exchange, live GitHub/Sigstore evidence fixtures | No Vercel deployment or physical-device signing check observed; response signatures are not remote-execution proof | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
+| Install-time provenance and consent | Host: digest-bound confirmation and receipt regressions, CLI terminal acceptance/decline, signed-in Chromium simulator upload and daemon restart with the fixture verifier stopped | No physical-device install or production-verifier result | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation) |
 | AirPlay 2 receiver | Host only | No real sender, no acoustic output, no device run | [apps/airplay/README.md](../apps/airplay/README.md) |
 | Networking SDK | Host only | Device DNS, trust store, LAN listeners and mDNS visibility | [app_development/network.md](app_development/network.md) |
 | Amlogic A113X | Image and host only | No Amlogic unit probed | [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux) |
+
+## Online provenance verifier
+
+This row is deliberately narrow. It records upstream and source evidence for the optional
+verifier, not a deployed-service result.
+
+### Response authentication
+
+- **Host only.** An actual Go client accepted a nonce-bound response from the Node verifier over
+  loopback using an ephemeral P-384 key. Focused Go race tests reject unsigned, altered,
+  wrong-key and replayed responses and cover the downgrade of historical verified receipts.
+- The verifier and deployment-tooling suites passed (76 and 18 tests). Two prebuilt archives were
+  byte-identical; the extracted handler's smoke test verified its signed metadata and nonce-bound
+  validation errors. The production pin matched the generated public key. No production key was
+  used in the test servers, and no Vercel deployment was run.
+
+### Install-time checks and confirmation
+
+- **Signed-in Chromium on the host simulator.** An unattested native upload showed the exact
+  warning. Cancel left no installed package, receipt or staging tree. **Install anyway** installed
+  it and wrote a digest-bound receipt. A native upload receiving a verified fixture response
+  installed without a warning. App Details still showed Verified and the signer metadata after
+  restarting the daemon with the same configured verifier origin but no verifier listening.
+- **Fixture limit.** The loopback verifier checked a signed private GitHub fixture with pinned
+  roots, but the harness substituted the new executable's digest into the verified response.
+  The run proves the install, receipt, restart and UI behavior, not that GitHub attested the
+  simulator executable or that a Vercel deployment served the result.
+- **CLI and transport.** The CLI warning was exercised in a host PTY for both answers.
+  Focused Go checks cover digest mismatch, receipt replacement and local restore, plus upload,
+  URL, catalog and MCP confirmation transport. No physical device was involved.
+
+### Verifier evidence
+
+- **Observed in the release workflows.** `.github/workflows/release-core.yml` and
+  `.github/workflows/release-apps.yml` both grant `attestations: write` and run
+  `actions/attest-build-provenance@v2`. The core workflow's current subject list is `dist/*` plus
+  `build/gnu/release/bin/capsulad` and `build/musl/release/bin/capsulad`; the executable subjects
+  are what built-in Clock/Ring look up through `first_party_core`. The app workflow attests its
+  `dist/*` archives, which is what `first_party_app` looks up. These are source inspections; a
+  release run has not yet produced attestations under the changed core subject list.
+- **Observed in source.** `provenance/verify.mjs` implements the three request kinds, validates the
+  request shape, looks up official first-party attestations through the GitHub API, verifies
+  bundles with `@sigstore/verify` against the public-good root or GitHub's pinned private TUF root,
+  and returns the four documented statuses. Private evidence requires an RFC 3161 timestamp; public
+  evidence requires transparency-log and certificate-transparency proof.
+  `internal/daemon/provenance.go` hashes the applicable local subject, sends no package or
+  executable bytes, and maps `verified`/`not_found`/`verification_failed`/`unavailable` to the
+  framework status vocabulary. Source inspection only.
+- **Reported test and live-fixture evidence.** The verifier implementation reports 69 green tests,
+  the deployment tooling reports 14 green tests, and the host Go and Web suites pass. Live runtime
+  checks cover a public fixture `malancas/attest-demo` whose signer is the reusable workflow
+  `github/artifact-attestations-workflows`, and a signed private fixture `actions/attest-demo`
+  verified through the private trust path. These are reported results, not a re-run recorded here.
+- **Observed in the deployment workflows.** `.github/workflows/provenance-ci.yml` runs the verifier
+  tests, deployment-tooling tests, pin checks, a deterministic rebuild comparison and a packaged
+  handler smoke. `.github/workflows/provenance-deploy.yml` requires the default branch, uses
+  `PROVENANCE_PRODUCTION_URL`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` with the
+  `provenance-production` environment's `VERCEL_TOKEN`, verifies its downloaded artifact with a
+  pinned signer workflow/source digest/GitHub-hosted-runner restriction, deploys the prebuilt
+  Build Output with `--prod --skip-domain`, smokes the immutable URL, promotes, smokes production,
+  and attests and publishes a receipt. No workflow run or deployment is recorded here.
+- **Observed browser UI proof (simulator + loopback fixture).** A real signed-in Chromium run
+  against the simulator and a loopback fixture verifier made no verifier POSTs for the App Details
+  initial snapshot, cached watcher rebuilds or settings reopen. The explicit **Verify build
+  provenance** action showed a pending state, then **Verified** with digest, repository,
+  `workflow@ref` and commit. A fixture `503` produced a distinct **Unverified** state. A mocked
+  20 s upstream produced a persistent **Unverified** timeout at about 12 s with no stale identity.
+  Cancelling an in-flight refresh preserved the previous **Verified** result and produced no late
+  update. The fixture, process and browser tab were cleaned up. This is UI and fixture behavior; it
+  is not signing proof, a real attestation result, Vercel execution or device behavior.
+- **Reported deployment-tooling evidence.** The deployment implementation reports deterministic
+  archive comparisons, actionlint and pin checks, and a positive live smoke through the actual
+  packaged Node handler. A real packaged verifier also passed build → `cmp` → extract smoke on the
+  host. These are host observations, not a Vercel deployment or proof of remote execution.
+- **Observed archive reproduction.** Repacking the archived AirPlay package tree with the pinned
+  Go 1.22.6 packager toolchain reproduced the published archive digest
+  `b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`. This is host evidence for
+  the canonical digest identity used by `first_party_app`, not a device or verifier result.
+- **Read-only upstream observation.** A public GitHub REST attestation lookup
+  (`GET https://api.github.com/repos/m4l3vich/capsulad/attestations/sha256:b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`)
+  returned an attestation for the released app archive
+  `gnu__org.capsulad.airplay-0.1.0.tar.gz`, SHA-256
+  `b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`. This is an observation of
+  GitHub's published data, not a result produced by the verifier.
+- **Not observed.** No Vercel deployment, no live response from
+  `https://capsulad-provenance.vercel.app`, no device-side online check, and no browser run against
+  a deployed verifier. No test of selective behavior or remote execution is recorded here. The
+  repository does not claim the verifier is deployed or that the host is reachable.
+- **Therefore.** Online provenance has host test, live public/private fixture and signed-in
+  simulator UI proof against a loopback fixture, but its public deployment is unobserved at this
+  proof level. A `verified` status from an unobserved deployment is not evidence for this
+  repository's record; independent auditors should use `gh attestation verify` against GitHub as
+  described in [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#independent-audit).
 
 ## Verified on Capsula Mini rev 4
 
@@ -456,9 +551,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   The daemon dependency list no longer contains Sigstore, and the inspected daemon binary does
   not link the fitter. These are build artifacts, not device RSS.
 
-The current daemon reports **Unverified** for all installed apps. A simulator gRPC regression
-covers a native package with declared evidence, a native package without it, a built-in app, and
-an unknown app ID.
+Provenance behavior is recorded separately under
+[Online provenance verifier](#online-provenance-verifier); it is not part of the idle-work
+evidence above.
 
 ## Open gates
 

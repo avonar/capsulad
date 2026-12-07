@@ -495,7 +495,9 @@ name = "note"
 type = "text"
 `),
 	})
-	replacement := packageArchiveForTest(t, packageDirForTest(t, appID, "2.0.0", "replacement"))
+	replacementDir := packageDirForTest(t, appID, "2.0.0", "replacement")
+	replacementDigest := packageDigestForTest(t, replacementDir)
+	replacement := packageArchiveForTest(t, replacementDir)
 	defer cancel()
 
 	first, _, spawned, err := d.Launch(appID, nil)
@@ -540,7 +542,7 @@ type = "text"
 	}
 	install := make(chan error, 1)
 	go func() {
-		_, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement))
+		_, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement), replacementDigest)
 		install <- err
 	}()
 	select {
@@ -643,7 +645,8 @@ abi = "linux-musl"
 		t.Fatal(err)
 	}
 	archive := packageArchiveForTest(t, dir)
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive)); err != nil {
+	digest := packageDigestForTest(t, dir)
+	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive), digest); err != nil {
 		t.Fatalf("replace before recovery: %v", err)
 	}
 	releaseOnce.Do(func() { close(release) })

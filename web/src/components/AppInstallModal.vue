@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ModalDialog from '../components/ModalDialog.vue'
 import Icon from '../components/Icon.vue'
@@ -42,9 +42,28 @@ const catalogError = ref('')
 const catalogBusy = ref(false)
 const fileInput = useTemplateRef('fileInput')
 
-let activeController = null
+// The daemon may refuse a native package that has no GitHub build evidence.
+// The consent dialog keeps the exact source that produced the challenge, so
+// "Install anyway" retries those bytes (or that URL/offer) with the validated
+// digest; a changed source is refused by the daemon instead of inheriting the
+// approval.
+const provenance = ref(null)
+const provenanceBusy = ref(false)
+const provenanceCancel = useTemplateRef('provenanceCancel')
 
-const busy = computed(() => fileBusy.value || urlBusy.value || catalogBusy.value)
+let activeController = null
+let attemptSerial = 0
+
+function nextAttempt() {
+  attemptSerial += 1
+  return attemptSerial
+}
+
+function currentAttempt(generation) {
+  return generation === attemptSerial
+}
+
+const busy = computed(() => fileBusy.value || urlBusy.value || catalogBusy.value || provenanceBusy.value)
 
 const storagePercent = computed(() => {
   if (!storage.value?.available) return null
@@ -88,6 +107,7 @@ async function loadStorage() {
 
 onMounted(() => { loadStorage(); loadCatalog() })
 onUnmounted(() => {
+  attemptSerial += 1
   storageController.abort()
   activeController?.abort()
 })
@@ -121,15 +141,21 @@ async function installCatalog(offer) {
   if (busy.value) return
   error.value = ''
   catalogBusy.value = true
+  const generation = nextAttempt()
   const controller = new AbortController()
   activeController = controller
   try {
     const result = await installOfficialApp(offer.id, offer.version, offer.token, { signal: controller.signal })
+    if (!currentAttempt(generation)) return
     emit('installed', result)
     emit('close')
-  } catch (err) { reportFailure(err) } finally {
+  } catch (err) {
+    if (!currentAttempt(generation)) return
+    if (openProvenance(err, { kind: 'catalog', offer })) return
+    reportFailure(err)
+  } finally {
     if (activeController === controller) activeController = null
-    catalogBusy.value = false
+    if (currentAttempt(generation)) catalogBusy.value = false
   }
 }
 function cancelled(err) {
@@ -144,7 +170,16 @@ function beforeClose() {
 
 function cancelInstall() {
   if (!busy.value) return
+  attemptSerial += 1
   activeController?.abort()
+  activeController = null
+  // The superseded attempt's handlers ignore their late result, so the dialog
+  // must release its own busy state here instead of waiting for that finally.
+  fileBusy.value = false
+  urlBusy.value = false
+  catalogBusy.value = false
+  provenanceBusy.value = false
+  provenance.value = null
 }
 
 function reportFailure(err) {
@@ -154,6 +189,82 @@ function reportFailure(err) {
   }
   error.value = err?.message || t('install.failed')
   notify.error(error.value)
+}
+
+// openProvenance shows the consent dialog only for the daemon's structured
+// challenge with a real digest. A malformed or incomplete refusal stays an
+// ordinary error, so there is no path to "Install anyway" without the bytes
+// that refusal identified.
+function openProvenance(err, source) {
+  if (!err?.confirmationRequired || !err.artifactSha256) return false
+  error.value = ''
+  provenance.value = {
+    appName: String(err.appName || '').trim() || t('install.thisApplication'),
+    artifactSha256: String(err.artifactSha256),
+    source
+  }
+  provenanceBusy.value = false
+  nextTick(() => provenanceCancel.value?.focus())
+  return true
+}
+
+// Cancelling the consent prompt changes nothing: the challenge response is
+// already finished, and no pending upload, staging tree or URL fetch remains.
+function dismissProvenance() {
+  attemptSerial += 1
+  activeController?.abort()
+  activeController = null
+  provenanceBusy.value = false
+  provenance.value = null
+}
+
+// confirmProvenanceInstall retries the exact source with the digest the daemon
+// validated. The daemon compares it with the freshly staged bytes, so a file
+// or URL that changed since the challenge is refused instead of installed.
+async function confirmProvenanceInstall() {
+  const challenge = provenance.value
+  if (!challenge || provenanceBusy.value) return
+  provenanceBusy.value = true
+  const generation = nextAttempt()
+  const controller = new AbortController()
+  activeController = controller
+  try {
+    let result
+    if (challenge.source.kind === 'file') {
+      progress.value = 0
+      result = await installPackage(challenge.source.file, {
+        signal: controller.signal,
+        confirmedUnattestedSha256: challenge.artifactSha256,
+        onProgress(value) {
+          progress.value = value
+        }
+      })
+      progress.value = 1
+    } else if (challenge.source.kind === 'url') {
+      result = await installPackageFromURL(challenge.source.url, {
+        signal: controller.signal,
+        confirmedUnattestedSha256: challenge.artifactSha256
+      })
+    } else {
+      result = await installOfficialApp(
+        challenge.source.offer.id,
+        challenge.source.offer.version,
+        challenge.source.offer.token,
+        { signal: controller.signal, confirmedUnattestedSha256: challenge.artifactSha256 }
+      )
+    }
+    if (!currentAttempt(generation)) return
+    provenance.value = null
+    emit('installed', result)
+    emit('close')
+  } catch (err) {
+    if (!currentAttempt(generation)) return
+    provenance.value = null
+    reportFailure(err)
+  } finally {
+    if (activeController === controller) activeController = null
+    if (currentAttempt(generation)) provenanceBusy.value = false
+  }
 }
 
 async function installFile(file) {
@@ -167,6 +278,7 @@ async function installFile(file) {
   error.value = ''
   progress.value = 0
   fileBusy.value = true
+  const generation = nextAttempt()
   const controller = new AbortController()
   activeController = controller
   try {
@@ -176,14 +288,17 @@ async function installFile(file) {
         progress.value = value
       }
     })
+    if (!currentAttempt(generation)) return
     progress.value = 1
     emit('installed', result)
     emit('close')
   } catch (err) {
+    if (!currentAttempt(generation)) return
+    if (openProvenance(err, { kind: 'file', file })) return
     reportFailure(err)
   } finally {
     if (activeController === controller) activeController = null
-    fileBusy.value = false
+    if (currentAttempt(generation)) fileBusy.value = false
   }
 }
 
@@ -197,17 +312,22 @@ async function installFromURL() {
   }
   error.value = ''
   urlBusy.value = true
+  const source = url.value.trim()
+  const generation = nextAttempt()
   const controller = new AbortController()
   activeController = controller
   try {
-    const result = await installPackageFromURL(url.value.trim(), { signal: controller.signal })
+    const result = await installPackageFromURL(source, { signal: controller.signal })
+    if (!currentAttempt(generation)) return
     emit('installed', result)
     emit('close')
   } catch (err) {
+    if (!currentAttempt(generation)) return
+    if (openProvenance(err, { kind: 'url', url: source })) return
     reportFailure(err)
   } finally {
     if (activeController === controller) activeController = null
-    urlBusy.value = false
+    if (currentAttempt(generation)) urlBusy.value = false
   }
 }
 
@@ -374,5 +494,40 @@ function onDrop(event) {
         {{ $t('install.cancelInstall') }}
       </button>
     </div>
+  </ModalDialog>
+
+  <!-- The daemon has already discarded the staging tree and released the
+       upload slot. This prompt only decides whether the same validated bytes
+       may be installed; Cancel leaves the device unchanged. -->
+  <ModalDialog
+    v-if="provenance"
+    :title="$t('install.provenanceTitle')"
+    max-width="max-w-lg"
+    :before-close="() => !provenanceBusy"
+    @close="dismissProvenance"
+  >
+    <p class="text-sm">{{ $t('install.provenanceWarning') }}</p>
+    <p class="mt-3 text-sm">{{ $t('install.provenanceQuestion', { application_name: provenance.appName }) }}</p>
+    <template #footer>
+      <button
+        ref="provenanceCancel"
+        type="button"
+        class="btn btn-ghost"
+        autofocus
+        data-provenance-cancel
+        @click="dismissProvenance"
+      >
+        {{ $t('common.cancel') }}
+      </button>
+      <button
+        type="button"
+        class="btn btn-warning"
+        :disabled="provenanceBusy"
+        :aria-busy="provenanceBusy"
+        @click="confirmProvenanceInstall"
+      >
+        {{ $t('install.installAnyway') }}
+      </button>
+    </template>
   </ModalDialog>
 </template>

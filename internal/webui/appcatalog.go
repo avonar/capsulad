@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"capsulad/internal/artifact"
@@ -69,9 +70,10 @@ func (s *Server) appCatalog(w http.ResponseWriter, r *http.Request) {
 func (s *Server) installCatalogApp(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(packageUploadReadBudget))
 	var req struct {
-		ID      string `json:"id"`
-		Version string `json:"version"`
-		Token   string `json:"token"`
+		ID                        string `json:"id"`
+		Version                   string `json:"version"`
+		Token                     string `json:"token"`
+		ConfirmedUnattestedSHA256 string `json:"confirmed_unattested_sha256"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -121,7 +123,8 @@ func (s *Server) installCatalogApp(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "Unable to read the official package")
 			return
 		}
-		res, err := s.InstallOfficial(r.Context(), f, offer.ID, offer.Version)
+		res, err := s.InstallOfficial(r.Context(), f, offer.ID, offer.Version,
+			strings.TrimSpace(req.ConfirmedUnattestedSHA256))
 		if err != nil {
 			s.writePackageError(w, err)
 			return

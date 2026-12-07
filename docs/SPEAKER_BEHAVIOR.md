@@ -83,8 +83,59 @@ feedback.
   share one disk write per 1.5-second window, and an orderly shutdown saves a pending level.
   An abrupt power loss before the write can restore the previous saved level. A volume-only write
   validates only the volume field, so a stale unrelated provider selection cannot block it.
-- **Build provenance.** App details report **Unverified** for installed apps. The daemon does not
-  run a verifier, and the status does not block installation or launch.
+- **Build provenance.** App details show a status badge, detail, subject SHA-256 and, when known,
+  the verified caller/source repository, workflow and commit. Verification is opt-in through
+  the daemon's `-provenance-verifier` setting, `CAPSULAD_PROVENANCE_VERIFIER`, or a single
+  HTTPS-origin line in `<data-dir>/security/provenance-verifier`; the flag wins over the
+  environment, which wins over the file, and an explicitly empty flag or environment disables it.
+  Only an HTTPS origin is accepted (plain HTTP only for a loopback test verifier), an invalid value
+  warns and disables it, and no host is trusted by default.
+  All `TOPIC_APPLICATION` snapshots and watchers show the cached result and never wait for the
+  verifier. App Details provides a **Verify build provenance** button that requests one bounded
+  fresh check, shows a cancellable pending state, and returns `provenance_checked` on success; the
+  client then refreshes a cache-only snapshot and watcher revisions keep a stale rebuild from
+  replacing a newer view. `capsulad-cli app provenance` is the CLI equivalent. App launch and other
+  lifecycle actions never wait for it; only the bounded install-time check described below does.
+  The check covers the canonical archive digest for an official first-party package, the core
+  executable's attestation for built-in Clock and Ring, or the declared bundle for a third-party
+  native package. A verified attestation shows **Verified**; no matching evidence (including an
+  older release without attestation) shows **Not provided**; a rejected attestation or malformed
+  declared evidence shows **Verification failed**; an unconfigured or unreachable verifier shows
+  **Unverified**. Stored verified evidence is downgraded if its verifier is disabled or its origin
+  changes. These statuses never block launch or service access.
+  Verified provenance is evidence of build origin and integrity under the configured trust policy,
+  not a promise that the software is safe. See [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
+- **Install provenance check and confirmation.** When an online verifier is configured, installing
+  or replacing a package runs one bounded check against the exact staged artifact before the
+  atomic swap. The check never modifies the staged tree, the previous installation or app
+  settings; a verifier timeout, outage or unauthenticated response yields unverified.
+  Cancelling before commit leaves the previous installation untouched. A successful install
+  records the outcome durably against the exact installed bytes, outside the package directory.
+  The record survives a daemon restart and a device reboot; replacing the app with different
+  bytes, including the same ID and version,
+  invalidates it, and uninstalling removes it. Installation remains an integrity and format gate;
+  evidence itself never decides installation, though a native artifact without readable evidence
+  requires explicit consent. No result changes launch, sandboxing, routing or service access.
+  A native executable package whose exact staged artifact has no actually readable attached
+  `[github_attestation]` bundle and no successful externally verified official evidence requires
+  an explicit confirmation in the Web UI and in the CLI; with no verifier configured, no external
+  official evidence can be obtained, so such a native package takes this path. The warning is
+  exactly:
+
+  > This application is a binary executable without GitHub build attestations. Its source code
+  > and build process cannot be independently verified, which may pose a risk to your privacy.
+  >
+  > Are you sure you want to install {application_name}?
+
+  `{application_name}` is the manifest display name. Cancel or **No** is the safe default; a
+  dismissed dialog, declined prompt, end of input or non-interactive caller without the explicit
+  override installs nothing. A script package never receives this missing-evidence warning, and a
+  package with an actually readable attached bundle is evaluated against it instead. The
+  acknowledgement is bound to the exact staged digest: a retry with different bytes is rejected and
+  needs a new install attempt. The CLI override for a deliberate non-interactive install is
+  `capsulad-cli app install PATH -allow-unattested`; an automated release installer that trusts
+  its SHA-pinned first-party artifact does not prompt. The wire contract is in
+  [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation).
 - **Provider stop and recovery.** A killed, crashed or framework-disconnected selected default
   provider (display, ring or assistant) is restarted immediately; later abnormal exits back off
   1/2/4/8 s and the manifest does not need `restart_on_failure`. Backoff resets only after 30 s of

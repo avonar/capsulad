@@ -60,6 +60,14 @@ func TestGeneratePassword(t *testing.T) {
 	}
 }
 
+func TestAppInstallArgsCarryExplicitNonInteractiveOptIn(t *testing.T) {
+	got := strings.Join(AppInstallArgs("capsulad-cli", "/data/capsdemo", "/run/apps/app.tar.gz"), " ")
+	want := "capsulad-cli -data-dir /data/capsdemo app install /run/apps/app.tar.gz -allow-unattested"
+	if got != want {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
+
 func TestSelectedAppsOrderAndUnknown(t *testing.T) {
 	apps, err := SelectedApps(map[string]bool{
 		"org.capsulad.simon":   true,

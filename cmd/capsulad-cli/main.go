@@ -134,14 +134,17 @@ Commands:
                                  (-web-url default: https://127.0.0.1:8443; the CLI mints
                                  and revokes a short-lived operator key per call)
   app list                       installed applications
-  app install PATH               install or atomically replace a package (dir or .tar.gz);
-                                 activated immediately when capsulad is running
+  app install PATH [-allow-unattested]  install or atomically replace a package;
+                                 activated immediately when capsulad is running.
+                                 A native package without GitHub build attestations
+                                 asks first; -allow-unattested is the explicit
+                                 non-interactive opt-in.
   app package DIR [-out FILE]    write the canonical .tar.gz artifact
   app remove ID                  uninstall an application (refused while it runs)
   app start ID [NAME=VALUE ...]  launch or deliver an invocation
   app stop RUN_ID                request graceful stop
   app runs [ID]                  list supervised runs
-  app provenance ID              computed native-binary provenance status
+  app provenance ID              check build provenance (requires a configured verifier)
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
@@ -354,10 +357,20 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 	args = args[1:]
 	switch sub {
 	case "install":
-		if len(args) == 0 {
-			return fmt.Errorf("usage: capsulad-cli app install PATH")
+		fs := flag.NewFlagSet("app install", flag.ContinueOnError)
+		allowUnattested := fs.Bool("allow-unattested", false, "install a package without build attestations without asking (non-interactive use only)")
+		positional, err := parseSubcommandFlags(fs, args)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
 		}
-		return installAppPackage(args[0], dataDir, socket, nativeLibDir)
+		if len(positional) != 1 {
+			return fmt.Errorf("usage: capsulad-cli app install PATH [-allow-unattested]")
+		}
+		return installAppPackage(positional[0], dataDir, socket, nativeLibDir,
+			installOptions{allowUnattested: *allowUnattested})
 	case "package":
 		return runAppPackage(args)
 	case "remove":
@@ -373,7 +386,14 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 		return err
 	}
 	defer conn.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	// An explicit provenance check can hash a large package and wait for the
+	// verifier, so it gets a deadline longer than the daemon's internal 12 s
+	// budget. Other app commands stay at the short control-plane deadline.
+	appTimeout := 8 * time.Second
+	if sub == "provenance" {
+		appTimeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), appTimeout)
 	defer cancel()
 	appsvc := frameworkv1.NewApplicationServiceClient(conn)
 	switch sub {
@@ -431,13 +451,24 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 		if len(args) == 0 {
 			return fmt.Errorf("usage: capsulad-cli app provenance ID")
 		}
-		res, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: args[0]})
+		// This is an explicit operator check, so allow one bounded verifier
+		// lookup even when the Web UI last cached an unavailable outcome.
+		res, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: args[0], Refresh: true})
 		if err != nil {
 			return err
 		}
 		fmt.Printf("%s: %s\n%s\n", res.AppId, res.Status, res.Detail)
 		if res.SubjectSha256Hex != "" {
 			fmt.Printf("subject sha256: %s\n", res.SubjectSha256Hex)
+		}
+		if res.VerifiedRepository != "" {
+			fmt.Printf("repository: %s\n", res.VerifiedRepository)
+		}
+		if res.VerifiedWorkflow != "" {
+			fmt.Printf("workflow: %s\n", res.VerifiedWorkflow)
+		}
+		if res.VerifiedCommitSha != "" {
+			fmt.Printf("commit: %s\n", res.VerifiedCommitSha)
 		}
 		return nil
 	default:

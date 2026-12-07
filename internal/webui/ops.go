@@ -68,7 +68,7 @@ var browserOperationVocabulary = []string{
 	"settings", "launch", "stop", "action", "app_settings", "media",
 	"bluetooth", "record_sample", "delete_sample", "train",
 	"cancel_training", "clock", "create_api_key", "revoke_api_key", "wifi",
-	"false_detection", "delete_wakeword",
+	"false_detection", "delete_wakeword", "verify_provenance",
 }
 
 // dispatch is an explicit allowlist: each typed command maps to one fixed
@@ -114,6 +114,8 @@ func (s *Server) dispatch(c opSink, reqID uint64, cmd *webv1.Command, ctx contex
 		s.opFalseDetection(c, reqID, op.FalseDetection)
 	case *webv1.Command_DeleteWakeword:
 		s.opDeleteWakeword(c, reqID, op.DeleteWakeword)
+	case *webv1.Command_VerifyProvenance:
+		s.opVerifyProvenance(c, reqID, op.VerifyProvenance, ctx)
 	default:
 		c.sendError(reqID, webv1.ErrorCode_ERROR_CODE_FORBIDDEN, "operation is not in the browser allowlist")
 	}
@@ -318,6 +320,28 @@ func (s *Server) opSettings(c opSink, reqID uint64, upd *webv1.SettingsUpdate) {
 		Revision: saved.GetRevision(), Message: message, Warning: warning,
 	}}})
 	c.sendEvent(&webv1.Event{Topic: webv1.Topic_TOPIC_SETTINGS, Body: &webv1.Event_Settings{Settings: view}})
+}
+
+// opVerifyProvenance is the explicit online check behind the app-details
+// control. Snapshots never trigger it; the caller may cancel it, which cancels
+// the daemon's bounded hash and verifier request.
+func (s *Server) opVerifyProvenance(c opSink, reqID uint64, req *webv1.VerifyProvenance, parent context.Context) {
+	appID := strings.TrimSpace(req.GetAppId())
+	if appID == "" {
+		c.sendError(reqID, errInvalid, "app id is required")
+		return
+	}
+	// The daemon check is capped at 12 s; leave margin but remain shorter than
+	// the browser request timeout.
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	_, err := frameworkv1.NewApplicationServiceClient(s.Conn).GetBinaryProvenance(ctx,
+		&frameworkv1.GetBinaryProvenanceRequest{AppId: appID, Refresh: true})
+	if err != nil {
+		c.sendError(reqID, classifyError(err), rpcMessage(err))
+		return
+	}
+	c.sendResult(reqID, &webv1.Result{Value: &webv1.Result_ProvenanceChecked{ProvenanceChecked: &webv1.Empty{}}})
 }
 
 func (s *Server) opLaunch(c opSink, reqID uint64, launch *webv1.LaunchApp) {

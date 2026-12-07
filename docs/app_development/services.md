@@ -344,7 +344,7 @@ the app bus; see [lifecycle.md](lifecycle.md#assistant-activations).
 |---|---|---|---|
 | `ListApplications` | unary | any local caller | Installed apps with lifecycle metadata. |
 | `ListRuntimes` | unary | any local caller | Which runtimes the daemon can run. |
-| `GetBinaryProvenance` | unary | any local caller | `PROVENANCE_UNVERIFIED` for installed apps, without verification metadata; `NOT_FOUND` for unknown IDs. |
+| `GetBinaryProvenance` | unary | any local caller | Computed provenance status and evidence metadata for an installed app; `NOT_FOUND` for unknown IDs. |
 | `Launch` | unary | administrator | Start a run or deliver an invocation. |
 | `Stop` | unary | administrator | Graceful stop of one run. |
 | `ListRuns` | unary | app scope (own app) or administrator | Runs. |
@@ -373,12 +373,18 @@ channel. A supervised app calling either RPC is `PERMISSION_DENIED` before a byt
 path is touched.
 
 `InstallApplicationRequest` is a client stream whose **first** message is
-`InstallApplicationOpen{file_name}` (diagnostics only — the daemon never installs from a
-client-named location) and whose remaining messages carry `content` bytes of one gzip-compressed
-tar. Chunk boundaries carry no meaning; the concatenation is the artifact described in
-[packaging-deployment.md](packaging-deployment.md#artifact-format). The compressed stream is
-bounded at 65 MiB and the unpacked tree at the pinned package budget, so a client cannot make the
-device buffer an unbounded upload.
+`InstallApplicationOpen{file_name, confirmed_unattested_sha256}` (the file name is diagnostics
+only — the daemon never installs from a client-named location) and whose remaining messages carry
+`content` bytes of one gzip-compressed tar. Chunk boundaries carry no meaning; the concatenation
+is the artifact described in [packaging-deployment.md](packaging-deployment.md#artifact-format).
+The compressed stream is bounded at 65 MiB and the unpacked tree at the pinned package budget, so
+a client cannot make the device buffer an unbounded upload.
+
+`confirmed_unattested_sha256` is optional and, when set, is exactly 64 lowercase hexadecimal
+characters. It carries the digest from a `FAILED_PRECONDITION` challenge on the preceding attempt.
+The daemon compares it with the canonical digest of the package currently staged for the retry;
+a mismatch is rejected even if the new package carries evidence. Submit a new attempt and review
+any new challenge.
 
 The daemon ends an upload with no progress for 60 s (no message received and no buffered bytes
 consumed), or one that exceeds 30 minutes in total, with `DEADLINE_EXCEEDED`. A timeout is
@@ -414,6 +420,43 @@ Semantics an app author can rely on:
 - The daemon serialises install/remove against `Launch`, so a process is never started from a
   package tree that is being replaced or removed.
 
+When an online verifier is configured, the daemon also makes one bounded provenance check on the
+exact staged artifact before the swap. The check does not modify the staged tree, the previous
+installation or app settings; a verifier timeout, outage or unauthenticated response yields
+unverified. Cancellation before commit leaves the previous installation untouched. A native
+executable package whose staged artifact has no actually readable attached `[github_attestation]`
+bundle and no successful externally verified official evidence is refused before the swap unless
+the client acknowledges
+the exact staged digest. The evaluation also runs without a configured verifier; it then has no
+external official evidence, so a native package with no readable attached bundle takes this path.
+The refusal is:
+
+- gRPC `FAILED_PRECONDITION` carrying a `google.rpc.ErrorInfo` detail with domain
+  `capsulad.framework.v1`, reason `NATIVE_PROVENANCE_CONFIRMATION_REQUIRED`, metadata `app_name`
+  (manifest display name) and `artifact_sha256` (lowercase canonical digest of the staged
+  artifact).
+
+An acknowledgement that does not match the staged digest is an ordinary `FAILED_PRECONDITION` with
+no provenance `ErrorInfo`; the bytes reviewed are no longer the bytes being installed. The Web
+backend maps it to a plain conflict, and the caller must start a new install attempt.
+
+The Web backend maps that challenge detail to HTTP `409 Conflict` with the stable JSON code
+`native_provenance_confirmation_required` plus `app_name` and `artifact_sha256`; this code is
+distinct from the catalog-offer and concurrent-install conflicts. A browser upload retries with
+`X-Capsulad-Confirmed-Unattested-Sha256`; a URL or catalog install retries with
+`confirmed_unattested_sha256` in its JSON body. `capsulad-cli app install` prompts and accepts
+only an explicit affirmative answer; `-allow-unattested` is the deliberate non-interactive
+override, and without it a non-interactive caller declines with a hint. A script package never
+receives the missing-evidence challenge, and an actually readable attached bundle is evaluated
+instead. An automated release installer that trusts its SHA-pinned first-party artifact does not
+prompt.
+
+A successful install writes the outcome to durable per-install evidence bound to the exact
+installed canonical digest, outside the package directory. It survives a daemon restart and a
+device reboot; replacement with different bytes (including the same ID and version) invalidates
+it, and uninstallation removes it. A cache-only `GetBinaryProvenance` for the current identity
+reads that record; it is never reused for a later package.
+
 `UninstallApplicationRequest` = `{app_id}`; `UninstallApplicationResult` = `{app_id}`. An unknown
 app is `NOT_FOUND`.
 
@@ -436,9 +479,51 @@ declared interfaces, and a Web UI provider needs `APP_READY`.
 
 `BinaryProvenanceResult` = `{app_id, status, detail, subject_sha256_hex, verified_repository,
 verified_repository_id, verified_workflow, verified_commit_sha, verified_at_unix_ms,
-trusted_root_current}`. Status values are `PROVENANCE_NOT_PROVIDED`,
-`PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`, `PROVENANCE_UNVERIFIED` and
-`PROVENANCE_UNSUPPORTED_RUNTIME`.
+trusted_root_current}`. Status values are `PROVENANCE_NOT_PROVIDED`, `PROVENANCE_VERIFIED`,
+`PROVENANCE_VERIFICATION_FAILED`, `PROVENANCE_UNVERIFIED` and `PROVENANCE_UNSUPPORTED_RUNTIME`.
+`verified_workflow` is rendered as `<workflow-path>@<workflow-ref>` when the verifier returned the
+actual Git ref, otherwise it contains the workflow path alone.
+
+`GetBinaryProvenanceRequest` = `{app_id, refresh}`. All Web `TOPIC_APPLICATION` snapshots and
+watcher rebuilds are cache-only and never contact the verifier. App Details exposes a **Verify
+build provenance** button that sends the allowlisted `verify_provenance` WebSocket command and
+shows a cancellable pending state. Success returns `provenance_checked`, then the client always
+refreshes a cache-only snapshot rather than treating the acknowledgement as the status; watcher
+rebuilds carry ordered revisions so a stale rebuild cannot replace a newer snapshot.
+`capsulad-cli app provenance ID` is the other explicit check. `refresh=true` always requests a
+fresh bounded check, with a singleflight shared by concurrent callers; `refresh=false` never waits
+on an in-flight verifier. A supervised app calling this RPC is served from cache even when it sets
+`refresh`. App launch and other actions never wait; installation performs the bounded staged
+check described above. A cached result is bound to the app's installed identity, so replacing the
+package does not reuse the previous app's evidence.
+
+The verifier origin comes from the explicit flag, then `CAPSULAD_PROVENANCE_VERIFIER`, then the
+single-line `<data-dir>/security/provenance-verifier` file; an explicitly empty flag or environment
+value disables verification and ignores the file. Only an HTTPS origin is accepted (plain HTTP
+only for a loopback test verifier); an invalid value warns and disables verification. No stock
+boot hook is changed.
+
+One check has a 12 s internal budget for local hashing plus the HTTP lookup, with at most two
+checks globally and one in flight per app. The explicit Web command uses a 20 s timeout and the
+CLI uses a 25 s gRPC deadline; the unrelated 15 s Web snapshot request timeout is not a
+verification budget. A caller that disappears ends the check without a verdict; an internal
+timeout while the caller remains reports `PROVENANCE_UNVERIFIED`, not a failed attestation.
+Cache-only snapshots return the latest cached result and never retry it; an explicit check always
+re-evaluates. The daemon reads at most 768 KiB of bundle and hashes at most 256 MiB of executable.
+
+The status is computed on an explicit check through the opt-in online verifier configured above.
+Official first-party packages are checked by their canonical archive digest, built-in Clock and
+Ring by the core executable's attestation, and a third-party native package by the declared
+`[github_attestation]` bundle. `verified_repository` and `verified_repository_id` identify the
+verified caller/source repository, which can differ from a reusable signer's repository.
+`verified_at_unix_ms` is display metadata, not a trusted claim about when the build happened.
+A `verified` response reports `PROVENANCE_VERIFIED`; a
+`not_found` response reports `PROVENANCE_NOT_PROVIDED`; `PROVENANCE_VERIFICATION_FAILED` means an
+attestation was found and rejected, the declared subject is not the native entrypoint, or a
+declared bundle is missing, unreadable or not Sigstore-shaped. An unavailable verifier, a timeout,
+an invalid response, no configured verifier or an unreadable first-party archive reports
+`PROVENANCE_UNVERIFIED`. Neither status is an error, and neither changes install, launch or
+service access. See [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md).
 
 ## ApplicationConfigurationService
 

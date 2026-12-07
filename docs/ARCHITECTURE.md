@@ -34,8 +34,6 @@ This page is the system-level overview. The application contract is the
    sensors · Bluetooth · GPIO
 ```
 
-The daemon launches the wakeword fitter only on request. Binary provenance is reported as
-unverified; there is no verification backend.
 New admin passwords use PBKDF2-HMAC-SHA-256 (600,000 iterations, a random 16-byte salt
 and a 32-byte key) in-process, with the scheme and work factors stored explicitly. Records
 written before the migration keep their Argon2id fields and still verify: the daemon runs
@@ -46,6 +44,14 @@ and failed attempts leave the old record untouched, and a plain Web login never 
 it. The migration runs only after the new daemon is deployed and healthy, so a rollback before
 that commit still authenticates. After the commit the migration is one-way: downgrading
 requires setting a new password on the older binary.
+
+The daemon launches the wakeword fitter only on request. Binary provenance is evidence, not
+isolation: the optional online verifier checks official first-party archive digests, the core
+executable behind built-in Clock/Ring, or a third-party native package's declared bundle. An
+unreachable verifier leaves an app unverified. A configured verifier checks staged installs;
+durable evidence is bound to the exact installation, and an unattested native package requires
+explicit confirmation. Neither evidence nor confirmation establishes runtime safety. See
+[ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
 
 ## One local API
 
@@ -224,4 +230,5 @@ On the RK3308 stock kernel the sandbox is mount-only: a mount namespace with a d
 user or network namespace, and no seccomp. Native apps are trusted code; provenance verification
 is evidence, not runtime isolation. Apps share the device network stack, so there is no
 per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
-for the full boundary and [VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.
+for the full boundary, [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md) for the verifier, and
+[VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.

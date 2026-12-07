@@ -85,6 +85,19 @@ declares no output ports, permissions or shell commands.
 `voice_assistant`, `media_player`, or an app-defined tag). It never grants ownership; selection comes
 from settings, captures or the standard interface a provider implements.
 
+**Build provenance / provenance verification** — evidence, published as a GitHub build
+attestation, that a specific SHA-256 digest was built from a repository and workflow. The optional
+online verifier in `provenance/` checks an official first-party archive digest, the core executable
+behind built-in Clock and Ring, or a third-party native package's declared bundle. A verified
+result attests build origin and integrity under the configured trust policy, not safety. An
+unattested native install may require explicit confirmation; provenance never gates launch or
+service access. See [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
+
+**Install provenance receipt** — the durable per-app record written after a successful install,
+under `<data-dir>/security/provenance-installs/<app-id>.json`. It is bound to the installed
+canonical digest and ignored after replacement or removal; it is evidence, not a launch or
+service-access permission.
+
 **Entrypoint** — the one declared way to start an app: `native` (binary path with architecture and
 ABI), `quickjs`/`micropython` (a `.js` or `.py` script) or `builtin` (compiled into the daemon). There
 is no shell interpolation.

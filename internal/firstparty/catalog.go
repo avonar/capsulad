@@ -29,6 +29,15 @@ const (
 	AppLimit      = 256 << 20
 )
 
+// Official release identity. A verified first-party response must name this
+// repository and the workflow that published the artifact kind.
+const (
+	Repository   = "m4l3vich/capsulad"
+	RepositoryID = "1454367395"
+	AppWorkflow  = ".github/workflows/release-apps.yml"
+	CoreWorkflow = ".github/workflows/release-core.yml"
+)
+
 type File struct {
 	Path   string `json:"path"`
 	Size   int64  `json:"size"`

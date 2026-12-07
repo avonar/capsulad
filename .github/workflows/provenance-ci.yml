@@ -1,0 +1,95 @@
+name: provenance-ci
+
+on:
+  pull_request:
+    paths:
+      - "provenance/**"
+      - "internal/provenance/response-signing.pub.pem"
+      - ".github/workflows/provenance-ci.yml"
+      - ".github/workflows/provenance-deploy.yml"
+  push:
+    paths:
+      - "provenance/**"
+      - "internal/provenance/response-signing.pub.pem"
+      - ".github/workflows/provenance-ci.yml"
+      - ".github/workflows/provenance-deploy.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provenance-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: provenance/package-lock.json
+      - name: Install verifier dependencies
+        working-directory: provenance
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verifier tests
+        working-directory: provenance
+        run: npm test --if-present
+      - name: Deployment tooling tests
+        run: node --test provenance/deploy/test/*.test.mjs
+      - name: Toolchain and workflow pin checks
+        run: node provenance/deploy/check-pins.mjs
+      - name: Claim inputs
+        id: meta
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          test -n "$DEFAULT_BRANCH"
+          commit_time=$(git show -s --format=%ct "$GITHUB_SHA")
+          [[ "$commit_time" =~ ^[0-9]+$ ]]
+          echo "commit_time=$commit_time" >> "$GITHUB_OUTPUT"
+          echo "release_tag=provenance-$GITHUB_SHA-run$GITHUB_RUN_ID-a$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Generate package claim
+        env:
+          PROVENANCE_REPOSITORY: ${{ github.repository }}
+          PROVENANCE_REPOSITORY_ID: ${{ github.repository_id }}
+          PROVENANCE_COMMIT_SHA: ${{ github.sha }}
+          PROVENANCE_COMMIT_REF: refs/heads/${{ github.base_ref || github.ref_name }}
+          PROVENANCE_COMMIT_TIME: ${{ steps.meta.outputs.commit_time }}
+          PROVENANCE_WORKFLOW: .github/workflows/provenance-deploy.yml
+          PROVENANCE_RUN_ID: ${{ github.run_id }}
+          PROVENANCE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PROVENANCE_CANONICAL_URL: ${{ vars.PROVENANCE_PRODUCTION_URL || 'https://capsulad-provenance.vercel.app' }}
+          PROVENANCE_RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: node provenance/deploy/claim-from-env.mjs --out "$RUNNER_TEMP/provenance-claim.json"
+      - name: Build deterministic prebuilt output from the real handler
+        run: node provenance/deploy/build.mjs --claim "$RUNNER_TEMP/provenance-claim.json" --out provenance/deploy/dist
+      - name: Verify archive layout and code digest
+        run: >-
+          node provenance/deploy/verify-archive.mjs
+          --archive provenance/deploy/dist/deployment.tar
+          --claim provenance/deploy/dist/deployment-claim.json
+      - name: Reproducible build check
+        shell: bash
+        run: |
+          set -euo pipefail
+          node provenance/deploy/build.mjs --claim "$RUNNER_TEMP/provenance-claim.json" --out provenance/deploy/dist-repro
+          cmp provenance/deploy/dist/deployment.tar provenance/deploy/dist-repro/deployment.tar
+          rm -rf provenance/deploy/dist-repro
+      - name: Packaged handler contract smoke
+        run: node provenance/deploy/smoke-local.mjs --dir provenance/deploy/dist --contract-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: provenance-ci-dist
+          path: provenance/deploy/dist
+          retention-days: 7
+          if-no-files-found: error

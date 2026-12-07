@@ -1,0 +1,24 @@
+{
+  "name": "@capsulad/provenance-deploy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Deterministic Vercel prebuilt deployment and evidence tooling for the capsulad provenance verifier",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "verify-archive": "node verify-archive.mjs",
+    "smoke-local": "node smoke-local.mjs",
+    "deploy": "node deploy.mjs",
+    "evidence": "node evidence.mjs"
+  },
+  "devDependencies": {
+    "vercel": "68.6.0"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "1.2.0"
+  }
+}

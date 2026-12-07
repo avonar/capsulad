@@ -88,6 +88,21 @@ func packageArchiveForTest(t *testing.T, dir string) []byte {
 	return data
 }
 
+// packageDigestForTest is the canonical digest consent is bound to.
+func packageDigestForTest(t *testing.T, dir string) string {
+	t.Helper()
+	digest, err := artifact.Digest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+func installPackageDirForTest(t *testing.T, d *Daemon, ctx context.Context, dir string) (PackageInstall, error) {
+	t.Helper()
+	return d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir))
+}
+
 // appSettingValue returns the stored raw value for one app setting.
 func appSettingValue(t *testing.T, d *Daemon, appID, key string) string {
 	t.Helper()
@@ -101,24 +116,28 @@ func appSettingValue(t *testing.T, d *Daemon, appID, key string) string {
 func TestOfficialInstallChecksIdentityAndMonotonicVersion(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
 	const id = "test.official"
-	first := packageArchiveForTest(t, packageDirForTest(t, id, "1.0.0", "first"))
-	second := packageArchiveForTest(t, packageDirForTest(t, id, "2.0.0", "second"))
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, "test.other", "1.0.0"); status.Code(err) != codes.InvalidArgument {
+	firstDir := packageDirForTest(t, id, "1.0.0", "first")
+	secondDir := packageDirForTest(t, id, "2.0.0", "second")
+	first := packageArchiveForTest(t, firstDir)
+	second := packageArchiveForTest(t, secondDir)
+	firstDigest := packageDigestForTest(t, firstDir)
+	secondDigest := packageDigestForTest(t, secondDir)
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, "test.other", "1.0.0", ""); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("wrong ID: %v", err)
 	}
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "2.0.0"); status.Code(err) != codes.InvalidArgument {
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "2.0.0", ""); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("wrong version: %v", err)
 	}
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); err != nil {
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0", firstDigest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); status.Code(err) != codes.FailedPrecondition {
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0", firstDigest); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("same version: %v", err)
 	}
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(second), nil, id, "2.0.0"); err != nil {
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(second), nil, id, "2.0.0", secondDigest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0"); status.Code(err) != codes.FailedPrecondition {
+	if _, err := d.installPackageStream(context.Background(), bytes.NewReader(first), nil, id, "1.0.0", firstDigest); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("downgrade: %v", err)
 	}
 	app, ok := d.reg.Get(id)
@@ -133,9 +152,11 @@ func TestInstallPackageStreamActivatesInLiveRegistry(t *testing.T) {
 	defer cancel()
 
 	const appID = "test.uploaded"
-	first := packageArchiveForTest(t, packageDirForTest(t, appID, "1.0.0", "first"))
+	firstDir := packageDirForTest(t, appID, "1.0.0", "first")
+	firstDigest := packageDigestForTest(t, firstDir)
+	first := packageArchiveForTest(t, firstDir)
 
-	out, err := d.InstallPackageStream(context.Background(), bytes.NewReader(first))
+	out, err := d.InstallPackageStream(context.Background(), bytes.NewReader(first), firstDigest)
 	if err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -171,8 +192,10 @@ func TestInstallPackageStreamActivatesInLiveRegistry(t *testing.T) {
 		t.Fatalf("store app setting: %v", err)
 	}
 
-	second := packageArchiveForTest(t, packageDirForTest(t, appID, "2.0.0", "second"))
-	out, err = d.InstallPackageStream(context.Background(), bytes.NewReader(second))
+	secondDir := packageDirForTest(t, appID, "2.0.0", "second")
+	secondDigest := packageDigestForTest(t, secondDir)
+	second := packageArchiveForTest(t, secondDir)
+	out, err = d.InstallPackageStream(context.Background(), bytes.NewReader(second), secondDigest)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -202,7 +225,7 @@ func TestInstallPackageStreamActivatesInLiveRegistry(t *testing.T) {
 	}
 
 	// Settings outlive the package; reinstalling the same ID finds them.
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(second)); err != nil {
+	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(second), secondDigest); err != nil {
 		t.Fatalf("reinstall: %v", err)
 	}
 	if got := appSettingValue(t, d, appID, "greeting"); got != `"kept"` {
@@ -222,7 +245,9 @@ func TestInstallAndRemovalRefuseRunningApp(t *testing.T) {
 	}
 	runID := string(waitReady(t, d, appID, 10*time.Second))
 
-	replacement := packageArchiveForTest(t, packageDirForTest(t, appID, "9.9.9", "replacement"))
+	replacementDir := packageDirForTest(t, appID, "9.9.9", "replacement")
+	replacementDigest := packageDigestForTest(t, replacementDir)
+	replacement := packageArchiveForTest(t, replacementDir)
 	_, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement))
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("install over a running app = %v, want FailedPrecondition", err)
@@ -252,7 +277,7 @@ func TestInstallAndRemovalRefuseRunningApp(t *testing.T) {
 		t.Fatalf("stop %s was not requested", runID)
 	}
 	waitFor(t, 5*time.Second, "run stopped", func() bool { return len(d.sup.List(appID)) == 0 })
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement)); err != nil {
+	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(replacement), replacementDigest); err != nil {
 		t.Fatalf("install after stop: %v", err)
 	}
 	if app, ok := d.reg.Get(appID); !ok || app.Manifest.Version != "9.9.9" {
@@ -337,18 +362,29 @@ repository = "example/app"
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir))); err != nil {
+	if _, err := installPackageDirForTest(t, d, ctx, dir); err != nil {
 		t.Fatal(err)
 	}
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
+	wantDigest := packageDigestForTest(t, dir)
 	for _, id := range []string{appID, "test.probe", clockAppID} {
 		result, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: id})
 		if err != nil {
 			t.Fatalf("%s: %v", id, err)
 		}
-		if result.GetAppId() != id || result.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED ||
-			result.GetVerifiedAtUnixMs() != 0 || result.GetVerifiedRepository() != "" || result.GetSubjectSha256Hex() != "" {
-			t.Fatalf("%s: expected unverified provenance with no verification metadata, got %v", id, result)
+		if result.GetAppId() != id || result.GetVerifiedAtUnixMs() != 0 || result.GetVerifiedRepository() != "" {
+			t.Fatalf("%s: unexpected verification metadata, got %v", id, result)
+		}
+		if id == appID {
+			// The malformed declared evidence is an install-time failure, not
+			// a missing attestation and not a verified package.
+			if result.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFICATION_FAILED || result.GetSubjectSha256Hex() != wantDigest {
+				t.Fatalf("%s: expected failed declared evidence for %s, got %v", id, wantDigest, result)
+			}
+			continue
+		}
+		if result.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || result.GetSubjectSha256Hex() != "" {
+			t.Fatalf("%s: expected unchecked provenance, got %v", id, result)
 		}
 	}
 	if _, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.absent"}); status.Code(err) != codes.NotFound {
@@ -401,7 +437,7 @@ func installChunk(data []byte) *frameworkv1.InstallApplicationRequest {
 
 func TestInstallApplicationServiceStreamsChunks(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
-	archive := packageArchiveForTest(t, packageDirForTest(t, "test.streamed", "3.0.0", "chunked"))
+	archive := packageArchiveForTest(t, scriptPackageDirForTest(t, "test.streamed", "3.0.0"))
 
 	// Two chunks, so the adapter's remainder handling is exercised.
 	half := len(archive) / 2
@@ -519,7 +555,9 @@ func TestInstallAdmissionBoundsConcurrentStaging(t *testing.T) {
 
 func TestInstallStreamReleasesAdmissionOnSuccessAndFailure(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
-	archive := packageArchiveForTest(t, packageDirForTest(t, "test.admit", "1.0.0", "x"))
+	admitDir := packageDirForTest(t, "test.admit", "1.0.0", "x")
+	admitDigest := packageDigestForTest(t, admitDir)
+	archive := packageArchiveForTest(t, admitDir)
 
 	// Two streamed installs of the same package run one after the other and
 	// both succeed; the slot is not lost between them.
@@ -529,7 +567,7 @@ func TestInstallStreamReleasesAdmissionOnSuccessAndFailure(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = d.InstallPackageStream(context.Background(), bytes.NewReader(archive))
+			_, errs[i] = d.InstallPackageStream(context.Background(), bytes.NewReader(archive), admitDigest)
 		}(i)
 	}
 	wg.Wait()
@@ -543,7 +581,7 @@ func TestInstallStreamReleasesAdmissionOnSuccessAndFailure(t *testing.T) {
 	if _, err := d.InstallPackageStream(context.Background(), strings.NewReader("not a gzip stream")); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("bad archive = %v, want InvalidArgument", err)
 	}
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive)); err != nil {
+	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(archive), admitDigest); err != nil {
 		t.Fatalf("install after a rejected archive: %v", err)
 	}
 }
@@ -611,8 +649,10 @@ func TestStalledUploadReleasesAdmissionWithoutLeaks(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		data := packageArchiveForTest(t, packageDirForTest(t, id, version, "ok"))
-		if err := stream.Send(installOpen()); err != nil {
+		dir := packageDirForTest(t, id, version, "ok")
+		data := packageArchiveForTest(t, dir)
+		digest := packageDigestForTest(t, dir)
+		if err := stream.Send(&frameworkv1.InstallApplicationRequest{Chunk: &frameworkv1.InstallApplicationRequest_Open{Open: &frameworkv1.InstallApplicationOpen{ConfirmedUnattestedSha256: digest}}}); err != nil {
 			return err
 		}
 		half := len(data) / 2

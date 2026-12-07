@@ -60,15 +60,17 @@ func (s *applicationService) ListRuntimes(ctx context.Context, _ *frameworkv1.Li
 	return out, nil
 }
 
-func (s *applicationService) GetBinaryProvenance(_ context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
-	appID := req.GetAppId()
-	if _, ok := s.d.reg.Get(appID); !ok {
-		return nil, status.Error(codes.NotFound, "application is not installed")
+func (s *applicationService) GetBinaryProvenance(ctx context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
+	refresh := req.GetRefresh()
+	if refresh {
+		// Supervised apps may read a cached result but never trigger hashing or
+		// online lookups; an explicit check is an operator action. The Web UI
+		// backend and CLI are administrator connections and keep refresh.
+		if _, isApp := s.d.applicationCaller(ctx); isApp {
+			refresh = false
+		}
 	}
-	return &frameworkv1.BinaryProvenanceResult{
-		AppId: appID, Status: frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED,
-		Detail: "The daemon does not currently verify build provenance.",
-	}, nil
+	return s.d.binaryProvenance(ctx, req.GetAppId(), refresh)
 }
 
 func (s *applicationService) Launch(ctx context.Context, req *frameworkv1.LaunchRequest) (*frameworkv1.LaunchResult, error) {
@@ -242,7 +244,7 @@ func (s *applicationService) InstallApplication(stream frameworkv1.ApplicationSe
 	commit := &installCommit{}
 	done := make(chan installOutcome, 1)
 	go func() {
-		install, err := s.d.installPackageStream(ctx, src, commit, "", "")
+		install, err := s.d.installPackageStream(ctx, src, commit, "", "", src.confirmedSHA)
 		done <- installOutcome{install: install, err: err}
 	}()
 	idle := s.d.installIdleBudget
@@ -286,7 +288,8 @@ func (s *applicationService) UninstallApplication(ctx context.Context, req *fram
 // tree. A transport-level refusal is remembered so the caller can report it
 // instead of the generic archive error it caused.
 type packageStream struct {
-	stream frameworkv1.ApplicationService_InstallApplicationServer
+	stream       frameworkv1.ApplicationService_InstallApplicationServer
+	confirmedSHA string
 	// limit bounds the compressed archive. It is a field so a test can prove
 	// the refusal without streaming 65 MiB; production always uses the
 	// artifact bound.
@@ -319,7 +322,7 @@ func openPackageStream(stream frameworkv1.ApplicationService_InstallApplicationS
 	if first.GetOpen() == nil {
 		return nil, status.Error(codes.InvalidArgument, "the first message of an application package stream must be the open frame")
 	}
-	src := &packageStream{stream: stream, limit: artifact.MaxArchiveBytes}
+	src := &packageStream{stream: stream, limit: artifact.MaxArchiveBytes, confirmedSHA: first.GetOpen().GetConfirmedUnattestedSha256()}
 	src.touch()
 	return src, nil
 }

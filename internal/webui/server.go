@@ -77,7 +77,9 @@ type Server struct {
 	// settings-UI endpoint and declaration are unavailable.
 	Apps *registry.Registry
 	// InstallOfficial performs the daemon-owned identity-checked installation.
-	InstallOfficial  func(context.Context, io.Reader, string, string) (*frameworkv1.InstallApplicationResult, error)
+	// The last argument is the digest the administrator confirmed for an
+	// unattested package, or empty when no confirmation was shown.
+	InstallOfficial  func(context.Context, io.Reader, string, string, string) (*frameworkv1.InstallApplicationResult, error)
 	catalogClient    *firstparty.Client
 	catalogInstallMu sync.Mutex
 	// UserSettings stores administrator boot preferences.

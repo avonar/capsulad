@@ -133,9 +133,15 @@ jobs:
           tar -xzf "dist/capsulad-installer_${VERSION}_linux_amd64.tar.gz" -C "$tmp"
           "$tmp/capsulad-installer" -version | grep -F "capsulad-installer $VERSION"
           rm -rf "$tmp"
+      # Attest the deploy bundles and the exact core executables they contain.
+      # Built-in Clock/Ring report against the running capsulad binary's digest,
+      # which is only findable if the executable bytes themselves are subjects.
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: "dist/*"
+          subject-path: |
+            dist/*
+            build/gnu/release/bin/capsulad
+            build/musl/release/bin/capsulad
       - name: Compose core release notes
         env:
           VERSION: ${{ needs.meta.outputs.version }}

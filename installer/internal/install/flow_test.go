@@ -354,7 +354,13 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 		}
 		return device.Result{Stdout: []byte(`{"message":"connecting","wifi":{"state":"connecting","scan_supported":true}}`)}, nil
 	case has("app") && has("install"):
-		remote := tail[len(tail)-1]
+		remote := ""
+		for i := range tail {
+			if tail[i] == "install" && i+1 < len(tail) {
+				remote = tail[i+1]
+				break
+			}
+		}
 		id := appIDFromArchive(remote)
 		if failure, ok := f.installFail[id]; ok {
 			return failure, nil
