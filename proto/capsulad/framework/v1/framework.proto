@@ -10,8 +10,8 @@ package capsulad.framework.v1;
 // Local transport ONLY: gRPC over a Unix domain socket, e.g.
 // unix:///run/capsulad/hal.sock
 // No NETWORK gRPC listener or per-app sockets. The separate HTTPS Web UI uses
-// a self-signed server certificate and authenticates with an Argon2id admin
-// password plus static opaque API keys. (Draft 0.5 specified mandatory mTLS;
+// a self-signed server certificate and authenticates with a PBKDF2-HMAC-SHA-256
+// admin password plus static opaque API keys. (Draft 0.5 specified mandatory mTLS;
 // this build replaces that at the project owner's request.) API keys protect
 // only the HTTP surface, not the local Unix socket.
 // No per-app RBAC or user-facing rule engine.

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"os"
@@ -122,7 +123,6 @@ func TestFatCapsulaRequiresARealReleaseBundle(t *testing.T) {
 	}
 }
 
-
 func TestCustomPasswordEditing(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -228,7 +228,7 @@ type observeReviewModel struct {
 }
 
 func (o *observeReviewModel) Init() tea.Cmd { return o.model.Init() }
-func (o *observeReviewModel) View() string { return o.model.View() }
+func (o *observeReviewModel) View() string  { return o.model.View() }
 func (o *observeReviewModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	_, cmd := o.model.Update(msg)
 	if _, ok := msg.(tea.KeyMsg); ok {
@@ -1091,6 +1091,226 @@ esac
 	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
 		if line != "-t 41 get-state" {
 			t.Fatalf("unexpected command after replacement: %s", calls)
+		}
+	}
+}
+
+func TestLegacyUpgradePromptsForRetainedPassword(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passKeep
+	m.screen = screenReview
+
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenKeptPassword || cmd != nil {
+		t.Fatalf("expected the retained-password screen, got %v (cmd %v)", m.screen, cmd)
+	}
+	secret := "existing-Secret-123"
+	m.keepPass.SetValue(secret)
+	if strings.Contains(m.View(), secret) {
+		t.Fatal("the retained password must never be rendered")
+	}
+	m.keepPass.SetValue("")
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.status != m.cat.statusKeptPassRequired {
+		t.Fatalf("empty retained password status = %q", m.status)
+	}
+	m.keepPass.SetValue(secret)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != secret || m.keepPass.Value() != "" {
+		t.Fatalf("retained password was not captured or the field was not cleared")
+	}
+	if m.screen != screenWorking || !m.busy || m.op != opDeploy {
+		t.Fatalf("deployment did not start: screen=%v busy=%v op=%v", m.screen, m.busy, m.op)
+	}
+}
+
+func TestRetryWithRetainedPasswordStartsDeployment(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passKeep
+	m.retainedPass = "existing-Secret-123"
+	m.screen = screenReview
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking {
+		t.Fatalf("a retry with the retained password did not start a deployment, screen=%v", m.screen)
+	}
+}
+
+func TestExplicitPasswordReplacementDoesNotPromptForRetained(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passCustom
+	m.customPass.SetValue("new-Password-1234")
+	m.passwordReady = true
+	m.screen = screenReview
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking {
+		t.Fatalf("an explicit replacement must not ask for the retained password, screen=%v", m.screen)
+	}
+}
+
+func TestPasswordReplacementDeferredOnConfiguredDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		mode       passwordMode
+		want       bool
+	}{
+		{"fresh custom", false, passCustom, false},
+		{"fresh generate", false, passGenerate, false},
+		{"keep", true, passKeep, false},
+		{"configured custom, same version", true, passCustom, true},
+		{"configured generate, upgrade", true, passGenerate, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deferPasswordReplacement(tc.configured, tc.mode); got != tc.want {
+				t.Fatalf("deferPasswordReplacement = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRejectedRetainedPasswordPromptsAgain(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passKeep
+	m.retainedPass = ""
+	m.screen = screenReview
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenKeptPassword {
+		t.Fatalf("a rejected password must be entered again, screen=%v", m.screen)
+	}
+}
+
+func TestRetainedPasswordAcceptsReleasedByteCeiling(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	long := strings.Repeat("A", install.MaxRetainedPasswordBytes)
+	m.keepPass.SetValue(long)
+	if got := len(m.keepPass.Value()); got != install.MaxRetainedPasswordBytes {
+		t.Fatalf("input truncated a %d-byte password to %d", install.MaxRetainedPasswordBytes, got)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != long {
+		t.Fatal("the full retained password was not captured")
+	}
+}
+
+func TestRetainedPasswordEncodedModePreservesLineBreaks(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
+		t.Fatal("ctrl+e did not switch to the explicit encoded mode")
+	}
+	if m.keepPass.CharLimit < maxKeptPasswordInputChars {
+		t.Fatalf("encoded input limit = %d", m.keepPass.CharLimit)
+	}
+	m.keepPass.SetValue(base64.StdEncoding.EncodeToString([]byte("first line\nsecond line")))
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "first line\nsecond line" {
+		t.Fatalf("retained password = %q", m.retainedPass)
+	}
+	if m.keepEncoded || m.keepPass.CharLimit != install.MaxRetainedPasswordBytes {
+		t.Fatal("the prompt did not return to ordinary one-line mode")
+	}
+	if m.screen != screenWorking || m.op != opDeploy {
+		t.Fatalf("encoded password did not start the deployment: screen=%v op=%v", m.screen, m.op)
+	}
+}
+
+func TestRetainedPasswordOrdinaryModeDoesNotInterpretEscapes(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+	literal := `first\nsecond`
+	m.keepPass.SetValue(literal)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != literal {
+		t.Fatalf("ordinary input was interpreted: %q", m.retainedPass)
+	}
+	if m.retainedPass == "first\nsecond" {
+		t.Fatal("an ordinary backslash-n must stay two literal bytes, not become a line break")
+	}
+}
+
+func TestRetainedPasswordEncodedModeRejectsInvalidBase64(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
+		t.Fatal("ctrl+e did not switch modes")
+	}
+	m.keepPass.SetValue("not base64!")
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" || m.screen != screenKeptPassword {
+		t.Fatal("invalid encoded input must not start a deployment")
+	}
+	if m.status != m.cat.statusKeptPassEncodedInvalid {
+		t.Fatalf("invalid encoded status = %q", m.status)
+	}
+}
+
+func TestRetainedPasswordEncodedModeEnforcesDecodedByteLimit(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
+		t.Fatal("ctrl+e did not switch modes")
+	}
+	m.keepPass.SetValue(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("A", install.MaxRetainedPasswordBytes+1))))
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" {
+		t.Fatal("an oversized decoded password must not be retained")
+	}
+	if !strings.Contains(m.status, "1025") {
+		t.Fatalf("oversized encoded status = %q", m.status)
+	}
+}
+
+func TestRetainedPasswordEncodedModePreservesInvalidUTF8(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
+		t.Fatal("ctrl+e did not switch modes")
+	}
+	// The released ceiling, with bytes JSON strings cannot represent.
+	want := []byte(strings.Repeat("A", 1020) + "\xff\xff\r\n")
+	encoded := base64.StdEncoding.EncodeToString(want)
+	if len(encoded) != maxKeptPasswordInputChars {
+		t.Fatalf("encoded length = %d", len(encoded))
+	}
+	m.keepPass.SetValue(encoded)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != string(want) {
+		t.Fatalf("retained bytes = %x", []byte(m.retainedPass))
+	}
+}
+
+func TestRetainedPasswordEncodedModeRejectsNonCanonicalBase64(t *testing.T) {
+	m := newModel(Options{})
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.passMode = passKeep
+	m.screen = screenKeptPassword
+	m.focusField()
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
+		t.Fatal("ctrl+e did not switch modes")
+	}
+	// Unpadded and whitespace-bearing frames are not the canonical protocol.
+	for _, input := range []string{"QQ", "QR==", "QQ== ", "Q Q=="} {
+		m.keepPass.SetValue(input)
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" {
+			t.Fatalf("non-canonical input %q was accepted", input)
 		}
 	}
 }

@@ -148,14 +148,36 @@ core `release.json` for compatibility with older combined releases.
    `BUNDLE_CLI=0` bundle is refused before the device is touched. The
    administrator password and certificate are then created or changed **before**
    the launch, because a fresh daemon only opens its HTTPS listener when
-   credentials exist at process start. Any previous `deploy.log` is removed so a
-   retry cannot read the last attempt's result. The deploy script sets
-   `umask 022`, runs
+   credentials exist at process start. On a v1.0.0 upgrade the existing
+   certificate and credential are preserved through the deployment instead; a
+   replacement password and the credential migration run only after the health
+   gate, when a rollback is no longer possible. Each attempt gets an unguessable
+   id and its own `deploy-<id>.sh`, `capsulad-cli-<id>`, `bundle-<id>.tar.gz`
+   and `deploy-<id>.log`, so a retry cannot read or overwrite an earlier
+   attempt's result. Before pushing anything the installer atomically claims the
+   device-wide `/tmp/capsulad-installer/deploy.lock` directory with `mkdir` and
+   records its attempt token; a competitor gets exit 75. The lock is never
+   auto-reclaimed from a PID, because a wrapper can die while its CLI child is
+   still deploying. The detached script verifies the token, runs
    `capsulad-cli -data-dir <dir> deploy <bundle> -platform <platform> -staging /run -timeout 180s`
-   through `start-stop-daemon -S -b -x` (falling back to `setsid`) because the
-   stock daemon owns Wi-Fi, and writes `exit=N` to `deploy.log`. The installer
-   reconnects to the original network address or selected USB serial with
-   bounded retries and reads that line. For USB health it creates a temporary
+   through `start-stop-daemon -S -b -x` (falling back to an explicitly
+   backgrounded `setsid` with stdin/stdout/stderr detached) because the stock
+   daemon owns Wi-Fi, publishes exactly one `exit=N` only after its child
+   has stopped, and then keeps the lock until the host writes the attempt's
+   release marker. The host releases only after that terminal result and any
+   HTTPS/credential finalization. A single-use worker claim inside the attempt
+   makes duplicate wrappers exit without writing the shared result. Cleanup
+   invalidates this attempt's token before removing that claim and keeps the
+   exclusive lock directory until all artifacts are gone; a late wrapper never
+   writes the accepted log. A signal while the deployer is still running, or a
+   child wait status of 128 or higher, writes only an "outcome unconfirmed"
+   diagnostic and releases nothing, because boot-service descendants can
+   outlive the CLI. After a terminal result, signals leave cleanup to the host
+   release marker. An uncatchable host or worker crash likewise leaves the
+   lock and inputs in place for inspection. Reboot clears `/tmp`. The installer
+   reconnects to
+   the original network address or selected USB serial with bounded retries and
+   reads only that attempt's line. For USB health it creates a temporary
    port forward only for that serial, verifies HTTPS against the pinned device
    certificate and its hostname SAN, then removes the forward on success,
    failure or cancellation. A USB serial is never treated as a LAN IP. The
@@ -165,7 +187,10 @@ core `release.json` for compatibility with older combined releases.
 9. **Administrator password** — shown after deployment, with OSC 52 copy, a
    "change now" key that runs `auth set-password` through stdin, and a required
    "stored" confirmation. Copy it before continuing. Recovery is
-   `capsulad-cli auth set-password` in the device shell.
+   `capsulad-cli auth set-password` in the device shell. On a v1.0.0 upgrade
+   that keeps the password, the masked existing-password prompt appears before
+   the deployment; the hash is re-created only after the health gate, as
+   described under [Upgrading from v1.0.0](#upgrading-from-v100).
 10. **Wi-Fi** — `-json wifi status`; a connected link is skipped. Otherwise the
     scan is deduplicated by SSID (strongest advertisement wins, the connected one
     is never hidden). Every connect passes an explicit `-security` value: `open`
@@ -302,6 +327,73 @@ command, and restore the exact original `S99btctl.sh` and `S99sysmon.sh` from a
 trusted backup or the lower image. Verify the stock assistant is running and
 the legacy feeder has exited before moving the backed-up legacy tree off the
 device. Never substitute a guessed vendor script.
+
+### Upgrading from v1.0.0
+
+Releases after v1.0.0 hash the administrator password with
+PBKDF2-HMAC-SHA-256 instead of v1.0.0's Argon2id. The installer identifies the
+installed release with the public `capsulad-cli version` output and the target
+with the release manifest's `version`; it does not inspect the credential file.
+
+- **Strict SemVer precedence.** A migration requires the target to be strictly
+  newer than `1.0.0` by full SemVer precedence (prerelease and build metadata
+  included). A `1.0.0` target, a `1.0.0` prerelease, an equal-precedence build
+  with metadata, an older release, and an unknown local/debug marker all keep
+  the stored credential.
+- **Keeping the password on a v1.0.0 upgrade** asks for the existing password
+  on a masked screen. The field accepts the released 1024-byte password range
+  without truncation. Ordinary printable-ASCII passwords are verified with the
+  pushed staged CLI (`capsulad-cli -data-dir DIR auth verify-password
+  -password-stdin`) against the reviewed data root before anything is written,
+  then the deployment runs with no credential change. Only after the deployer
+  exits 0 and the Web UI health check passes does the installer run the
+  installed CLI's `auth migrate-password`. The plaintext travels on stdin and
+  is never placed in argv, the log, or a rendered screen. The preflight
+  callback is scoped to that deployment, so it does not keep the plaintext
+  attached to the installer afterwards.
+- **Bytes a single line cannot carry** use the prompt's explicit encoded mode
+  (ctrl+e), which accepts canonical padded standard Base64 directly. Ordinary
+  input is never decoded. The encoded value is decoded once, so bytes such as
+  CR, LF, NUL and invalid UTF-8 (for example `0xFF`) are preserved exactly, and
+  are sent with `auth verify-password -password-stdin-base64` and
+  `auth migrate-password -password-stdin-base64`. Those flags read exactly one
+  canonical Base64 line from stdin (at most 1368 input characters, 1–1024
+  decoded bytes), protecting the exact bytes through a legacy ADB PTY.
+- **No migration-only fast path remains.** Every attempt runs the supported
+  deployment. The installer never infers acceptance from the
+  `capsulad-cli version` output, the additive `password scheme: argon2id` line,
+  or `/healthz`: the deployer installs the target CLI and starts its listener
+  before it accepts the deployment and drops rollback state. A retry after any
+  error redeploys; it does not guess from installed state. The device-wide lock
+  rejects that retry while an earlier detached deployer is still running, and
+  an interrupted attempt whose outcome is unknown is left locked for manual
+  recovery.
+- **Recovery is health-gated and lock-bounded.** After the worker publishes a
+  terminal `exit=0`, the installer verifies the pinned HTTPS `/healthz`, then
+  performs any deferred password write or legacy-hash migration, and only then
+  releases the lock. If health or credential finalization fails, it releases
+  the lock at that known terminal boundary and the next retry runs a full
+  deployment again. `password scheme: pbkdf2-sha256` means nothing remains.
+- **Replacing the password defers on every configured device.** Any newly
+  chosen password waits until after the health gate, even when the installed
+  and target release labels match. An old certificate and credential stay in
+  place during the deployment so a rollback still authenticates; the installed
+  target CLI then writes the new password with its own KDF. Nothing
+  incompatible is written while a rollback is still possible.
+- **Post-deploy commands use the installed CLI.** After a deployment, Wi-Fi,
+  app, certificate and credential commands use `<data-dir>/capsulad-cli`, not
+  the attempt-specific staging copy, which is cleaned after release.
+- **A target release without the two credential commands** is not migrated.
+  The installer logs that the existing v1.0.0 credential is preserved; the new
+  daemon keeps verifying it, and the installer never resets the password.
+- **Stock root relocation**: verification uses the reviewed root
+  (`/data/capsdemo` or the canonical path); the post-health migration uses the
+  installed, relocated CLI and canonical `-data-dir`.
+
+The migration writes through the device CLI only; credential JSON and daemon
+private APIs are never read or edited. A wrong existing password stops before
+the detached launch. The legacy hash remains on the device until a successful
+migration, so the old binary can authenticate if a deployment rolls back.
 
 ## Release channels
 
@@ -445,7 +537,13 @@ bundle-only platform; the manifest then carries an empty app list.
   `settings app APPID KEY@-`. The device CLI reads the value on stdin, so only
   the key name is in argv. The host argv, installer logs and error messages never
   contain the value. The generated password is shown on this screen; copy it
-  before continuing.
+  before continuing. A v1.0.0 password kept across an upgrade is read on a
+  masked screen that accepts the released 1024-byte password range; bytes a
+  single line cannot carry require its explicit ctrl+e canonical-Base64 mode. It is
+  verified with `auth verify-password` and migrated with
+  `auth migrate-password`, using `-password-stdin` or
+  `-password-stdin-base64` for exceptional bytes. It is never rendered,
+  copied or logged, and the installer never reads the credential JSON.
 - **Web UI trust anchor.** After `auth init`, `/healthz` is polled with the
   device's `<data-dir>/security/server.crt` as the only root and normal hostname
   verification. `InsecureSkipVerify` is never set.
@@ -502,15 +600,22 @@ Do not use an unqualified `adb shell` when multiple devices are attached.
 - The original **Capsula is disabled**: no maintained firmware image exists for
   this installer.
 - Stock installation requires **ADB**; there is no stock SSH path.
-- A deployment interruption is recovered by reconnecting and reading
-  `/tmp/capsulad-installer/deploy.log`. The detached script may still be running
-  after the interface is gone. Start the stack with the platform's init script,
-  not by running the daemon by hand.
+- A deployment interruption is recovered by reconnecting and reading the
+  attempt-specific `/tmp/capsulad-installer/deploy-<id>.log`. A live
+  `/tmp/capsulad-installer/deploy.lock` makes a new attempt refuse rather than
+  overlap; the detached worker may still be running after the interface is
+  gone. If the host or worker crashed, the lock is deliberately not reclaimed
+  automatically: verify with `ps` that no `capsulad-cli deploy` is running,
+  inspect `deploy.lock/owner` and the attempt log, then remove the lock
+  directory by hand (or reboot, which clears `/tmp`). Start the stack with the
+  platform's init script, not by running the daemon by hand.
 - `app list` is plain text with the app ID as the first column; the installer
   parses that column rather than expecting JSON.
-- `auth status` is parsed from the real `admin password set: true|false` line;
-  unrecognised output is treated as no existing password, so a fresh `auth init`
-  runs.
+- `auth status` is parsed from the real `admin password set: true|false` line
+  and, when present, the additive `password scheme: argon2id|pbkdf2-sha256`
+  line; unrecognised output is treated as no existing password, so a fresh
+  `auth init` runs. A v1.0.0 CLI has no scheme line, so only its reported
+  release version identifies it as legacy.
 - Keeping an existing password keeps its existing server certificate. If the
   device address changed since that certificate was created, the pinned health
   check can fail until the certificate is regenerated with `auth init`.
@@ -554,8 +659,16 @@ go vet ./...
 `TestFakeFlow*` covers the full stock happy path (detection, backup, detached
 deploy, auth, pinned health check, Wi-Fi, ordered app install, Marusia
 migration) and the failure paths (deploy exit ≠ 0, auth failure, missing
-artifact, unconfirmed deploy, token handling). Tests use fake devices and
-in-process TLS servers; no real device or external network is needed.
+artifact, unconfirmed deploy, token handling). `TestLegacyUpgrade*`,
+`TestRecoverPlan*`, `TestEvaluateCredentialMigration`,
+`TestSetPasswordInstalledUsesCanonicalDataDir`,
+`TestLegacyStockUpgradeMigratesCanonicalCredential`,
+`TestAdoptInstalledCLIAfterStagingIsGone`,
+`TestRetainedPassword*`, `TestRecoveryRequiresHealthBeforeCredentialWrite` and
+`TestRecoveryMigratesOnlyAfterHealth` cover SemVer precedence, staged
+verification, health-gated recovery, post-health migration, installed-CLI
+adoption, the 1024-byte retained password and stock relocation. Tests use fake devices and in-process TLS
+servers; no real device or external network is needed.
 
 On macOS the test suite needs cgo enabled (the default). Go 1.22's internal
 linker omits `LC_UUID` from the test binary on current macOS, so

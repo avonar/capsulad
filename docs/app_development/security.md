@@ -378,9 +378,9 @@ fallback.
 
 ## Web UI and API keys
 
-The Web UI is HTTPS with a self-signed server certificate, an Argon2id administrator password and
-static opaque API keys. There is no client-certificate requirement. Static API keys carry a
-scope. A `status` key is limited to `GET /api/status` and the public certificate; it cannot list
+The Web UI is HTTPS with a self-signed server certificate, a PBKDF2-HMAC-SHA-256 administrator
+password and static opaque API keys. There is no client-certificate requirement. Static API keys
+carry a scope. A `status` key is limited to `GET /api/status` and the public certificate; it cannot list
 apps, change settings, upload assets or use the WebSocket. An `operator` key is full daemon
 administration, including the MCP tools. The one non-MCP mutation route that accepts an API key
 is `POST /api/apps/org.capsulad.pa/play`: an operator key may ask the PA Speaker to play one WAV,

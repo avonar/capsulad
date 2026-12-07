@@ -29,15 +29,23 @@ This page is the system-level overview. The application contract is the
    └───────┬───────────────────────────┬──────────┘
            │                           │
    backend (simulator | Rockchip |    HTTPS Web UI + MCP (:8443)
-   Amlogic)                          self-signed TLS, Argon2id sessions,
+   Amlogic)                          self-signed TLS, PBKDF2 sessions,
    display · ring · audio · input    static API keys, /ws protobuf stream
    sensors · Bluetooth · GPIO
 ```
 
 The daemon launches the wakeword fitter only on request. Binary provenance is reported as
 unverified; there is no verification backend.
-Browser password verification and hashing use a short-lived invocation of the daemon executable,
-so Argon2id's working memory is released by process exit without changing the saved hash format.
+New admin passwords use PBKDF2-HMAC-SHA-256 (600,000 iterations, a random 16-byte salt
+and a 32-byte key) in-process, with the scheme and work factors stored explicitly. Records
+written before the migration keep their Argon2id fields and still verify: the daemon runs
+that legacy derivation in a short-lived invocation of its own executable so its working
+memory is released by process exit. `capsulad-cli auth migrate-password` proves the
+current plaintext and atomically replaces the record with a PBKDF2-only one; verification
+and failed attempts leave the old record untouched, and a plain Web login never rewrites
+it. The migration runs only after the new daemon is deployed and healthy, so a rollback before
+that commit still authenticates. After the commit the migration is one-way: downgrading
+requires setting a new password on the older binary.
 
 ## One local API
 
@@ -169,9 +177,9 @@ app-facing Wi-Fi service.
 
 ## Web UI and MCP
 
-An embedded Vue SPA is served by the daemon over HTTPS, authenticated with an Argon2id admin
-password and server-side sessions. Static API keys carry explicit scopes: `status` reads status
-and the certificate, `assistant` controls the speaker through MCP, and `operator` also
+An embedded Vue SPA is served by the daemon over HTTPS, authenticated with a
+PBKDF2-HMAC-SHA-256 admin password and server-side sessions. Static API keys carry explicit
+scopes: `status` reads status and the certificate, `assistant` controls the speaker through MCP, and `operator` also
 administers the daemon and can use the PA Speaker raw-WAV relay. Browser traffic uses the binary
 protobuf `/ws` protocol; the Access page shows each key's grant and offers the certificate.
 

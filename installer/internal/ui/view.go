@@ -111,6 +111,8 @@ func (m *model) stepLabel() string {
 		n, title = 4, m.cat.stepOptions
 	case screenReview:
 		n, title = 5, m.cat.stepSummary
+	case screenKeptPassword:
+		n, title = 5, m.cat.stepKeptPassword
 	case screenWorking:
 		return m.cat.stepWorking
 	case screenShowPassword, screenChangePassword:
@@ -164,6 +166,8 @@ func (m *model) bodyView(avail, width int) string {
 		return m.viewForm(width)
 	case screenReview:
 		return m.viewReview(width)
+	case screenKeptPassword:
+		return m.viewKeptPassword()
 	case screenWorking:
 		return m.viewWorking(avail, width)
 	case screenShowPassword:
@@ -260,6 +264,12 @@ func (m *model) hint(overflow bool, width int) string {
 		}
 	case screenReview:
 		suffix = m.cat.hintSummary
+	case screenKeptPassword:
+		if m.keepEncoded {
+			suffix = m.cat.hintKeptPasswordEncoded
+		} else {
+			suffix = m.cat.hintKeptPassword
+		}
 	case screenWorking:
 		suffix = m.cat.hintWorking
 	case screenShowPassword:
@@ -494,6 +504,9 @@ func (m *model) viewReview(width int) string {
 	if m.inst != nil && m.inst.Plan.MigrateCapsdemo {
 		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.legacyMigrationNote)) + "\n")
 	}
+	if m.migration.Needed && m.passMode == passKeep {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.legacyCredentialReviewNote)) + "\n")
+	}
 	b.WriteString("\n")
 	b.WriteString(m.spaceLines())
 	b.WriteString("\n")
@@ -600,6 +613,21 @@ func (m *model) viewChangePassword() string {
 	b.WriteString(titleStyle.Render(m.cat.changePasswordHeading) + "\n\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.changePasswordNote)) + "\n\n")
 	b.WriteString("  " + m.customPass.View() + "\n")
+	return b.String()
+}
+
+func (m *model) viewKeptPassword() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(m.cat.keptPassHeading) + "\n\n")
+	if m.keepEncoded {
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.keptPassEncodedNote)) + "\n\n")
+	} else {
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.keptPassNote)) + "\n\n")
+	}
+	b.WriteString("  " + m.keepPass.View() + "\n")
+	if m.keepEncoded {
+		b.WriteString("\n" + subtitleStyle.Render(wrapIndent(m.cat.keptPassEncodedLabel, m.contentWidth(), 0)))
+	}
 	return b.String()
 }
 

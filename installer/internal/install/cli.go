@@ -29,6 +29,51 @@ func AuthStatusArgs(cli, dataDir string) []string {
 	return DeviceCLI(cli, dataDir, "auth", "status")
 }
 
+// AuthVerifyPasswordArgs checks a candidate against the stored credential,
+// including a v1.0.0 legacy hash, without rewriting it. The password arrives on
+// stdin: `-password-stdin` never puts it in argv.
+func AuthVerifyPasswordArgs(cli, dataDir string) []string {
+	return DeviceCLI(cli, dataDir, "auth", "verify-password", "-password-stdin")
+}
+
+// AuthMigratePasswordArgs re-hashes the stored credential with the current KDF
+// after verifying the plaintext. It is a no-op when the credential is already
+// current. The password arrives on stdin.
+func AuthMigratePasswordArgs(cli, dataDir string) []string {
+	return DeviceCLI(cli, dataDir, "auth", "migrate-password", "-password-stdin")
+}
+
+// AuthVerifyPasswordBase64Args checks a candidate whose bytes cannot travel as
+// one text line (CR, LF, NUL or other control bytes). The explicit base64 flag
+// carries the exact bytes over an ASCII-only stdin line; the secret is never in
+// argv.
+func AuthVerifyPasswordBase64Args(cli, dataDir string) []string {
+	return DeviceCLI(cli, dataDir, "auth", "verify-password", "-password-stdin-base64")
+}
+
+// AuthMigratePasswordBase64Args re-hashes a credential whose plaintext cannot
+// travel as one text line. See AuthVerifyPasswordBase64Args.
+func AuthMigratePasswordBase64Args(cli, dataDir string) []string {
+	return DeviceCLI(cli, dataDir, "auth", "migrate-password", "-password-stdin-base64")
+}
+
+// VersionArgs prints the CLI's stamped release version. It is a public
+// interface used to identify a v1.0.0 installation before an upgrade.
+func VersionArgs(cli string) []string {
+	return []string{cli, "version"}
+}
+
+// CertInitArgs creates the server certificate only when it is absent. It never
+// touches the admin password, so it is safe to run while an older daemon still
+// owns the credential store.
+func CertInitArgs(cli, dataDir, hostname, ip string) []string {
+	args := []string{"cert", "init", "-hostname", hostname}
+	if ip != "" {
+		args = append(args, "-ip", ip)
+	}
+	return DeviceCLI(cli, dataDir, args...)
+}
+
 // SettingsStdinArgs sets one setting from stdin using the CLI's KEY@- form.
 // The key name is the only value in argv; the value is one line on stdin.
 func SettingsStdinArgs(cli, dataDir, appID, key string) []string {
@@ -78,6 +123,71 @@ func WifiConnectArgs(cli, dataDir, webURL, ssid, security string, passwordStdin 
 // ChmodArgs marks a pushed file executable.
 func ChmodArgs(mode, path string) []string {
 	return []string{"chmod", mode, path}
+}
+
+// AcquireDeployLockArgs atomically claims the device-wide deployment lock
+// before any artifact is pushed. It never reclaims an existing lock: an
+// uncatchable host or deployer crash leaves the token in place, and an operator
+// must verify that no deployer is running before removing it.
+func AcquireDeployLockArgs(p device.DeployPlan) []string {
+	lock := device.ShellQuote(device.DeployLockPath(p.RemoteDir))
+	owner := device.ShellQuote(p.Attempt)
+	script := "# capsulad-installer: claim deployment lock\n" +
+		"set -e\n" +
+		"LOCK=" + lock + "\n" +
+		"OWNER=" + owner + "\n" +
+		"if ! mkdir \"$LOCK\" 2>/dev/null; then\n" +
+		"  held=$(cat \"$LOCK/owner\" 2>/dev/null)\n" +
+		"  echo \"the device deployment lock is held by ${held:-an unknown attempt}; wait for it to finish, or inspect the device before removing it\" >&2\n" +
+		"  exit 75\n" +
+		"fi\n" +
+		"if ! printf '%s' \"$OWNER\" > \"$LOCK/owner\" 2>/dev/null; then\n" +
+		"  rmdir \"$LOCK\" 2>/dev/null || true\n" +
+		"  echo \"could not record the device deployment lock owner\" >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exit 0\n"
+	return []string{"sh", "-c", script}
+}
+
+// ReleaseDeployArgs publishes the attempt's release marker. The detached worker
+// removes the lock and its unique artifacts only after observing this marker,
+// so the lock is never released from underneath an accepted or still-running
+// deployment.
+func ReleaseDeployArgs(p device.DeployPlan) []string {
+	return []string{"sh", "-c", "# capsulad-installer: release deployment lock\n: > " + device.ShellQuote(p.ReleasePath)}
+}
+
+// DeployLockOwnerArgs reports "absent", or "present:<attempt-token>" while the
+// lock directory exists. An empty token means cleanup is invalidating the
+// attempt but the exclusive lock directory has not been removed yet.
+func DeployLockOwnerArgs(dir string) []string {
+	lock := device.ShellQuote(device.DeployLockPath(dir))
+	script := "# capsulad-installer: read deployment lock owner\n" +
+		"if [ -d " + lock + " ]; then\n" +
+		"  printf 'present:'; cat " + lock + "/owner 2>/dev/null\n" +
+		"else\n" +
+		"  printf 'absent'\n" +
+		"fi\nexit 0\n"
+	return []string{"sh", "-c", script}
+}
+
+// CleanupAttemptArgs removes one attempt's pushed inputs and its lock **only
+// when that attempt still owns the lock**. It is used before launch, when no
+// detached worker exists; callers must never use it after a launch.
+func CleanupAttemptArgs(p device.DeployPlan) []string {
+	lock := device.ShellQuote(device.DeployLockPath(p.RemoteDir))
+	owner := device.ShellQuote(p.Attempt)
+	script := "# capsulad-installer: clean deployment attempt\n" +
+		"OWNER=" + owner + "\n" +
+		"rm -f " + device.ShellQuote(p.BundlePath) + " " + device.ShellQuote(p.CLIPath) + " " +
+		device.ShellQuote(p.ScriptPath) + " " + device.ShellQuote(p.LogPath) + " " +
+		device.ShellQuote(p.ReleasePath) + "\n" +
+		"rm -rf " + device.ShellQuote(p.WorkerPath) + "\n" +
+		"LOCK=" + lock + "\n" +
+		"if [ -d \"$LOCK\" ] && [ \"$(cat \"$LOCK/owner\" 2>/dev/null)\" = \"$OWNER\" ]; then rm -rf \"$LOCK\"; fi\n" +
+		"exit 0\n"
+	return []string{"sh", "-c", script}
 }
 
 // EnsureStagingArgs creates or validates the installer's remote staging

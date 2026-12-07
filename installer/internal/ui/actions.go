@@ -289,12 +289,68 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		switch s {
 		case "enter", "i":
 			m.status = ""
-			return true, m.startOp(opDeploy)
+			return true, m.beginDeploy()
 		case "esc":
 			m.screen = screenConfirm
 			m.status = ""
 		}
 		return true, nil
+
+	case screenKeptPassword:
+		switch s {
+		case "ctrl+e":
+			// Explicit alternate mode: the next value is canonical padded
+			// standard Base64, so bytes such as CR, LF, NUL and invalid UTF-8
+			// can be entered without being interpreted in ordinary mode.
+			m.keepEncoded = !m.keepEncoded
+			if m.keepEncoded {
+				m.keepPass.CharLimit = maxKeptPasswordInputChars
+			} else {
+				m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
+			}
+			m.keepPass.SetValue("")
+			if m.keepEncoded {
+				m.status = m.cat.keptPassEncodedLabel
+			} else {
+				m.status = ""
+			}
+			return true, nil
+		case "enter":
+			raw := m.keepPass.Value()
+			if raw == "" {
+				m.status = m.cat.statusKeptPassRequired
+				return true, nil
+			}
+			pw := raw
+			if m.keepEncoded {
+				decoded, err := decodeEncodedRetainedPassword(raw)
+				if err != nil {
+					m.status = m.cat.statusKeptPassEncodedInvalid
+					return true, nil
+				}
+				pw = decoded
+			} else if strings.ContainsAny(raw, "\r\n") {
+				m.status = m.cat.errPasswordNewline
+				return true, nil
+			}
+			if pw == "" {
+				m.status = m.cat.statusKeptPassRequired
+				return true, nil
+			}
+			if len(pw) > install.MaxRetainedPasswordBytes {
+				m.status = fmt.Sprintf(m.cat.statusKeptPassEncodedTooLong, len(pw), install.MaxRetainedPasswordBytes)
+				return true, nil
+			}
+			m.retainedPass = pw
+			m.resetKeptPasswordInput()
+			m.status = ""
+			return true, m.startOp(opDeploy)
+		case "esc":
+			m.resetKeptPasswordInput()
+			m.screen = screenReview
+			m.status = ""
+		}
+		return false, nil
 
 	case screenWorking:
 		if s == "pgup" || s == "pgdown" || s == "up" || s == "down" {
@@ -566,6 +622,9 @@ func (m *model) runErrAction(key string) (bool, tea.Cmd) {
 	switch key {
 	case "r":
 		if m.errOp != opNone {
+			if m.errOp == opDeploy {
+				return true, m.beginDeploy()
+			}
 			return true, m.startOp(m.errOp)
 		}
 	case "b":
@@ -709,6 +768,59 @@ func (m *model) chosenPassword() string {
 
 func osc52(s string) string {
 	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(s)) + "\x07"
+}
+
+// maxKeptPasswordInputChars is the canonical padded standard Base64 length of
+// the largest released credential: ceil(1024/3)*4 == 1368 characters.
+const maxKeptPasswordInputChars = 1368
+
+// resetKeptPasswordInput returns the prompt to its ordinary one-line mode.
+func (m *model) resetKeptPasswordInput() {
+	m.keepEncoded = false
+	m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
+	m.keepPass.SetValue("")
+	m.keepPass.Blur()
+}
+
+// decodeEncodedRetainedPassword parses the explicit Base64 mode. It requires
+// canonical padded standard Base64 and returns the exact bytes, including
+// invalid UTF-8 that v1.0.0 accepted. It is never applied to ordinary prompt
+// input.
+func decodeEncodedRetainedPassword(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("empty encoded password")
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	if base64.StdEncoding.EncodeToString(decoded) != raw {
+		return "", errors.New("encoded password is not canonical padded standard base64")
+	}
+	return string(decoded), nil
+}
+
+// deferPasswordReplacement reports whether a newly chosen password must wait
+// until after the health gate. Every replacement on a configured device is
+// deferred: a release label is not proof of the credential format, so a
+// rollback must still find the old password instead of a record the previous
+// binary cannot read.
+func deferPasswordReplacement(configured bool, mode passwordMode) bool {
+	return configured && mode != passKeep
+}
+
+// beginDeploy prompts for the retained v1.0.0 password when the upgrade must
+// verify and migrate it, then starts the deployment. A retry after a migration
+// failure already holds the value and proceeds directly.
+func (m *model) beginDeploy() tea.Cmd {
+	if m.migration.Needed && m.migration.Configured && m.passMode == passKeep &&
+		m.retainedPass == "" {
+		m.resetKeptPasswordInput()
+		m.status = ""
+		m.screen = screenKeptPassword
+		return nil
+	}
+	return m.startOp(opDeploy)
 }
 
 func (m *model) startOp(kind opKind) tea.Cmd {
@@ -979,8 +1091,15 @@ func (m *model) prepareCmd() tea.Cmd {
 		if err != nil {
 			logf("could not read the existing admin-password state: %v", err)
 		}
+		migration, migErr := inst.ProbeCredentialMigration(ctx, auth)
+		if migErr != nil {
+			logf("could not determine the credential migration state: %v", migErr)
+		} else if migration.Needed {
+			logf("this upgrade re-hashes the existing administrator password after a successful deployment")
+		}
 		host := inst.Hostname(ctx)
 		res.inst, res.det, res.auth, res.host = inst, det, auth, host
+		res.migration = migration
 
 		if det.Platform.Stock() {
 			b, err := inst.Backup(ctx, addr)
@@ -1027,22 +1146,29 @@ func (m *model) deployCmd() tea.Cmd {
 	ctx := m.ctx
 	logf := m.logFunc()
 	expectedIdentity := m.identity
+	migration := m.migration
+	retained := m.retainedPass
 
-	var before install.BeforeLaunch
-	if !(configured && mode == passKeep) {
-		before = func(ctx context.Context) error { return inst.ApplyPassword(ctx, password, hostname, addr) }
-	}
 	if configured {
 		inst.TLSName = ""
 	} else {
 		inst.TLSName = hostname
 	}
 
+	// A replacement password is written after the health gate on a configured
+	// device. Before then the old daemon must remain able to read the
+	// credential if the deployment rolls back.
+	deferReplacement := deferPasswordReplacement(configured, mode)
+	upgradeKeep := configured && mode == passKeep && migration.Needed
+
 	return func() tea.Msg {
 		res := opDoneMsg{kind: opDeploy}
 		if configured && mode == passKeep {
 			logf(m.cat.logKeepingPassword)
 		}
+
+		// The migration-only path writes a credential too, so it must verify
+		// the peer first, exactly like a deployment.
 		if adb, ok := inst.Dev.(*device.ADB); ok && adb.USB {
 			if !adb.USBTransportBound() {
 				res.err = errors.New("USB session is no longer bound to the reviewed device; go back, rediscover it and prepare a new installation review")
@@ -1067,6 +1193,7 @@ func (m *model) deployCmd() tea.Cmd {
 			res.err = err
 			return res
 		}
+
 		if err := inst.PrepareUSBInstall(ctx); err != nil {
 			res.err = err
 			return res
@@ -1077,11 +1204,60 @@ func (m *model) deployCmd() tea.Cmd {
 				return res
 			}
 		}
+
+		var before install.BeforeLaunch
+		apply := func(ctx context.Context) error { return inst.ApplyPassword(ctx, password, hostname, addr) }
+		switch {
+		case !configured:
+			before = apply
+		case deferReplacement:
+			// Preserve the existing password until rollback is no longer
+			// possible; only make sure a certificate exists for the launch.
+			before = func(ctx context.Context) error { return inst.EnsureUpgradeCertificate(ctx, hostname, addr) }
+		}
+
+		var preflight install.DeployPreflight
+		if upgradeKeep {
+			preflight = func(ctx context.Context) (bool, error) {
+				supported, err := inst.ProbePasswordMigrationCLI(ctx, inst.CLI)
+				if err != nil {
+					return false, err
+				}
+				if !supported {
+					// The target predates the credential commands. Keep the
+					// legacy record rather than guess at a migration.
+					return false, nil
+				}
+				if err := inst.VerifyRetainedPassword(ctx, inst.CLI, retained); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		}
+
 		// Credentials are created before the detached launch: a fresh daemon
 		// only opens its HTTPS listener when they exist at startup.
-		dep, err := inst.Deploy(ctx, jingle, before)
+		dep, err := inst.DeployWithPreflight(ctx, jingle, before, preflight)
 		res.deploy = &dep
+		if dep.Launched && !dep.Unconfirmed {
+			// The worker published a terminal result, so it has stopped its
+			// deployer child. Keep the device lock through HTTPS verification
+			// and any credential write, then release it on every return path.
+			// A failure below still leaves the deployment installed, but the
+			// next retry runs a full deployment again rather than trusting
+			// stale migration-only state.
+			defer func() {
+				relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+				defer cancel()
+				if relErr := inst.ReleaseDeployment(relCtx); relErr != nil {
+					logf("deployment lock was not released safely: %v", relErr)
+				}
+			}()
+		}
 		if err != nil {
+			if errors.Is(err, install.ErrRetainedPasswordRejected) {
+				res.retainedRejected = true
+			}
 			res.err = err
 			return res
 		}
@@ -1102,6 +1278,24 @@ func (m *model) deployCmd() tea.Cmd {
 			return res
 		}
 		res.fingerprint = fp
+
+		if deferReplacement {
+			if err := inst.SetPasswordInstalled(ctx, password); err != nil {
+				res.err = fmt.Errorf("%w; the deployment succeeded and the device is healthy, and the previous password is still in place. Retry the upgrade; the deployment will run again", err)
+				return res
+			}
+		}
+		if upgradeKeep {
+			if !dep.MigrationSupported {
+				logf(m.cat.logMigrationUnavailable)
+			} else if err := inst.MigrateRetainedPassword(ctx, retained); err != nil {
+				res.err = fmt.Errorf("%w; the deployment is complete and the existing password still works. Retry the upgrade; the deployment will run again", err)
+				return res
+			} else {
+				res.migrated = true
+			}
+		}
+		res.deployed = true
 		return res
 	}
 }
@@ -1241,7 +1435,20 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 			m.appError = msg.err.Error()
 		case opDeploy:
 			if msg.deploy != nil {
+				m.deploy = msg.deploy
 				m.deployTail = msg.deploy.Log
+			}
+			if msg.fingerprint != "" {
+				m.fingerprint = msg.fingerprint
+			}
+			if msg.retainedRejected {
+				m.retainedPass = ""
+				m.resetKeptPasswordInput()
+			} else if msg.err != nil && errors.Is(msg.err, install.ErrCredentialMigration) {
+				// A migration may reject the plaintext itself; do not retry
+				// the same value silently.
+				m.retainedPass = ""
+				m.resetKeptPasswordInput()
 			}
 		}
 		m.showError(msg)
@@ -1266,6 +1473,11 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 	case opPrepare:
 		m.det = msg.det
 		m.authState = msg.auth
+		m.migration = msg.migration
+		// A new review is a new device state: never carry a retained password
+		// from an earlier review.
+		m.retainedPass = ""
+		m.resetKeptPasswordInput()
 		m.backup = msg.backup
 		m.space = msg.space
 		m.spaceApps = msg.appsOff
@@ -1300,6 +1512,12 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 	case opDeploy:
 		m.deploy = msg.deploy
 		m.fingerprint = msg.fingerprint
+		if msg.deployed {
+			m.migration.Needed = false
+			m.migration.Recover = false
+		}
+		m.retainedPass = ""
+		m.resetKeptPasswordInput()
 		m.passwordAcked = false
 		m.copied = false
 		m.screen = screenShowPassword

@@ -21,6 +21,7 @@ type catalog struct {
 	stepAddress        string
 	stepOptions        string
 	stepSummary        string
+	stepKeptPassword   string
 	stepPassword       string
 	stepWiFi           string
 	stepApps           string
@@ -31,40 +32,42 @@ type catalog struct {
 	stepHostKey        string
 	stepAbort          string
 
-	hintDevice         string
-	hintFirmware       string
-	hintAddressStock   string
-	hintAddressAlpine  string
-	hintForm           string
-	hintFormEditing    string
-	hintSummary        string
-	hintWorking        string
-	hintPassword       string
-	hintChangePassword string
-	hintWiFi           string
-	hintWiFiPass       string
-	hintWiFiManual     string
-	hintApps           string
-	hintMarusia        string
-	hintComplete       string
-	hintError          string
-	hintHostKey        string
-	hintAbort          string
-	hintScroll         string
-	hintUSB            string
+	hintDevice              string
+	hintFirmware            string
+	hintAddressStock        string
+	hintAddressAlpine       string
+	hintForm                string
+	hintFormEditing         string
+	hintSummary             string
+	hintKeptPassword        string
+	hintKeptPasswordEncoded string
+	hintWorking             string
+	hintPassword            string
+	hintChangePassword      string
+	hintWiFi                string
+	hintWiFiPass            string
+	hintWiFiManual          string
+	hintApps                string
+	hintMarusia             string
+	hintComplete            string
+	hintError               string
+	hintHostKey             string
+	hintAbort               string
+	hintScroll              string
+	hintUSB                 string
 
 	// Step 1.
-	deviceHeading            string
-	languageLabel            string
-	langEnglish              string
-	langRussian              string
-	deviceLabel              string
-	deviceOriginal           string
-	deviceMini               string
-	supported                string
-	originalNote             string
-	miniNote                 string
-	fatLimitations           string
+	deviceHeading  string
+	languageLabel  string
+	langEnglish    string
+	langRussian    string
+	deviceLabel    string
+	deviceOriginal string
+	deviceMini     string
+	supported      string
+	originalNote   string
+	miniNote       string
+	fatLimitations string
 
 	// Step 2.
 	firmwareHeading    string
@@ -91,19 +94,19 @@ type catalog struct {
 	addressAlpineNote    string
 	statusAddressEmpty   string
 	statusAlpineCreds    string
-	adbTransportLabel string
-	transportNetwork  string
-	transportUSB      string
-	usbPrerequisite   string
-	usbHeading        string
-	usbEmpty          string
-	usbSelectHint     string
-	usbAuthorized     string
-	usbUnauthorized   string
-	usbOffline        string
-	opDiscoverUSB     string
-	usbNoWebAddress   string
-	usbCertAccessNote string
+	adbTransportLabel    string
+	transportNetwork     string
+	transportUSB         string
+	usbPrerequisite      string
+	usbHeading           string
+	usbEmpty             string
+	usbSelectHint        string
+	usbAuthorized        string
+	usbUnauthorized      string
+	usbOffline           string
+	opDiscoverUSB        string
+	usbNoWebAddress      string
+	usbCertAccessNote    string
 
 	// Step 4: installation options.
 	optionsHeading         string
@@ -159,15 +162,24 @@ type catalog struct {
 	connectingWiFi   string
 
 	// Administrator password screens.
-	passwordScreenHeading string
-	keepingPassword       string
-	recoverPassword       string
-	onlyTimeShown         string
-	copyRequested         string
-	storedPassword        string
-	statusConfirmStored   string
-	changePasswordHeading string
-	changePasswordNote    string
+	passwordScreenHeading        string
+	keepingPassword              string
+	recoverPassword              string
+	onlyTimeShown                string
+	copyRequested                string
+	storedPassword               string
+	statusConfirmStored          string
+	changePasswordHeading        string
+	changePasswordNote           string
+	keptPassHeading              string
+	keptPassNote                 string
+	keptPassEncodedLabel         string
+	keptPassEncodedNote          string
+	statusKeptPassRequired       string
+	statusKeptPassEncodedInvalid string
+	statusKeptPassEncodedTooLong string
+	legacyCredentialReviewNote   string
+	logMigrationUnavailable      string
 
 	// Wi-Fi.
 	wifiHeading              string
@@ -307,6 +319,7 @@ var enCatalog = catalog{
 	stepAddress:        "Address",
 	stepOptions:        "Installation options",
 	stepSummary:        "Installation summary",
+	stepKeptPassword:   "Existing password",
 	stepPassword:       "Admin password",
 	stepWiFi:           "Wi-Fi",
 	stepApps:           "Apps",
@@ -325,6 +338,7 @@ var enCatalog = catalog{
 	hintForm:           "↑/↓ move · enter/space change · esc back",
 	hintFormEditing:    "enter capture · esc cancel",
 	hintSummary:        "enter install · esc back",
+	hintKeptPassword:   "enter verify · esc back",
 	hintWorking:        "pgup/pgdn log · esc stop · ctrl+c stop",
 	hintPassword:       "enter continue · space confirm · c copy · n change",
 	hintChangePassword: "enter set password · esc back",
@@ -339,17 +353,17 @@ var enCatalog = catalog{
 	hintAbort:          "↑/↓ choose · enter confirm · ctrl+c stop now",
 	hintScroll:         "↕ pgup/pgdn",
 
-	deviceHeading:            "Select your language and device",
-	languageLabel:            "Language",
-	langEnglish:              "English (UK)",
-	langRussian:              "Русский",
-	deviceLabel:              "Device",
-	deviceOriginal:           "Capsula (Fat Capsula)",
-	deviceMini:               "Capsula Mini",
-	supported:                "supported",
-	originalNote:             "Jailbroken stock firmware only. The currently published core release has no Fat Capsula bundle; installation needs an offline tree containing the matching bundle.",
-	miniNote:                 "Jailbroken Rockchip or Amlogic with Alpine Linux or stock software.",
-	fatLimitations:            "Known limitations: LED-ring output and microphone capture are unsupported; LED, mute and control mappings are unverified.",
+	deviceHeading:  "Select your language and device",
+	languageLabel:  "Language",
+	langEnglish:    "English (UK)",
+	langRussian:    "Русский",
+	deviceLabel:    "Device",
+	deviceOriginal: "Capsula (Fat Capsula)",
+	deviceMini:     "Capsula Mini",
+	supported:      "supported",
+	originalNote:   "Jailbroken stock firmware only. The currently published core release has no Fat Capsula bundle; installation needs an offline tree containing the matching bundle.",
+	miniNote:       "Jailbroken Rockchip or Amlogic with Alpine Linux or stock software.",
+	fatLimitations: "Known limitations: LED-ring output and microphone capture are unsupported; LED, mute and control mappings are unverified.",
 
 	firmwareHeading:    "What software is your device running?",
 	firmwareStock:      "Jailbroken stock (capsula-jb)",
@@ -428,7 +442,7 @@ var enCatalog = catalog{
 	usbClockNote:          "For USB, a device clock over 60 seconds out will be set from this computer. An invalid existing certificate is never replaced automatically; follow the recovery instructions and reimport it.",
 
 	opPrepare:        "Connecting to the device and preparing the installation",
-	opDiscoverUSB:     "Discovering USB ADB devices",
+	opDiscoverUSB:    "Discovering USB ADB devices",
 	opDeploy:         "Deploying capsulad (detached; the link may drop)",
 	opWiFiStatus:     "Reading Wi-Fi state",
 	opWiFiConnect:    "Joining the Wi-Fi network",
@@ -438,15 +452,25 @@ var enCatalog = catalog{
 	opWorking:        "Working",
 	connectingWiFi:   "Connecting to Wi-Fi",
 
-	passwordScreenHeading: "Your administrator password",
-	keepingPassword:       "Keeping the existing administrator password.",
-	recoverPassword:       "Recover it with `capsulad-cli auth set-password` in the device shell.",
-	onlyTimeShown:         "This is the only time it is shown. Store it in a password manager.",
-	copyRequested:         "Copy requested (OSC 52); paste it into your password manager.",
-	storedPassword:        "I have stored this password",
-	statusConfirmStored:   "Confirm you have stored the password (space), or press c to copy it.",
-	changePasswordHeading: "Set a new administrator password",
-	changePasswordNote:    "It is sent to the device on stdin and never enters argv or the log.",
+	passwordScreenHeading:        "Your administrator password",
+	keepingPassword:              "Keeping the existing administrator password.",
+	recoverPassword:              "Recover it with `capsulad-cli auth set-password` in the device shell.",
+	onlyTimeShown:                "This is the only time it is shown. Store it in a password manager.",
+	copyRequested:                "Copy requested (OSC 52); paste it into your password manager.",
+	storedPassword:               "I have stored this password",
+	statusConfirmStored:          "Confirm you have stored the password (space), or press c to copy it.",
+	changePasswordHeading:        "Set a new administrator password",
+	changePasswordNote:           "It is sent to the device on stdin and never enters argv or the log.",
+	keptPassHeading:              "Confirm the existing administrator password",
+	keptPassNote:                 "This is a v1.0.0 upgrade. The password is verified with the new device CLI, sent over stdin, and re-hashed only after the deployment passes its health check. It is never shown or logged. Press ctrl+e only for bytes the single-line prompt cannot carry; encoded mode accepts canonical padded standard Base64 and preserves the exact bytes, including invalid UTF-8.",
+	keptPassEncodedLabel:         "Encoded input mode: type canonical padded standard Base64 for the exact password bytes. Ordinary input is not decoded; ctrl+e switches modes.",
+	keptPassEncodedNote:          "The Base64 value is decoded once and sent as the exact password bytes, including line breaks and invalid UTF-8. It never enters argv or the log.",
+	hintKeptPasswordEncoded:      "enter verify · ctrl+e normal · esc back",
+	statusKeptPassRequired:       "Enter the existing administrator password.",
+	statusKeptPassEncodedInvalid: "That is not canonical padded standard Base64. Encode the exact password bytes and paste the result without spaces.",
+	statusKeptPassEncodedTooLong: "The decoded password is %d bytes; the released limit is %d bytes.",
+	legacyCredentialReviewNote:   "This upgrade replaces the v1.0.0 administrator password hash with the current one after a successful deployment. You will be asked for the existing password next; it is never shown or logged. If the upgrade fails, the old password keeps working.",
+	logMigrationUnavailable:      "the target release does not carry the credential migration commands; the existing v1.0.0 password is preserved and still works",
 
 	wifiHeading:              "Wi-Fi",
 	wifiStateLabel:           "State",
@@ -566,7 +590,7 @@ var enCatalog = catalog{
 	abortStepFallback:        "a device step",
 
 	errPasswordShortFormat:  "password must be at least %d characters",
-	errPasswordNewline:      "password must not contain a line break",
+	errPasswordNewline:      "a line break needs the encoded mode; press ctrl+e and enter canonical Base64",
 	errSSIDEmpty:            "SSID is empty",
 	errSSIDStartsDashFormat: "SSID %q starts with '-'; enter it manually with a different spelling or choose another network",
 	errSSIDControl:          "SSID contains a control character",
@@ -586,6 +610,7 @@ var ruCatalog = catalog{
 	stepAddress:        "Адрес",
 	stepOptions:        "Параметры установки",
 	stepSummary:        "Сводка установки",
+	stepKeptPassword:   "Существующий пароль",
 	stepPassword:       "Пароль администратора",
 	stepWiFi:           "Wi-Fi",
 	stepApps:           "Приложения",
@@ -604,6 +629,7 @@ var ruCatalog = catalog{
 	hintForm:           "↑/↓ выбор · enter/space изменить · esc назад",
 	hintFormEditing:    "enter сохранить · esc отмена",
 	hintSummary:        "enter установить · esc назад",
+	hintKeptPassword:   "enter проверить · esc назад",
 	hintWorking:        "pgup/pgdn журнал · esc остановить · ctrl+c остановить",
 	hintPassword:       "enter продолжить · space подтвердить · c копировать · n изменить",
 	hintChangePassword: "enter сохранить · esc назад",
@@ -618,18 +644,18 @@ var ruCatalog = catalog{
 	hintAbort:          "↑/↓ выбор · enter подтвердить · ctrl+c остановить сейчас",
 	hintScroll:         "↕ pgup/pgdn",
 
-	deviceHeading:            "Выберите язык и устройство",
-	languageLabel:            "Язык",
-	langEnglish:              "English (UK)",
-	langRussian:              "Русский",
-	deviceLabel:              "Устройство",
-	deviceOriginal:           "Капсула (Fat Capsula)",
-	deviceMini:               "Капсула Мини",
+	deviceHeading:  "Выберите язык и устройство",
+	languageLabel:  "Язык",
+	langEnglish:    "English (UK)",
+	langRussian:    "Русский",
+	deviceLabel:    "Устройство",
+	deviceOriginal: "Капсула (Fat Capsula)",
+	deviceMini:     "Капсула Мини",
 
-	supported:                "поддерживается",
-	originalNote:             "Только взломанная стоковая прошивка. В опубликованном основном релизе сейчас нет пакета Fat Capsula; используйте офлайн-каталог с подходящим пакетом.",
-	miniNote:                 "Взломанные Rockchip или Amlogic с Alpine Linux либо стоковой прошивкой.",
-	fatLimitations:            "Известные ограничения: вывод на световое кольцо и захват микрофона не поддерживаются; соответствия LED, mute и кнопок не проверены.",
+	supported:      "поддерживается",
+	originalNote:   "Только взломанная стоковая прошивка. В опубликованном основном релизе сейчас нет пакета Fat Capsula; используйте офлайн-каталог с подходящим пакетом.",
+	miniNote:       "Взломанные Rockchip или Amlogic с Alpine Linux либо стоковой прошивкой.",
+	fatLimitations: "Известные ограничения: вывод на световое кольцо и захват микрофона не поддерживаются; соответствия LED, mute и кнопок не проверены.",
 
 	firmwareHeading:    "Какая прошивка сейчас на вашем устройстве?",
 	firmwareStock:      "Взломанная стоковая (capsula-jb)",
@@ -708,7 +734,7 @@ var ruCatalog = catalog{
 	usbClockNote:          "При подключении по USB часы устройства с отклонением более 60 секунд будут установлены по часам компьютера. Недействительный сертификат не заменяется автоматически: следуйте инструкции восстановления и импортируйте новый сертификат.",
 
 	opPrepare:        "Подключение к устройству и подготовка установки",
-	opDiscoverUSB:     "Поиск USB-устройств ADB",
+	opDiscoverUSB:    "Поиск USB-устройств ADB",
 	opDeploy:         "Развёртывание capsulad (отдельно; соединение может прерваться)",
 	opWiFiStatus:     "Чтение состояния Wi-Fi",
 	opWiFiConnect:    "Подключение к сети Wi-Fi",
@@ -718,15 +744,25 @@ var ruCatalog = catalog{
 	opWorking:        "Выполняется",
 	connectingWiFi:   "Подключение к Wi-Fi",
 
-	passwordScreenHeading: "Ваш пароль администратора",
-	keepingPassword:       "Сохраняется существующий пароль администратора.",
-	recoverPassword:       "Восстановить можно командой `capsulad-cli auth set-password` в оболочке устройства.",
-	onlyTimeShown:         "Пароль показывается только один раз. Сохраните его в менеджере паролей.",
-	copyRequested:         "Запрошено копирование (OSC 52); вставьте пароль в менеджер паролей.",
-	storedPassword:        "Я сохранил этот пароль",
-	statusConfirmStored:   "Подтвердите, что сохранили пароль (space), или нажмите c, чтобы скопировать.",
-	changePasswordHeading: "Задайте новый пароль администратора",
-	changePasswordNote:    "Он передаётся на устройство через stdin и не попадает в argv или журнал.",
+	passwordScreenHeading:        "Ваш пароль администратора",
+	keepingPassword:              "Сохраняется существующий пароль администратора.",
+	recoverPassword:              "Восстановить можно командой `capsulad-cli auth set-password` в оболочке устройства.",
+	onlyTimeShown:                "Пароль показывается только один раз. Сохраните его в менеджере паролей.",
+	copyRequested:                "Запрошено копирование (OSC 52); вставьте пароль в менеджер паролей.",
+	storedPassword:               "Я сохранил этот пароль",
+	statusConfirmStored:          "Подтвердите, что сохранили пароль (space), или нажмите c, чтобы скопировать.",
+	changePasswordHeading:        "Задайте новый пароль администратора",
+	changePasswordNote:           "Он передаётся на устройство через stdin и не попадает в argv или журнал.",
+	keptPassHeading:              "Подтвердите существующий пароль администратора",
+	keptPassNote:                 "Это обновление с v1.0.0. Пароль проверяется новым CLI устройства, передаётся через stdin и перехешируется только после успешной проверки здоровья развёртывания. Он не отображается и не журналируется. Нажмите ctrl+e, только если пароль содержит байты, которые нельзя передать одной строкой; режим кодирования принимает канонический Base64 с выравниванием и сохраняет точные байты, включая некорректный UTF-8.",
+	keptPassEncodedLabel:         "Режим кодирования: введите канонический Base64 с выравниванием для точных байтов пароля. Обычный ввод не декодируется; ctrl+e переключает режимы.",
+	keptPassEncodedNote:          "Значение Base64 декодируется один раз и передаётся как точные байты пароля, включая переводы строк и некорректный UTF-8. Оно не попадает в argv или журнал.",
+	hintKeptPasswordEncoded:      "enter проверить · ctrl+e обычный · esc назад",
+	statusKeptPassRequired:       "Введите существующий пароль администратора.",
+	statusKeptPassEncodedInvalid: "Это не канонический Base64 с выравниванием. Закодируйте точные байты пароля и вставьте результат без пробелов.",
+	statusKeptPassEncodedTooLong: "Декодированный пароль занимает %d байт; предел выпущенной версии — %d байт.",
+	legacyCredentialReviewNote:   "Это обновление заменит хеш пароля администратора v1.0.0 на текущий после успешного развёртывания. Далее потребуется существующий пароль; он не отображается и не журналируется. Если обновление не удастся, старый пароль продолжит работать.",
+	logMigrationUnavailable:      "целевой релиз не содержит команд миграции учётных данных; существующий пароль v1.0.0 сохранён и продолжает работать",
 
 	wifiHeading:              "Wi-Fi",
 	wifiStateLabel:           "Состояние",
@@ -846,15 +882,15 @@ var ruCatalog = catalog{
 	abortStepFallback:        "шаг устройства",
 
 	errPasswordShortFormat:  "пароль должен содержать не менее %d символов",
-	errPasswordNewline:      "пароль не должен содержать перевод строки",
+	errPasswordNewline:      "перевод строки требует режима кодирования; нажмите ctrl+e и введите канонический Base64",
 	errSSIDEmpty:            "SSID пуст",
 	errSSIDStartsDashFormat: "SSID %q начинается с '-'; введите другое имя или выберите другую сеть",
 	errSSIDControl:          "SSID содержит управляющий символ",
 
 	platformLabels: map[device.Platform]string{
-		device.PlatformRockchipStock: "Взломанная заводская (Rockchip RK3308)",
+		device.PlatformRockchipStock:   "Взломанная заводская (Rockchip RK3308)",
 		device.PlatformFatCapsulaStock: "Взломанная заводская (Fat Capsula RK3308)",
-		device.PlatformAmlogicStock:  "Взломанная заводская (Amlogic A113X)",
-		device.PlatformAmlogicAlpine: "Alpine Linux (Amlogic A113X)",
+		device.PlatformAmlogicStock:    "Взломанная заводская (Amlogic A113X)",
+		device.PlatformAmlogicAlpine:   "Alpine Linux (Amlogic A113X)",
 	},
 }

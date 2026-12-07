@@ -36,7 +36,7 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/sandbox` | Linux namespace/UID launcher and runtime discovery |
 | `internal/artifact`, `internal/manifest`, `internal/registry` | package format, manifest schema, installation |
 | `internal/assets` | shared read-only asset store |
-| `internal/websecurity` | self-signed TLS, Argon2id password, API keys, sessions |
+| `internal/websecurity` | self-signed TLS, PBKDF2-SHA256 password (legacy Argon2id verification), API keys, sessions |
 | `internal/provenance` | Sigstore/GitHub attestation verification |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |
@@ -1070,6 +1070,9 @@ display states and the streaming limits.
 capsulad-cli -data-dir build/demo status          # device, resources, runs, audio
 capsulad-cli -data-dir build/demo auth init -hostname localhost -ip 127.0.0.1
 capsulad-cli -data-dir build/demo auth set-password
+capsulad-cli -data-dir build/demo auth verify-password -password-stdin < password.txt
+capsulad-cli -data-dir build/demo auth verify-password -password-stdin-base64 < password.b64
+capsulad-cli -data-dir build/demo auth migrate-password -password-stdin < password.txt
 capsulad-cli -data-dir build/demo auth key create automation
 capsulad-cli -data-dir build/demo auth key create agent --scope operator
 capsulad-cli -data-dir build/demo auth key list
@@ -1107,6 +1110,31 @@ this only through `cert renew` or a fresh `auth init`.
 exactly one line and the two flags are mutually exclusive. With neither flag an interactive
 terminal prompts, and a non-terminal `set-password` still generates a password. Use
 `-password-stdin` from an installer so the password never appears in `ps` or shell history.
+`auth status` prints an additive `password scheme: argon2id|pbkdf2-sha256` line (or `none`).
+
+New passwords use PBKDF2-HMAC-SHA-256 with 600,000 iterations, a 16-byte random salt and a
+32-byte key; the record stores the scheme and factors explicitly. An existing record written
+with Argon2id still authenticates. `auth verify-password` proves the current password without
+writing anything, and `auth migrate-password` explicitly upgrades a legacy record after proving
+that same plaintext: it atomically replaces the record with a PBKDF2-only one through the normal
+cross-process update, invalidates browser sessions and is idempotent. Both commands accept either
+`-password-stdin` or `-password-stdin-base64`, which are mutually exclusive; an interactive
+terminal prompts without echo and the secret is never printed or put in argv. `-password-stdin`
+reads exactly one line and preserves the bytes between the line endings, matching the Web login.
+A line ending is one CRLF pair or one bare LF; any other CR is payload, and a final line without
+a newline is still read. A legacy credential may instead contain CR, LF or NUL that a single-line
+text transport cannot carry; `-password-stdin-base64` is the explicit encoded mode for those
+bytes. It reads exactly one line of strict canonical padded standard base64 (at most 1368 input
+characters decoding to 1-1024 bytes), rejects malformed, noncanonical, whitespace-padded or
+out-of-range input, and hands the exact decoded bytes to verification or migration. A terminal
+reads either frame without echo in raw mode with the original settings restored afterwards, so
+the canonical line limit cannot truncate it and CR or LF terminates it. `-password-stdin` content
+is never implicitly interpreted as base64. Wrong input writes nothing. A plain Web login never
+rewrites a legacy record, and a record with an unrecognised scheme is left untouched. Run the
+migration only after the new daemon is deployed and healthy: before that commit the old record
+and binary still authenticate, while after it the migration is one-way and a downgrade requires
+setting a new password on the older binary. The installer can retry the migration directly; it
+does not need a redeploy.
 
 The `wifi` commands are the installer's station/provisioning surface. They call the local
 HTTPS administration API on `-web-url` (default `https://127.0.0.1:8443`, as bound by the

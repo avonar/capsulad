@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -469,22 +471,37 @@ func TestCreateBackupSentinel(t *testing.T) {
 }
 
 func TestDeployScriptAndMarker(t *testing.T) {
-	p := NewDeployPlan("/data/capsdemo", PlatformRockchipStock, "deploy-bundle.tar.gz", false)
+	p := NewDeployPlan("/data/capsdemo", PlatformRockchipStock, "deploy-bundle.tar.gz", false).WithAttempt("abc123")
 	script := DeployScript(p)
 	for _, want := range []string{
 		"umask 022",
-		"/tmp/capsulad-installer/capsulad-cli -data-dir /data/capsdemo deploy /tmp/capsulad-installer/deploy-bundle.tar.gz -platform rockchip-stock -staging /run -timeout 180s > /tmp/capsulad-installer/deploy.log 2>&1",
-		"echo exit=$? >> /tmp/capsulad-installer/deploy.log",
+		"LOCK=/tmp/capsulad-installer/deploy.lock",
+		"OWNER=abc123",
+		"SCRIPT=/tmp/capsulad-installer/deploy-abc123.sh",
+		"RELEASE=/tmp/capsulad-installer/deploy-abc123.release",
+		"WORKER=/tmp/capsulad-installer/deploy-abc123.worker",
+		"if ! mkdir \"$WORKER\" 2>/dev/null; then exit 76; fi",
+		"rm -rf \"$WORKER\"",
+		"MAXLOG=16384",
+		"[ \"$(cat \"$LOCK/owner\" 2>/dev/null)\" != \"$OWNER\" ]",
+		"wait_release",
+		"tail -c \"$MAXLOG\" \"$LOG\"",
+		"rm -f \"$SCRIPT\" \"$CLI\" \"$BUNDLE\" \"$RELEASE\"",
+		"trap 'terminate 143' TERM",
+		"/tmp/capsulad-installer/capsulad-cli-abc123 -data-dir /data/capsdemo deploy /tmp/capsulad-installer/bundle-abc123.tar.gz -platform rockchip-stock -staging /run -timeout 180s > \"$LOG\" 2>&1 &",
+		"printf 'exit=%s\\n' \"$1\" >> \"$LOG\"",
+		"/tmp/capsulad-installer/deploy-abc123.log",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
 		}
 	}
 	launch := DetachedLaunch(p.ScriptPath)
-	if strings.Join(launch[0], " ") != "start-stop-daemon -S -b -x /tmp/capsulad-installer/deploy.sh" {
+	if strings.Join(launch[0], " ") != "start-stop-daemon -S -b -x /tmp/capsulad-installer/deploy-abc123.sh" {
 		t.Fatalf("primary launch = %v", launch[0])
 	}
-	if strings.Join(launch[1], " ") != "setsid sh /tmp/capsulad-installer/deploy.sh" {
+	if len(launch[1]) != 4 || launch[1][0] != "setsid" || launch[1][1] != "sh" || launch[1][2] != "-c" ||
+		!strings.Contains(launch[1][3], "deploy-abc123.sh </dev/null >/dev/null 2>&1 &") {
 		t.Fatalf("fallback launch = %v", launch[1])
 	}
 
@@ -791,5 +808,449 @@ esac
 	}
 	if !strings.Contains(string(log), "-t 41 shell ") || strings.Contains(string(log), "-s same shell ") {
 		t.Fatalf("unexpected adb calls: %s", log)
+	}
+}
+
+func writeDeployAttempt(t *testing.T, p DeployPlan) {
+	t.Helper()
+	if err := os.WriteFile(p.ScriptPath, []byte(DeployScript(p)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claimDeployLock(t *testing.T, dir, attempt string) {
+	t.Helper()
+	lock := DeployLockPath(dir)
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte(attempt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitForLogExit(t *testing.T, path, marker string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), marker) {
+			return string(data)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not publish %q", path, marker)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestDeployScriptSerializesCompetingAttempts(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nsleep 0.4\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	first := base.WithAttempt("aaaaaaaa")
+	second := base.WithAttempt("bbbbbbbb")
+	first.CLIPath, second.CLIPath = cli, cli
+	writeDeployAttempt(t, first)
+	writeDeployAttempt(t, second)
+	claimDeployLock(t, dir, "aaaaaaaa")
+
+	cmd1 := exec.Command("sh", first.ScriptPath)
+	if err := cmd1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// The first worker publishes its terminal result but keeps the lock until
+	// the host releases it.
+	if log := waitForLogExit(t, first.LogPath, "exit=0"); strings.Contains(log, "exit=75") {
+		t.Fatalf("first log = %q", log)
+	}
+	if _, err := os.Stat(DeployLockPath(dir)); err != nil {
+		t.Fatalf("lock was released before the host release marker: %v", err)
+	}
+
+	out, err := exec.Command("sh", second.ScriptPath).CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != WorkerOwnershipLostExit {
+		t.Fatalf("competing attempt = %v, %v\n%s", err, exitErr, out)
+	}
+	if _, err := os.Stat(second.LogPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a late nonowner wrote its log: %v", err)
+	}
+	if first.LogPath == second.LogPath {
+		t.Fatal("attempts shared a result log")
+	}
+
+	if err := os.WriteFile(first.ReleasePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd1.Wait(); err != nil {
+		t.Fatalf("first attempt: %v", err)
+	}
+	if _, err := os.Stat(DeployLockPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock was not removed after release: %v", err)
+	}
+}
+
+func TestDeployLockIsNeverAutoReclaimed(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("new")
+	p.CLIPath = cli
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, "crashed-attempt")
+
+	out, err := exec.Command("sh", p.ScriptPath).CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != WorkerOwnershipLostExit {
+		t.Fatalf("attempt over an existing lock = %v, %v\n%s", err, exitErr, out)
+	}
+	owner, err := os.ReadFile(filepath.Join(DeployLockPath(dir), "owner"))
+	if err != nil || string(owner) != "crashed-attempt" {
+		t.Fatalf("existing lock was altered: %q, %v", owner, err)
+	}
+}
+
+func TestDeployArtifactsRemovedAndLogBoundedAfterRelease(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	fake := "#!/bin/sh\ni=0\nwhile [ $i -lt 2000 ]; do echo \"line $i\"; i=$((i+1)); done\nexit 0\n"
+	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("lifecycle")
+	p.CLIPath = cli
+	if err := os.WriteFile(p.BundlePath, []byte("bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+
+	cmd := exec.Command("sh", p.ScriptPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForLogExit(t, p.LogPath, "exit=0")
+	if err := os.WriteFile(p.ReleasePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("deployment worker: %v", err)
+	}
+	for _, path := range []string{p.ScriptPath, p.CLIPath, p.BundlePath, p.ReleasePath, p.WorkerPath, DeployLockPath(dir)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("artifact %s was not removed: %v", path, err)
+		}
+	}
+	info, err := os.Stat(p.LogPath)
+	if err != nil {
+		t.Fatalf("diagnostic log missing: %v", err)
+	}
+	if info.Size() > MaxDiagnosticLogBytes {
+		t.Fatalf("log size = %d; limit = %d", info.Size(), MaxDiagnosticLogBytes)
+	}
+}
+
+func TestDeployAttemptPathsAreIsolated(t *testing.T) {
+	base := NewDeployPlan("/data/capsulad", PlatformRockchipStock, "deploy-bundle.tar.gz", false)
+	a := base.WithAttempt("one")
+	b := base.WithAttempt("two")
+	for _, pair := range [][2]string{
+		{a.ScriptPath, b.ScriptPath},
+		{a.LogPath, b.LogPath},
+		{a.CLIPath, b.CLIPath},
+		{a.BundlePath, b.BundlePath},
+		{a.ReleasePath, b.ReleasePath},
+	} {
+		if pair[0] == pair[1] {
+			t.Fatalf("attempt paths are not isolated: %v", pair)
+		}
+	}
+	if DeployLockPath(a.RemoteDir) != DeployLockPath(b.RemoteDir) {
+		t.Fatal("attempts must share one device-wide lock")
+	}
+}
+
+func TestDeployScriptRejectsDuplicateWrapperWithoutWritingResult(t *testing.T) {
+	dir := t.TempDir()
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("single-use")
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+	if err := os.Mkdir(p.WorkerPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := exec.Command("sh", p.ScriptPath).CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != WorkerClaimedExit {
+		t.Fatalf("duplicate wrapper = %v, %v", err, exitErr)
+	}
+	if _, err := os.Stat(p.LogPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("duplicate wrapper wrote the shared result log: %v", err)
+	}
+}
+
+func TestDetachedFallbackBackgroundsUnderExecInPlaceSetsid(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// BusyBox setsid execs its command in place instead of forking.
+	if err := os.WriteFile(filepath.Join(bin, "setsid"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "started")
+	worker := filepath.Join(dir, "worker.sh")
+	if err := os.WriteFile(worker, []byte("#!/bin/sh\necho started > "+marker+"\necho output-that-would-block-if-not-redirected\nsleep 0.8\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	launch := DetachedLaunch(worker)[1]
+	cmd := exec.Command(filepath.Join(bin, launch[0]), launch[1:]...)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	start := time.Now()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fallback launch: %v\n%s", err, out)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("exec-in-place setsid blocked for %s", elapsed)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSignalLeavesDeploymentUnconfirmedAndOwned(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nsleep 5\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("signalled")
+	p.CLIPath = cli
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+
+	cmd := exec.Command("sh", p.ScriptPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(p.LogPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("deployer did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("worker wrapper: %v", err)
+	}
+	log, err := os.ReadFile(p.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "exit=") {
+		t.Fatalf("signal published a releaseable terminal result: %q", log)
+	}
+	if !strings.Contains(string(log), "outcome unconfirmed") {
+		t.Fatalf("signal did not leave an unconfirmed diagnostic: %q", log)
+	}
+	for _, path := range []string{DeployLockPath(dir), p.WorkerPath, p.ScriptPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("signal must retain ownership for recovery: %s: %v", path, err)
+		}
+	}
+}
+
+func TestCleanupInvalidatesTokenBeforeWorkerClaim(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Delay exactly the worker-claim removal so a late wrapper arrives after
+	// the owner token is gone but before cleanup has finished.
+	fakeRM := "#!/bin/sh\ncase \"$*\" in *.worker*) sleep 0.5 ;; esac\nexec /bin/rm \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "rm"), []byte(fakeRM), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(dir, "fake-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("delayed-wrap")
+	p.CLIPath = cli
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+
+	cmd := exec.Command("sh", p.ScriptPath)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForLogExit(t, p.LogPath, "exit=0")
+	accepted, err := os.ReadFile(p.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.ReleasePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownerPath := filepath.Join(DeployLockPath(dir), "owner")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(ownerPath); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("cleanup did not invalidate the owner token")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	late := exec.Command("sh", p.ScriptPath)
+	_, err = late.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != WorkerOwnershipLostExit {
+		t.Fatalf("late wrapper = %v, %v", err, exitErr)
+	}
+	after, err := os.ReadFile(p.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(accepted) {
+		t.Fatalf("late nonowner touched the accepted log:\nbefore=%q\nafter=%q", accepted, after)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("cleanup worker: %v", err)
+	}
+}
+
+func TestTerminalResultSurvivesSignalUntilHostRelease(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("terminal-signal")
+	p.CLIPath = cli
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+
+	cmd := exec.Command("sh", p.ScriptPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForLogExit(t, p.LogPath, "exit=0")
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(DeployLockPath(dir)); err != nil {
+		t.Fatalf("signal after terminal success released the lock before the host marker: %v", err)
+	}
+	if _, err := os.Stat(p.WorkerPath); err != nil {
+		t.Fatalf("signal after terminal success removed the worker claim: %v", err)
+	}
+	if err := os.WriteFile(p.ReleasePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("worker after release: %v", err)
+	}
+	if _, err := os.Stat(DeployLockPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock was not removed after host release: %v", err)
+	}
+}
+
+func TestDirectChildSignalPublishesNoReleasableResult(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-cli")
+	pidPath := filepath.Join(dir, "cli.pid")
+	fake := "#!/bin/sh\necho $$ > " + pidPath + "\nsleep 5\nexit 0\n"
+	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base.RemoteDir = dir
+	p := base.WithAttempt("child-signal")
+	p.CLIPath = cli
+	writeDeployAttempt(t, p)
+	claimDeployLock(t, dir, p.Attempt)
+
+	cmd := exec.Command("sh", p.ScriptPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var childPID int
+	for {
+		data, err := os.ReadFile(pidPath)
+		if err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+			if childPID > 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("deployer child did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := syscall.Kill(childPID, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("worker wrapper: %v", err)
+	}
+	log, err := os.ReadFile(p.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "exit=") {
+		t.Fatalf("signalled child published a releasable result: %q", log)
+	}
+	if !strings.Contains(string(log), "outcome unconfirmed") {
+		t.Fatalf("signalled child did not leave an unconfirmed diagnostic: %q", log)
+	}
+	for _, path := range []string{DeployLockPath(dir), p.WorkerPath, p.ScriptPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("signalled child must retain ownership: %s: %v", path, err)
+		}
 	}
 }

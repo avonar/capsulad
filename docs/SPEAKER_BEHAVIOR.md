@@ -330,6 +330,25 @@ feedback.
   explicit confirmation. Scan is capability-driven and may require manual SSID entry in AP mode. A
   successful join tears the AP down; a failed one restores the previous association or raises the AP
   boundedly and shows the error.
+- **Web UI sign-in protection.** Login and the authenticated current-password
+  check are admitted before any password hash is derived. The daemon caps a
+  login body at 8 KiB and a password-change body at 24 KiB, enough for three
+  maximum-length (1024-character) fields written with `\u` JSON escapes; a
+  larger body is refused before parsing. It permits one derivation at a time
+  and refuses a second concurrent attempt immediately with `429` and
+  `Retry-After` instead of queueing it. Five failures from one socket-peer
+  address pause that address for 30 seconds; a shared budget of 20 failures in
+  a rolling minute pauses remote password checks device-wide until the oldest
+  failure leaves the window. A successful check clears only its own source,
+  and a completed pause grants a fresh per-source budget. Only the TCP peer
+  address keys a budget — never `X-Forwarded-For` — so clients behind one NAT
+  share a source budget and a distributed attempt spends the shared one,
+  briefly delaying other clients; that is the deliberate trade for bounded
+  guessing. Per-source state expires after an hour and its table is capped, so
+  idle or address-rotating clients cannot pin memory. A verification-service
+  failure is reported as unavailable and is not charged to either budget. The
+  login page and password-change dialog surface the returned error text; other
+  APIs are not rate-limited.
 - **Web UI live controls.** Selects, sliders, checkboxes and the microphone gate apply immediately
   after local validation as field-scoped compare-and-swap updates with one in-flight request per
   group and coalesced slider input; the microphone control is positive (ON means enabled, labelled

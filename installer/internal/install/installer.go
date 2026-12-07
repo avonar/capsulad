@@ -389,15 +389,28 @@ func (i *Installer) df(ctx context.Context, target string) (DFInfo, error) {
 // listener only when credentials exist at process start.
 type BeforeLaunch func(context.Context) error
 
+// DeployPreflight runs after the bundle, device CLI and deploy script are
+// pushed and executable, but before any credential or deployment change. It is
+// operation-scoped: it lives only for one Deploy call so a secret it captures
+// cannot remain attached to the Installer. The boolean reports whether the
+// staged CLI supports credential migration.
+type DeployPreflight func(context.Context) (migrationSupported bool, err error)
+
 // DeployResult is what the detached deployer reported.
 type DeployResult struct {
 	Script             string
+	Attempt            string
+	LogPath            string
 	Log                string
 	Exit               int
+	Launched           bool
 	CLIPath            string
 	Bundle             string
 	Unconfirmed        bool
 	CredentialsApplied bool
+	// MigrationSupported reports whether the staged CLI exposed the
+	// `auth verify-password` and `auth migrate-password` commands.
+	MigrationSupported bool
 }
 
 // DeployError carries the deploy log and whether the outcome is unknown.
@@ -424,13 +437,45 @@ func (e *DeployError) Error() string {
 // Deploy pushes the bundle and device CLI, writes the startup-jingle
 // preference, runs beforeLaunch (credentials), clears the previous deploy log,
 // launches the deployment detached and waits for its exit line.
-//
-// The launch is detached because the stock daemon owns Wi-Fi: stopping it drops
-// ADB or SSH mid-deployment, which would otherwise kill the deployer. The
-// credential step must happen before the launch: a fresh daemon only serves the
-// Web UI when its certificate and admin password exist at startup.
 func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch) (DeployResult, error) {
+	return i.deploy(ctx, jingle, beforeLaunch, nil)
+}
+
+// DeployWithPreflight is Deploy with an operation-scoped preflight check. The
+// callback is not stored on the Installer and cannot outlive this call.
+func (i *Installer) DeployWithPreflight(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch, preflight DeployPreflight) (DeployResult, error) {
+	return i.deploy(ctx, jingle, beforeLaunch, preflight)
+}
+
+// deploy is the shared implementation. The launch is detached because the
+// stock daemon owns Wi-Fi: stopping it drops ADB or SSH mid-deployment, which
+// would otherwise kill the deployer. The credential step must happen before the
+// launch: a fresh daemon only serves the Web UI when its certificate and admin
+// password exist at startup.
+func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch, preflight DeployPreflight) (result DeployResult, err error) {
 	i.Plan.Jingle = jingle
+	attempt, err := device.NewAttemptID()
+	if err != nil {
+		return DeployResult{}, err
+	}
+	i.Plan = i.Plan.WithAttempt(attempt)
+	i.CLI = i.Plan.CLIPath
+	claimed := false
+	launched := false
+	launchAttempted := false
+	// A failure before any launch is attempted has no process that could
+	// still use the pushed artifacts or the lock, so remove both. A failure
+	// after launch is never cleaned here: its worker owns the result and the
+	// host must release it only after a terminal observation.
+	defer func() {
+		if err == nil || launchAttempted || !claimed {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = i.cleanupAttempt(cleanupCtx)
+	}()
+	migrationSupported := false
 	bundle, err := i.Provider.Bundle(ctx, string(i.Platform))
 	if err != nil {
 		return DeployResult{}, err
@@ -475,6 +520,23 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	if _, err := i.run(ctx, device.Command{Args: EnsureStagingArgs(i.Plan.RemoteDir), MaxStdout: 64 << 10}); err != nil {
 		return DeployResult{}, fmt.Errorf("prepare %s: %w", i.Plan.RemoteDir, err)
 	}
+	// Claim the device-wide lock atomically before pushing any artifact. A lock
+	// left by an uncatchable crash is intentionally never auto-reclaimed.
+	claim, claimErr := i.Dev.Run(ctx, device.Command{Args: AcquireDeployLockArgs(i.Plan), MaxStdout: 8 << 10})
+	if claimErr != nil {
+		return DeployResult{}, fmt.Errorf("claim the device deployment lock: %w", claimErr)
+	}
+	if claim.ExitCode == 75 {
+		msg := strings.TrimSpace(string(claim.Stderr))
+		if msg == "" {
+			msg = "the device deployment lock is already held; wait for that deployment to finish"
+		}
+		return DeployResult{}, errors.New(msg)
+	}
+	if claim.ExitCode != 0 {
+		return DeployResult{}, fmt.Errorf("claim the device deployment lock: exit %d: %s", claim.ExitCode, strings.TrimSpace(string(claim.Stderr)))
+	}
+	claimed = true
 	i.logf("pushing bundle (%s)", BytesLabel(bundle.Size))
 	if err := i.Dev.Push(ctx, bundle.Path, i.Plan.BundlePath); err != nil {
 		return DeployResult{}, fmt.Errorf("push bundle: %w", err)
@@ -498,6 +560,17 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		if err != nil || !strings.Contains(string(res.Stdout)+string(res.Stderr), "migrate a reviewed stock /data/capsdemo installation") {
 			return DeployResult{}, errors.New("the bundle's CLI does not support migration across stock platforms; rebuild the stock core artifacts with the current checkout")
 		}
+	}
+
+	// Verify anything that must be proven before the deployment changes state.
+	// For a v1.0.0 upgrade this checks the retained password with the staged
+	// CLI; a wrong password stops here with nothing written.
+	if preflight != nil {
+		supported, err := preflight(ctx)
+		if err != nil {
+			return DeployResult{}, fmt.Errorf("pre-launch verification failed; nothing was changed: %w", err)
+		}
+		migrationSupported = supported
 	}
 
 	// Startup jingle: the daemon owns the one-shot cue. Marking the preference
@@ -528,25 +601,36 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	}
 
 	i.logf("starting the deployment detached (ADB/SSH will drop while the daemon stops)")
-	launched := false
+	launched = false
 	for _, argv := range device.DetachedLaunch(i.Plan.ScriptPath) {
+		// From this point an unacknowledged transport result may still have
+		// started a worker. Such an outcome must never take the prelaunch
+		// cleanup path.
+		launchAttempted = true
 		res, err := i.Dev.Run(ctx, device.Command{Args: argv, MaxStdout: 64 << 10})
 		if err != nil {
 			i.logf("launch via %s failed: %v", argv[0], err)
 			continue
 		}
-		if res.ExitCode == 0 {
+		if res.ExitCode == 0 || res.ExitCode == device.WorkerClaimedExit {
+			// Exit 76 means another wrapper already claimed this attempt, so a
+			// worker is (or was) running and its result path is authoritative.
 			launched = true
 			break
 		}
 		i.logf("launch via %s exited %d", argv[0], res.ExitCode)
 	}
 	if !launched {
-		msg := "could not launch the detached deployment; the device still runs its previous software"
-		if credentialsApplied {
-			msg += " (credentials were written before the deployment)"
-		}
-		return DeployResult{CredentialsApplied: credentialsApplied}, errors.New(msg)
+		i.logf("the detached deployment launch was not acknowledged; the attempt lock and staging were kept for inspection")
+		return DeployResult{
+			Script:             i.Plan.ScriptPath,
+			Attempt:            i.Plan.Attempt,
+			LogPath:            i.Plan.LogPath,
+			Launched:           false,
+			Unconfirmed:        true,
+			CredentialsApplied: credentialsApplied,
+			MigrationSupported: migrationSupported,
+		}, &DeployError{Exit: -1, Unconfirmed: true, CredentialsApplied: credentialsApplied}
 	}
 	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
 		// Only the deliberately detached deployment may disconnect ADB.
@@ -554,13 +638,17 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	}
 
 	log, exit, err := i.waitDeploy(ctx)
-	result := DeployResult{
+	result = DeployResult{
 		Script:             i.Plan.ScriptPath,
+		Attempt:            i.Plan.Attempt,
+		LogPath:            i.Plan.LogPath,
 		Log:                log,
 		Exit:               exit,
+		Launched:           true,
 		CLIPath:            i.CLI,
 		Bundle:             i.Plan.BundlePath,
 		CredentialsApplied: credentialsApplied,
+		MigrationSupported: migrationSupported,
 	}
 	if err != nil {
 		var derr *DeployError
@@ -571,11 +659,21 @@ func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		}
 		return result, err
 	}
+	if exit == 75 {
+		// The worker refused before running the deployer (lock consumed or
+		// ownership lost). It has exited, so its unique inputs can be removed
+		// without touching the lock of the attempt that actually owns it.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = i.cleanupAttempt(cleanupCtx)
+		cancel()
+		return result, &DeployError{Exit: exit, Log: log, CredentialsApplied: credentialsApplied}
+	}
 	if exit != 0 {
 		return result, &DeployError{Exit: exit, Log: log, CredentialsApplied: credentialsApplied}
 	}
 	i.DataDir = i.Plan.DataDir
 	i.Plan.MigrateCapsdemo = false
+	i.AdoptInstalledCLI()
 	i.logf("deployment finished (exit 0)")
 	return result, nil
 }
@@ -615,19 +713,104 @@ func (i *Installer) waitDeploy(ctx context.Context) (string, int, error) {
 	}
 }
 
+// cleanupAttempt removes this attempt's pushed artifacts and its lock. It is
+// only valid before a detached worker is launched.
+func (i *Installer) cleanupAttempt(ctx context.Context) error {
+	if i.Plan.Attempt == "" {
+		return nil
+	}
+	res, err := i.Dev.Run(ctx, device.Command{Args: CleanupAttemptArgs(i.Plan), MaxStdout: 8 << 10})
+	if err != nil {
+		return fmt.Errorf("clean up failed deployment artifacts: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("clean up failed deployment artifacts: exit %d", res.ExitCode)
+	}
+	return nil
+}
+
+// deployLockState reports "absent" or "present:<owner>". A present lock with
+// an empty owner is cleanup-in-progress and still blocks a new claimant.
+func (i *Installer) deployLockState(ctx context.Context) (string, error) {
+	res, err := i.Dev.Run(ctx, device.Command{Args: DeployLockOwnerArgs(i.Plan.RemoteDir), MaxStdout: 4 << 10})
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("read the device deployment lock state: exit %d", res.ExitCode)
+	}
+	return strings.TrimSpace(string(res.Stdout)), nil
+}
+
+// ReleaseDeployment publishes this attempt's release marker and waits for the
+// detached worker to remove its lock. Call it only after a terminal result has
+// been observed and any post-deploy credential write has finished. It never
+// removes a lock directly: a worker that died before observing the marker
+// leaves ownership in place for explicit operator recovery.
+func (i *Installer) ReleaseDeployment(ctx context.Context) error {
+	if i.Plan.Attempt == "" {
+		return nil
+	}
+	res, err := i.Dev.Run(ctx, device.Command{Args: ReleaseDeployArgs(i.Plan), MaxStdout: 4 << 10})
+	if err != nil {
+		return fmt.Errorf("release the device deployment lock: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("release the device deployment lock: exit %d", res.ExitCode)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		state, err := i.deployLockState(ctx)
+		if err != nil {
+			return fmt.Errorf("confirm the device deployment lock release: %w", err)
+		}
+		switch {
+		case state == "absent":
+			_, _ = i.Dev.Run(ctx, device.Command{Args: []string{"rm", "-f", i.Plan.ReleasePath}, MaxStdout: 4 << 10})
+			return nil
+		case strings.HasPrefix(state, "present:"):
+			owner := strings.TrimPrefix(state, "present:")
+			if owner != "" && owner != i.Plan.Attempt {
+				// Another attempt owns the lock. This attempt no longer does.
+				_, _ = i.Dev.Run(ctx, device.Command{Args: []string{"rm", "-f", i.Plan.ReleasePath}, MaxStdout: 4 << 10})
+				return nil
+			}
+			// A present lock with our token or no token still blocks a new
+			// claimant; wait for artifact cleanup to remove the directory.
+		default:
+			return fmt.Errorf("unexpected device deployment lock state %q", state)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the device deployment lock is still present after release for attempt %s; the detached worker may have stopped before observing the release marker; inspect the device before removing the lock", i.Plan.Attempt)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 // AuthState is what `auth status` said. Known is false when the output could
 // not be classified; the caller then treats the password as unset.
 type AuthState struct {
 	Configured bool
 	Known      bool
 	Raw        string
+	// Scheme is the additive `password scheme:` value when the installed CLI
+	// reports one; empty on a v1.0.0 CLI that predates the line.
+	Scheme string
 }
 
 // ParseAuthStatus classifies the plain-text auth status output. Negative
 // phrases are matched first, so "not configured" cannot read as "configured".
 func ParseAuthStatus(out string) AuthState {
 	low := strings.ToLower(out)
-	state := AuthState{Raw: out}
+	state := AuthState{Raw: out, Scheme: ParsePasswordScheme(out)}
+	if state.Scheme == SchemeNone {
+		state.Configured, state.Known = false, true
+		return state
+	}
 	if configured, ok := authSetBool(low); ok {
 		state.Configured, state.Known = configured, true
 		return state
