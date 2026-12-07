@@ -1,0 +1,285 @@
+name: provenance-deploy
+
+on:
+  push:
+    paths:
+      - "provenance/**"
+      - ".github/workflows/provenance-ci.yml"
+      - ".github/workflows/provenance-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provenance-deploy-production
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      !github.event.repository.fork &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      production_url: ${{ steps.meta.outputs.production_url }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      commit_time: ${{ steps.meta.outputs.commit_time }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require configured production origin and project identifiers
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRODUCTION_URL: ${{ vars.PROVENANCE_PRODUCTION_URL }}
+          ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$DEFAULT_BRANCH"
+          test -n "$PRODUCTION_URL" || {
+            echo "set the repository variable PROVENANCE_PRODUCTION_URL" >&2
+            exit 1
+          }
+          [[ "$PRODUCTION_URL" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || {
+            echo "PROVENANCE_PRODUCTION_URL must be an https origin without a path" >&2
+            exit 1
+          }
+          test -n "$ORG_ID" || {
+            echo "set the repository variable VERCEL_ORG_ID" >&2
+            exit 1
+          }
+          test -n "$PROJECT_ID" || {
+            echo "set the repository variable VERCEL_PROJECT_ID" >&2
+            exit 1
+          }
+      - name: Verify the commit is on the default branch
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
+      - name: Deployment metadata
+        id: meta
+        shell: bash
+        env:
+          PRODUCTION_URL: ${{ vars.PROVENANCE_PRODUCTION_URL }}
+        run: |
+          set -euo pipefail
+          commit_time=$(git show -s --format=%ct "$GITHUB_SHA")
+          [[ "$commit_time" =~ ^[0-9]+$ ]]
+          release_tag="provenance-$GITHUB_SHA-run$GITHUB_RUN_ID-a$GITHUB_RUN_ATTEMPT"
+          {
+            echo "production_url=$PRODUCTION_URL"
+            echo "release_tag=$release_tag"
+            echo "commit_time=$commit_time"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: preflight
+    if: needs.preflight.result == 'success'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/provenance-ci.yml
+
+  build:
+    needs: [preflight, verify]
+    if: needs.preflight.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: provenance/package-lock.json
+      - name: Generate package claim
+        env:
+          PROVENANCE_REPOSITORY: ${{ github.repository }}
+          PROVENANCE_REPOSITORY_ID: ${{ github.repository_id }}
+          PROVENANCE_COMMIT_SHA: ${{ github.sha }}
+          PROVENANCE_COMMIT_REF: ${{ github.ref }}
+          PROVENANCE_COMMIT_TIME: ${{ needs.preflight.outputs.commit_time }}
+          PROVENANCE_WORKFLOW: .github/workflows/provenance-deploy.yml
+          PROVENANCE_RUN_ID: ${{ github.run_id }}
+          PROVENANCE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PROVENANCE_CANONICAL_URL: ${{ needs.preflight.outputs.production_url }}
+          PROVENANCE_RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: node provenance/deploy/claim-from-env.mjs --out "$RUNNER_TEMP/provenance-claim.json"
+      - name: Build prebuilt output
+        run: node provenance/deploy/build.mjs --claim "$RUNNER_TEMP/provenance-claim.json" --out provenance/deploy/dist
+      - name: Verify archive layout and code digest
+        run: >-
+          node provenance/deploy/verify-archive.mjs
+          --archive provenance/deploy/dist/deployment.tar
+          --claim provenance/deploy/dist/deployment-claim.json
+      - name: Reproducible build check
+        shell: bash
+        run: |
+          set -euo pipefail
+          node provenance/deploy/build.mjs --claim "$RUNNER_TEMP/provenance-claim.json" --out provenance/deploy/dist-repro
+          cmp provenance/deploy/dist/deployment.tar provenance/deploy/dist-repro/deployment.tar
+          rm -rf provenance/deploy/dist-repro
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: provenance/deploy/dist/deployment.tar
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: provenance-dist
+          path: provenance/deploy/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  local-smoke:
+    needs: [preflight, build]
+    if: needs.preflight.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.23.5"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: provenance-dist
+          path: provenance/deploy/dist
+      - name: Verify downloaded archive and extract prebuilt output
+        run: >-
+          node provenance/deploy/verify-archive.mjs
+          --archive provenance/deploy/dist/deployment.tar
+          --claim provenance/deploy/dist/deployment-claim.json
+          --extract provenance/deploy/dist/extracted
+      - name: Positive fixture through the packaged Node handler
+        env:
+          PROVENANCE_GITHUB_TOKEN: ${{ secrets.PROVENANCE_GITHUB_TOKEN || github.token }}
+        run: >-
+          node provenance/deploy/smoke-local.mjs
+          --dir provenance/deploy/dist/extracted
+          --claim provenance/deploy/dist/deployment-claim.json
+          --attempts 4 --delay-ms 5000
+
+  deploy:
+    needs: [preflight, build, local-smoke]
+    if: needs.preflight.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: provenance-production
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      PRODUCTION_URL: ${{ needs.preflight.outputs.production_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: provenance/deploy/package-lock.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: provenance-dist
+          path: provenance/deploy/dist
+      - name: Verify downloaded archive against its GitHub attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/provenance-deploy.yml
+        run: |
+          set -euo pipefail
+          ok=0
+          for _ in 1 2 3 4 5 6; do
+            if gh attestation verify provenance/deploy/dist/deployment.tar \
+              --repo "$REPOSITORY" \
+              --signer-workflow "$SIGNER_WORKFLOW" \
+              --source-digest "$COMMIT_SHA" \
+              --deny-self-hosted-runners; then
+              ok=1
+              break
+            fi
+            sleep 10
+          done
+          test "$ok" = "1"
+      - name: Install pinned Vercel CLI
+        working-directory: provenance/deploy
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Prebuilt deploy, immutable smoke, promotion and production smoke
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_SCOPE: ${{ vars.VERCEL_SCOPE }}
+        run: node provenance/deploy/deploy.mjs --dist provenance/deploy/dist --production-url "$PRODUCTION_URL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: provenance-evidence
+          path: |
+            provenance/deploy/dist/evidence
+            provenance/deploy/dist/deployment-record.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [preflight, deploy]
+    if: needs.preflight.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.23.5"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: provenance-evidence
+          path: provenance/deploy/dist
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: provenance/deploy/dist/evidence/receipt.json
+      - name: Publish versioned evidence release and verify anonymous download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: >-
+          node provenance/deploy/publish-evidence.mjs
+          --evidence provenance/deploy/dist/evidence
+          --repo "$REPOSITORY"
+          --tag "$RELEASE_TAG"
+          --sha "$COMMIT_SHA"
+          --notes provenance/deploy/dist/evidence/release.md
