@@ -86,6 +86,12 @@ repository, not in a local `.vercel` directory:
 - Repository variables: `PROVENANCE_PRODUCTION_URL` (an HTTPS origin without a path),
   `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`; `VERCEL_SCOPE` is optional. The `provenance-production`
   environment supplies the `VERCEL_TOKEN` secret.
+- In Vercel, add `PROVENANCE_RESPONSE_SIGNING_KEY` as a **sensitive Production runtime**
+  environment variable. Its value is standard Base64 of the P-384 private key in PKCS#8 DER
+  format. It must match [`response-signing.pub.pem`](../internal/provenance/response-signing.pub.pem).
+  Keep the private key in secure storage and Vercel only; do not put it in GitHub Actions
+  secrets, the repository, the build environment, logs, or deployment evidence. Set it before
+  deploying: a missing, invalid, or mismatched key fails the deployment smoke check.
 - Vercel deployment protection must allow anonymous access to both the generated immutable
   deployment URLs and the production alias. Turn project-level protection (Vercel Authentication,
   password and trusted-IP gating) off for this project; the smoke tests and public audit call
@@ -110,7 +116,18 @@ All endpoints accept and return JSON with `Content-Type: application/json`. Requ
 bounded; a body that is too large, not JSON, or contains unknown or invalid fields is rejected
 before any upstream lookup.
 
+The service signs the exact UTF-8 bytes of its JSON responses with ECDSA P-384 and SHA-384.
+`X-Capsulad-Provenance-Signature` carries the ASN.1 DER signature encoded as unpadded
+Base64url. Verify those bytes directly rather than reformatting the JSON. This authenticates
+the response as coming from the signing-key holder; it does not prove which code it ran.
+
 ### `POST /api/v1/verify`
+
+For a fresh, replay-resistant result, send `X-Capsulad-Provenance-Nonce` with 32 random bytes
+encoded as unpadded Base64url. The verifier echoes a valid nonce as `nonce` in the signed JSON,
+including on verifier errors. Public callers may omit this header, in which case `nonce` is
+absent. To verify freshness, check the signature against the pinned public key and compare the
+returned nonce to the one sent before trusting the result.
 
 Request:
 
@@ -273,6 +290,11 @@ host, a missing host, credentials in the URL, or an unparsable URL — logs a wa
 verification; it never blocks startup, install, launch or any other lifecycle operation. There is
 no built-in or implied hostname: an unset configuration trusts no host.
 
+Every `capsulad` check requires a valid signature from the public key pinned in the binary
+and a matching per-request nonce, even for a loopback verifier. A missing, invalid, or replayed
+signature is treated as verifier unavailability, never as a verdict. The configured origin
+selects where requests go; it does not select or override the trusted key.
+
 All Web `TOPIC_APPLICATION` snapshots and their watcher rebuilds are cache-only: they read the
 identity-bound result and never contact the verifier. App Details exposes a **Verify build
 provenance** button that sends the allowlisted `verify_provenance` WebSocket command, shows a
@@ -352,8 +374,11 @@ origin, credentials or package paths. A receipt write failure does not undo the 
 the install remains valid, and after restart the missing receipt is shown as unverified. After
 restart the app ID, version and canonical digest are checked locally in the background against the
 installed tree before display; startup does not contact the verifier.
-Stored verified evidence is bound to a SHA-256 fingerprint of the configured verifier origin and is
-downgraded when the verifier is disabled or its origin changes.
+Stored verified evidence is bound to the configured verifier origin and the pinned response
+signing policy. Disabling the verifier, changing its origin or signing key, or upgrading from
+unsigned receipts downgrades the saved verdict to unverified. Run a fresh check to replace it.
+Deploy the signed API before rolling out clients that require it. A signing-key rotation must
+be coordinated with a client release that pins the replacement key.
 The record survives a daemon restart and a device reboot and is never reused for different bytes:
 
 - replacing an app, including reinstalling the same ID and version with different bytes,

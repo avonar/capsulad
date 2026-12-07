@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -20,6 +21,13 @@ import { parseDeploymentOutput, promotionFailureKind } from '../deploy.mjs';
 import { localAssets, verifyPublic } from '../publish-evidence.mjs';
 import { readTar } from '../lib/tar.mjs';
 import { runChecks } from '../lib/smoke.mjs';
+import {
+  NONCE_HEADER,
+  SIGNATURE_HEADER,
+  loadPublicKey,
+  loadResponseSigner,
+  verifyResponseSignature,
+} from '../../signing.mjs';
 import { startLocalServer } from '../serve-local.mjs';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +39,33 @@ const handlerFixture = join(testDir, 'fixtures', 'handler', 'verify.mjs');
 const tempRoot = mkdtempSync(join(tmpdir(), 'provenance-deploy-test-'));
 
 after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+function ephemeralSigner() {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-384' });
+  return {
+    signingKey: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
+  };
+}
+
+async function listen(server) {
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function readSignedJson(response, publicKeyPem) {
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const signature = response.headers.get(SIGNATURE_HEADER);
+  assert.ok(signature, `response is missing ${SIGNATURE_HEADER}`);
+  assert.ok(
+    verifyResponseSignature(loadPublicKey(publicKeyPem), bytes, signature),
+    `${SIGNATURE_HEADER} does not match the exact response body`,
+  );
+  return JSON.parse(bytes.toString('utf8'));
+}
 
 function build(out, options = {}) {
   const env = {
@@ -96,6 +131,10 @@ test('build is deterministic and produces a verifiable archive', () => {
   assert.equal(link.linkname, 'verify.func');
   assert.ok(!entries.some((entry) => entry.path.includes('/deploy/')));
   const paths = entries.map((entry) => entry.path);
+  assert.ok(paths.some((path) => path.endsWith('/verify.func/signing.mjs')),
+    'packaged function must include the signing module');
+  assert.ok(!paths.some((path) => /\.(?:pem|key|p12|pfx)$/.test(path)),
+    'packaged function must not include key material');
   assert.deepEqual(paths, [...paths].sort());
   assert.ok(statSync(join(first, 'deployment.tar')).size > 0);
 });
@@ -111,21 +150,30 @@ test('build output does not depend on ambient deployment environment variables',
       VERCEL_DEPLOYMENT_ID: 'dpl_shouldnotleak',
       VERCEL_ENV: 'preview',
       PROVENANCE_CANONICAL_URL: 'https://attacker.example',
+      PROVENANCE_RESPONSE_SIGNING_KEY: 'test-signing-key-must-not-leak',
       NODE_ENV: 'development',
     },
   });
   assert.deepEqual(readFileSync(join(clean, 'deployment.tar')),
     readFileSync(join(hostile, 'deployment.tar')));
+  for (const entry of readTar(join(hostile, 'deployment.tar'))) {
+    if (entry.data) {
+      assert.ok(!entry.data.includes('test-signing-key-must-not-leak'),
+        `ambient signing key leaked into ${entry.path}`);
+      assert.ok(!entry.data.includes('PRIVATE KEY'), `private key material in ${entry.path}`);
+    }
+  }
 });
 
-test('packaged wrapper serves metadata and delegates verification', async () => {
+test('packaged wrapper signs metadata and delegates verification', async () => {
   const out = join(tempRoot, 'server');
   const summary = mustBuild(out);
-  const local = await startLocalServer({ outputDir: out });
+  const { signingKey, publicKeyPem } = ephemeralSigner();
+  const local = await startLocalServer({ outputDir: out, signingKey });
   try {
     const response = await fetch(`${local.baseUrl}/api/v1/deployment`);
     assert.equal(response.status, 200);
-    const meta = await response.json();
+    const meta = await readSignedJson(response, publicKeyPem);
     assert.equal(meta.schema, 1);
     assert.equal(meta.canonical_url, 'https://capsulad-provenance.vercel.app');
     assert.equal(meta.source.repository, 'example/capsulad');
@@ -144,13 +192,18 @@ test('packaged wrapper serves metadata and delegates verification', async () => 
 
     const wrongMethod = await fetch(`${local.baseUrl}/api/v1/deployment`, { method: 'POST' });
     assert.equal(wrongMethod.status, 405);
+    assert.equal((await readSignedJson(wrongMethod, publicKeyPem)).status, 'method_not_allowed');
 
+    const nonce = Buffer.alloc(32, 5).toString('base64url');
     const invalid = await fetch(`${local.baseUrl}/api/v1/verify`, {
       method: 'POST',
       body: '{}',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', [NONCE_HEADER]: nonce },
     });
     assert.equal(invalid.status, 400);
+    const invalidBody = await readSignedJson(invalid, publicKeyPem);
+    assert.equal(invalidBody.status, 'invalid_request');
+    assert.equal(invalidBody.nonce, nonce);
 
     const delegated = await fetch(`${local.baseUrl}/api/v1/verify`, {
       method: 'POST',
@@ -158,9 +211,137 @@ test('packaged wrapper serves metadata and delegates verification', async () => 
       headers: { 'content-type': 'application/json' },
     });
     assert.equal(delegated.status, 200);
-    assert.equal((await delegated.json()).detail, 'fixture');
+    assert.equal((await readSignedJson(delegated, publicKeyPem)).detail, 'fixture');
   } finally {
     await local.close();
+  }
+});
+
+test('packaged wrapper fails closed without a signing key', async () => {
+  const out = join(tempRoot, 'server-missing-key');
+  mustBuild(out);
+  const previous = process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+  delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+  const local = await startLocalServer({ outputDir: out });
+  try {
+    for (const init of [
+      undefined,
+      {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'first_party_core', sha256: '0'.repeat(64) }),
+        headers: { 'content-type': 'application/json' },
+      },
+    ]) {
+      const response = await fetch(`${local.baseUrl}/api/v1/${init ? 'verify' : 'deployment'}`, init);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get(SIGNATURE_HEADER), null);
+      assert.equal((await response.json()).status, 'unavailable');
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+    else process.env.PROVENANCE_RESPONSE_SIGNING_KEY = previous;
+    await local.close();
+  }
+});
+
+test('packaged wrapper fails closed on a malformed signing key', async () => {
+  const out = join(tempRoot, 'server-bad-key');
+  mustBuild(out);
+  const previous = process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+  process.env.PROVENANCE_RESPONSE_SIGNING_KEY = Buffer.from('not a p384 key').toString('base64');
+  const local = await startLocalServer({ outputDir: out });
+  try {
+    const response = await fetch(`${local.baseUrl}/api/v1/deployment`);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get(SIGNATURE_HEADER), null);
+    const body = await response.json();
+    assert.equal(body.status, 'unavailable');
+    assert.equal(body.detail, 'response signing is misconfigured');
+  } finally {
+    if (previous === undefined) delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+    else process.env.PROVENANCE_RESPONSE_SIGNING_KEY = previous;
+    await local.close();
+  }
+});
+
+test('packaged wrapper signs from the production runtime key variable', async () => {
+  const out = join(tempRoot, 'server-env-key');
+  mustBuild(out);
+  const { signingKey, publicKeyPem } = ephemeralSigner();
+  const previous = process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+  process.env.PROVENANCE_RESPONSE_SIGNING_KEY = signingKey;
+  const local = await startLocalServer({ outputDir: out });
+  try {
+    const response = await fetch(`${local.baseUrl}/api/v1/deployment`);
+    assert.equal(response.status, 200);
+    const meta = await readSignedJson(response, publicKeyPem);
+    assert.equal(meta.schema, 1);
+    const nonce = Buffer.alloc(32, 11).toString('base64url');
+    const verify = await fetch(`${local.baseUrl}/api/v1/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'first_party_core', sha256: '0'.repeat(64) }),
+      headers: { 'content-type': 'application/json', [NONCE_HEADER]: nonce },
+    });
+    assert.equal(verify.status, 200);
+    const body = await readSignedJson(verify, publicKeyPem);
+    assert.equal(body.detail, 'fixture');
+    assert.equal(body.nonce, nonce);
+  } finally {
+    if (previous === undefined) delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+    else process.env.PROVENANCE_RESPONSE_SIGNING_KEY = previous;
+    await local.close();
+  }
+});
+
+test('smoke treats unsigned or tampered responses as unavailable', async () => {
+  const expected = {
+    commitSha: 'a'.repeat(40),
+    codeSha256: 'b'.repeat(64),
+    claimSha256: 'c'.repeat(64),
+    canonicalUrl: 'https://example.com',
+  };
+  const { signingKey, publicKeyPem } = ephemeralSigner();
+  const signer = loadResponseSigner(signingKey);
+  const unsigned = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"schema":1}');
+  });
+  const tampered = createServer((req, res) => {
+    const bytes = Buffer.from('{"schema":1}', 'utf8');
+    const signature = signer.sign(bytes);
+    const flipped = `${signature[0] === 'A' ? 'B' : 'A'}${signature.slice(1)}`;
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      [SIGNATURE_HEADER]: flipped,
+    });
+    res.end(bytes);
+  });
+  try {
+    const unsignedUrl = await listen(unsigned);
+    await assert.rejects(
+      runChecks({
+        baseUrl: unsignedUrl,
+        expected,
+        live: false,
+        retry: { attempts: 1, delayMs: 0 },
+        publicKey: publicKeyPem,
+      }),
+      new RegExp(`missing ${SIGNATURE_HEADER}`),
+    );
+    const tamperedUrl = await listen(tampered);
+    await assert.rejects(
+      runChecks({
+        baseUrl: tamperedUrl,
+        expected,
+        live: false,
+        retry: { attempts: 1, delayMs: 0 },
+        publicKey: publicKeyPem,
+      }),
+      /not valid for the exact response body/,
+    );
+  } finally {
+    await new Promise((resolveClose) => unsigned.close(resolveClose));
+    await new Promise((resolveClose) => tampered.close(resolveClose));
   }
 });
 
@@ -175,7 +356,8 @@ test('smoke checks bind the exact claim and candidate deployment identity', asyn
     claimSha256: createHash('sha256').update(claimText).digest('hex'),
     canonicalUrl: claim.canonical_url,
   };
-  const local = await startLocalServer({ outputDir: out });
+  const { signingKey, publicKeyPem } = ephemeralSigner();
+  const local = await startLocalServer({ outputDir: out, signingKey });
   const previous = {
     id: process.env.VERCEL_DEPLOYMENT_ID,
     url: process.env.VERCEL_URL,
@@ -186,6 +368,7 @@ test('smoke checks bind the exact claim and candidate deployment identity', asyn
       baseUrl: local.baseUrl,
       expected,
       live: false,
+      publicKey: publicKeyPem,
       retry,
     });
     assert.equal(accepted.metadata.build.claim_sha256, expected.claimSha256);
@@ -195,6 +378,7 @@ test('smoke checks bind the exact claim and candidate deployment identity', asyn
         baseUrl: local.baseUrl,
         expected: { ...expected, claimSha256: '0'.repeat(64) },
         live: false,
+        publicKey: publicKeyPem,
         retry,
       }),
       /deployment claim digest/,
@@ -207,12 +391,19 @@ test('smoke checks bind the exact claim and candidate deployment identity', asyn
       deploymentId: 'dpl_Candidate123',
       deploymentUrl: local.baseUrl,
     };
-    await runChecks({ baseUrl: local.baseUrl, expected: withIdentity, live: false, retry });
+    await runChecks({
+      baseUrl: local.baseUrl,
+      expected: withIdentity,
+      live: false,
+      publicKey: publicKeyPem,
+      retry,
+    });
     await assert.rejects(
       runChecks({
         baseUrl: local.baseUrl,
         expected: { ...withIdentity, deploymentId: 'dpl_Other456' },
         live: false,
+        publicKey: publicKeyPem,
         retry,
       }),
       /deployment id/,
@@ -222,6 +413,7 @@ test('smoke checks bind the exact claim and candidate deployment identity', asyn
         baseUrl: local.baseUrl,
         expected: { ...withIdentity, deploymentUrl: 'https://other.vercel.app' },
         live: false,
+        publicKey: publicKeyPem,
         retry,
       }),
       /deployment host/,

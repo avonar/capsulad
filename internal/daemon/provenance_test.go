@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +18,18 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/provenance"
+	"capsulad/internal/provenance/provenancetest"
 )
+
+const testNonceHeader = "X-Test-Provenance-Nonce"
+
+var daemonTestSigningKey = func() *ecdsa.PrivateKey {
+	key, err := provenancetest.GenerateKey()
+	if err != nil {
+		panic(err)
+	}
+	return key
+}()
 
 func sigstoreTestBundle(t *testing.T) string {
 	t.Helper()
@@ -67,6 +79,7 @@ func newVerifyServer(t *testing.T, responses ...func(w http.ResponseWriter, req 
 			return
 		}
 		rec.add(req)
+		w.Header().Set(testNonceHeader, r.Header.Get(provenance.NonceHeader))
 		rec.mu.Lock()
 		var fn func(http.ResponseWriter, provenance.Request)
 		if len(rec.responses) > 0 {
@@ -89,8 +102,7 @@ func writeVerified(w http.ResponseWriter, req provenance.Request, repo, workflow
 }
 
 func writeVerifiedRef(w http.ResponseWriter, req provenance.Request, repo, workflow, workflowRef string) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	_ = provenancetest.WriteSignedJSON(w, daemonTestSigningKey, w.Header().Get(testNonceHeader), http.StatusOK, map[string]any{
 		"status": "verified", "sha256": req.SHA256, "detail": "attestation matches",
 		"repository": repo, "repository_id": "1454367395", "workflow": workflow,
 		"workflow_ref": workflowRef,
@@ -100,9 +112,7 @@ func writeVerifiedRef(w http.ResponseWriter, req provenance.Request, repo, workf
 }
 
 func writeOutcome(w http.ResponseWriter, req provenance.Request, status string, code int) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": status, "sha256": req.SHA256, "detail": "outcome " + status})
+	_ = provenancetest.WriteSignedJSON(w, daemonTestSigningKey, w.Header().Get(testNonceHeader), code, map[string]any{"status": status, "sha256": req.SHA256, "detail": "outcome " + status})
 }
 
 func shaFile(t *testing.T, path string) string {
@@ -117,7 +127,7 @@ func shaFile(t *testing.T, path string) string {
 
 func enableVerifier(t *testing.T, d *Daemon, rawURL string) {
 	t.Helper()
-	client, err := provenance.NewClient(rawURL)
+	client, err := provenance.NewClientWithResponseKeyForTest(rawURL, &daemonTestSigningKey.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +352,7 @@ func TestBinaryProvenanceOutageIsUnverifiedAndRefreshes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req provenance.Request
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set(testNonceHeader, r.Header.Get(provenance.NonceHeader))
 		mu.Lock()
 		requests++
 		n := requests

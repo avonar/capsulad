@@ -8,12 +8,13 @@ const REQUIRED = [
   '.vercel/output/config.json',
   '.vercel/output/functions/api/v1/verify.func/.vc-config.json',
   '.vercel/output/functions/api/v1/verify.func/server.mjs',
+  '.vercel/output/functions/api/v1/verify.func/signing.mjs',
   '.vercel/output/functions/api/v1/verify.func/verify.mjs',
   `.vercel/output/functions/api/v1/verify.func/${CLAIM_NAME}`,
   '.vercel/output/static/provenance/deployment-claim.json',
 ];
 
-const FORBIDDEN = /(^|\/)(?:\.env[^/]*|\.npmrc|\.git|id_rsa|id_ed25519|\.cache)(?:\/|$)/;
+const FORBIDDEN = /(^|\/)(?:\.env[^/]*|\.npmrc|\.git|id_rsa|id_ed25519|\.cache)(?:\/|$)|(?:\.pem|\.key|\.p12|\.pfx)$/;
 
 function parseArgs(argv) {
   const options = { archive: null, claim: null, extract: null, expectSha: null };

@@ -101,9 +101,11 @@ func (d *Daemon) restoreInstallProvenance() {
 		if err != nil || digest != r.Digest {
 			continue
 		}
-		if r.Status == provenance.InstallVerified && (r.VerifierFingerprint == "" || r.VerifierFingerprint != d.prov.Fingerprint()) {
+		if r.Status == provenance.InstallVerified &&
+			(r.VerifierFingerprint == "" || r.VerifierFingerprint != d.prov.Fingerprint() ||
+				r.SignerFingerprint == "" || r.SignerFingerprint != d.prov.SignerFingerprint()) {
 			r.Status = provenance.InstallUnavailable
-			r.Detail = "the saved verification used a different or disabled verifier"
+			r.Detail = "the saved verification used a different verifier or signing policy"
 			r.VerifiedRepository = ""
 			r.VerifiedRepositoryID = ""
 			r.VerifiedWorkflow = ""

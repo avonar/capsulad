@@ -19,6 +19,7 @@ import (
 // path, verifier origin, credential or other environment detail.
 type Receipt struct {
 	VerifierFingerprint  string          `json:"verifier_fingerprint,omitempty"`
+	SignerFingerprint    string          `json:"signer_fingerprint,omitempty"`
 	AppID                string          `json:"app_id"`
 	Version              string          `json:"version"`
 	Digest               string          `json:"artifact_sha256"`

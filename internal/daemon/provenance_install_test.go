@@ -17,6 +17,7 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/provenance"
+	"capsulad/internal/provenance/provenancetest"
 )
 
 func confirmationChallenge(t *testing.T, err error) (string, string) {
@@ -297,7 +298,7 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := provenance.Receipt{AppID: app.ID(), Version: app.Manifest.Version, Digest: digest, Status: provenance.InstallVerified, Evidence: provenance.EvidenceNone, SubjectSHA256: digest, VerifiedRepository: "m4l3vich/capsulad", VerifierFingerprint: d.prov.Fingerprint(), CheckedAtUnixMS: 1}
+	r := provenance.Receipt{AppID: app.ID(), Version: app.Manifest.Version, Digest: digest, Status: provenance.InstallVerified, Evidence: provenance.EvidenceNone, SubjectSHA256: digest, VerifiedRepository: "m4l3vich/capsulad", VerifierFingerprint: d.prov.Fingerprint(), SignerFingerprint: d.prov.SignerFingerprint(), CheckedAtUnixMS: 1}
 	if err := store.Put(r); err != nil {
 		t.Fatal(err)
 	}
@@ -309,6 +310,45 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	res, err := d.binaryProvenance(context.Background(), app.ID(), false)
 	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetSubjectSha256Hex() != digest {
 		t.Fatalf("restored verdict = %v err=%v", res, err)
+	}
+
+	// A receipt written before response signing bound the signer has no signer
+	// fingerprint and must not come back as trusted under the same verifier.
+	historical := r
+	historical.SignerFingerprint = ""
+	if err := store.Put(historical); err != nil {
+		t.Fatal(err)
+	}
+	d.provMu.Lock()
+	delete(d.provCache, app.ID())
+	d.provMu.Unlock()
+	d.restoreInstallProvenance()
+	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetVerifiedRepository() != "" {
+		t.Fatalf("historical unsigned receipt kept trust: %v err=%v", res, err)
+	}
+	if err := store.Put(r); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same origin with a different response-signing key is a different
+	// signer policy and must not inherit the previous badge.
+	otherKey, err := provenancetest.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSigner, err := provenance.NewClientWithResponseKeyForTest(srv.URL, &otherKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.prov = otherSigner
+	d.provMu.Lock()
+	delete(d.provCache, app.ID())
+	d.provMu.Unlock()
+	d.restoreInstallProvenance()
+	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetVerifiedRepository() != "" {
+		t.Fatalf("signer change kept trust: %v err=%v", res, err)
 	}
 
 	// A different verifier must not inherit the previous verifier's badge.

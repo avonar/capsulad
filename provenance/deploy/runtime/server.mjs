@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import * as verifierModule from './verify.mjs';
-
-const verifier = verifierModule.default ?? verifierModule.handler;
-
-if (typeof verifier !== 'function') {
-  throw new Error('provenance/verify.mjs must default-export a Node (req, res) handler');
-}
+import {
+  SIGNATURE_HEADER,
+  loadResponseSignerFromEnv,
+  signJsonBody,
+} from './signing.mjs';
 
 const JSON_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
@@ -133,10 +132,13 @@ function deploymentMetadata(req) {
   };
 }
 
-function sendJson(req, res, status, body) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, { ...JSON_HEADERS, 'content-length': Buffer.byteLength(text) });
-  res.end(req.method === 'HEAD' ? undefined : text);
+function sendJson(req, res, status, body, signer = null) {
+  const { payload, signature } = signJsonBody(signer, body);
+  res.statusCode = status;
+  for (const [name, value] of Object.entries(JSON_HEADERS)) res.setHeader(name, value);
+  res.setHeader('content-length', String(payload.length));
+  if (signature && req.method !== 'HEAD') res.setHeader(SIGNATURE_HEADER, signature);
+  res.end(req.method === 'HEAD' ? undefined : payload);
 }
 
 function isDeploymentPath(req) {
@@ -147,42 +149,92 @@ function isDeploymentPath(req) {
   }
 }
 
-export default async function handler(req, res) {
-  if (isDeploymentPath(req)) {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, { ...JSON_HEADERS, allow: 'GET, HEAD, OPTIONS' });
-      res.end();
-      return;
-    }
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.setHeader('allow', 'GET, HEAD, OPTIONS');
-      sendJson(req, res, 405, {
-        status: 'method_not_allowed',
-        detail: 'use GET or HEAD',
-      });
-      return;
+export function createHandler({ signer } = {}) {
+  let verifierHandler = null;
+  let resolved = false;
+  let responseSigner = null;
+  let signerInvalid = false;
+  function getSigner() {
+    if (resolved) return responseSigner;
+    resolved = true;
+    if (signer !== undefined) {
+      responseSigner = signer;
+      return responseSigner;
     }
     try {
-      sendJson(req, res, 200, deploymentMetadata(req));
+      responseSigner = loadResponseSignerFromEnv();
     } catch {
-      sendJson(req, res, 500, {
-        status: 'unavailable',
-        detail: 'deployment metadata is unavailable',
-      });
+      // A configured but invalid key fails closed; the value is never logged.
+      signerInvalid = true;
+      responseSigner = null;
     }
-    return;
+    return responseSigner;
   }
 
-  try {
-    await verifier(req, res);
-  } catch {
-    if (!res.headersSent) {
-      sendJson(req, res, 500, {
+  return async function handler(req, res) {
+    const key = getSigner();
+    if (!key) {
+      sendJson(req, res, 503, {
         status: 'unavailable',
-        detail: 'verification handler failed',
+        detail: signerInvalid
+          ? 'response signing is misconfigured'
+          : 'response signing is unavailable',
       });
-    } else if (!res.writableEnded) {
-      res.end();
+      return;
     }
-  }
+    if (!verifierHandler) {
+      verifierHandler = typeof verifierModule.createHandler === 'function'
+        ? verifierModule.createHandler({ signer: key })
+        : null;
+    }
+    if (typeof verifierHandler !== 'function') {
+      sendJson(req, res, 503, {
+        status: 'unavailable',
+        detail: 'verification handler is unavailable',
+      }, key);
+      return;
+    }
+
+    if (isDeploymentPath(req)) {
+      if (req.method === 'OPTIONS') {
+        res.statusCode = 204;
+        for (const [name, value] of Object.entries(JSON_HEADERS)) res.setHeader(name, value);
+        res.setHeader('allow', 'GET, HEAD, OPTIONS');
+        res.end();
+        return;
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('allow', 'GET, HEAD, OPTIONS');
+        sendJson(req, res, 405, {
+          status: 'method_not_allowed',
+          detail: 'use GET or HEAD',
+        }, key);
+        return;
+      }
+      try {
+        sendJson(req, res, 200, deploymentMetadata(req), key);
+      } catch {
+        sendJson(req, res, 500, {
+          status: 'unavailable',
+          detail: 'deployment metadata is unavailable',
+        }, key);
+      }
+      return;
+    }
+
+    try {
+      await verifierHandler(req, res);
+    } catch {
+      if (!res.headersSent) {
+        sendJson(req, res, 500, {
+          status: 'unavailable',
+          detail: 'verification handler failed',
+        }, key);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  };
 }
+
+export default createHandler();

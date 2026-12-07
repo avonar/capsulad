@@ -548,11 +548,19 @@ func installOfflineAttempt(src, dataDir, socket, nativeLibDir, confirmed string,
 	return nil, nil
 }
 
+// provenanceVerifierForTest is set only by in-process CLI tests. Production
+// configuration has no way to supply it.
+var provenanceVerifierForTest func(dataDir, origin string, explicit bool) (*provenance.Client, error)
+
 func checkInstallProvenance(dataDir string, pkg *artifact.Package) (provenance.InstallOutcome, error) {
 	// Match the daemon's configuration precedence: CAPSULAD_PROVENANCE_VERIFIER
 	// (including an explicit empty value) wins over the durable startup file.
 	origin, explicit := os.LookupEnv("CAPSULAD_PROVENANCE_VERIFIER")
-	client, configErr := provenance.ResolveVerifier(dataDir, origin, explicit)
+	resolve := provenance.ResolveVerifier
+	if provenanceVerifierForTest != nil {
+		resolve = provenanceVerifierForTest
+	}
+	client, configErr := resolve(dataDir, origin, explicit)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := provenance.CheckInstall(ctx, client, pkg)

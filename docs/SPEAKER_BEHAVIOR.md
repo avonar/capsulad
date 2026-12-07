@@ -107,10 +107,11 @@ feedback.
 - **Install provenance check and confirmation.** When an online verifier is configured, installing
   or replacing a package runs one bounded check against the exact staged artifact before the
   atomic swap. The check never modifies the staged tree, the previous installation or app
-  settings; a verifier timeout or outage yields unverified. Cancelling before commit leaves the
-  previous installation untouched. A successful install records the outcome durably against the
-  exact installed bytes, outside the package directory. The record survives a daemon restart and
-  a device reboot; replacing the app with different bytes, including the same ID and version,
+  settings; a verifier timeout, outage or unauthenticated response yields unverified.
+  Cancelling before commit leaves the previous installation untouched. A successful install
+  records the outcome durably against the exact installed bytes, outside the package directory.
+  The record survives a daemon restart and a device reboot; replacing the app with different
+  bytes, including the same ID and version,
   invalidates it, and uninstalling removes it. Installation remains an integrity and format gate;
   evidence itself never decides installation, though a native artifact without readable evidence
   requires explicit consent. No result changes launch, sandboxing, routing or service access.

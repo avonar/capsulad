@@ -42,7 +42,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Script hosts | Device: QuickJS run; MicroPython reached `APP_READY` | What a MicroPython app does after readiness on the unit | [app_development/manifest.md](app_development/manifest.md) |
 | Personal wakewords | Device: native training and replay | Per-word acoustic acceptance, daily false-alarm rate, multi-word cadence on the RK3308 | [WAKEWORD.md](WAKEWORD.md#numerical-and-device-evidence) |
 | Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY` | Radio playback, real MQTT broker, install-while-stopped | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
-| Online provenance verifier | Host: source/workflow inspection, 69 green verifier tests and 14 deployment-tooling tests, passing host Go and Web suites, live public/private fixtures, signed-in Chromium simulator UI proof against a loopback fixture, canonical archive digest reproduction, read-only GitHub attestation observation | No recorded Vercel deployment, no device-side check, no browser run against the deployed verifier, no selective-behavior test | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
+| Online provenance verifier | Host: verifier and deployment-tooling tests, byte-identical prebuilt archives, signed packaged-handler smoke, Go-to-Node signature and nonce exchange, live GitHub/Sigstore evidence fixtures | No Vercel deployment or physical-device signing check observed; response signatures are not remote-execution proof | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
 | Install-time provenance and consent | Host: digest-bound confirmation and receipt regressions, CLI terminal acceptance/decline, signed-in Chromium simulator upload and daemon restart with the fixture verifier stopped | No physical-device install or production-verifier result | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation) |
 | AirPlay 2 receiver | Host only | No real sender, no acoustic output, no device run | [apps/airplay/README.md](../apps/airplay/README.md) |
 | Networking SDK | Host only | Device DNS, trust store, LAN listeners and mDNS visibility | [app_development/network.md](app_development/network.md) |
@@ -52,6 +52,16 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 
 This row is deliberately narrow. It records upstream and source evidence for the optional
 verifier, not a deployed-service result.
+
+### Response authentication
+
+- **Host only.** An actual Go client accepted a nonce-bound response from the Node verifier over
+  loopback using an ephemeral P-384 key. Focused Go race tests reject unsigned, altered,
+  wrong-key and replayed responses and cover the downgrade of historical verified receipts.
+- The verifier and deployment-tooling suites passed (76 and 18 tests). Two prebuilt archives were
+  byte-identical; the extracted handler's smoke test verified its signed metadata and nonce-bound
+  validation errors. The production pin matched the generated public key. No production key was
+  used in the test servers, and no Vercel deployment was run.
 
 ### Install-time checks and confirmation
 

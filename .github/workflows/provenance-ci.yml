@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - "provenance/**"
+      - "internal/provenance/response-signing.pub.pem"
       - ".github/workflows/provenance-ci.yml"
       - ".github/workflows/provenance-deploy.yml"
   push:
     paths:
       - "provenance/**"
+      - "internal/provenance/response-signing.pub.pem"
       - ".github/workflows/provenance-ci.yml"
       - ".github/workflows/provenance-deploy.yml"
   workflow_dispatch:

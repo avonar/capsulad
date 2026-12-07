@@ -422,10 +422,11 @@ Semantics an app author can rely on:
 
 When an online verifier is configured, the daemon also makes one bounded provenance check on the
 exact staged artifact before the swap. The check does not modify the staged tree, the previous
-installation or app settings; a verifier timeout or outage yields unverified. Cancellation before
-commit leaves the previous installation untouched. A native executable package whose staged
-artifact has no actually readable attached `[github_attestation]` bundle and no successful
-externally verified official evidence is refused before the swap unless the client acknowledges
+installation or app settings; a verifier timeout, outage or unauthenticated response yields
+unverified. Cancellation before commit leaves the previous installation untouched. A native
+executable package whose staged artifact has no actually readable attached `[github_attestation]`
+bundle and no successful externally verified official evidence is refused before the swap unless
+the client acknowledges
 the exact staged digest. The evaluation also runs without a configured verifier; it then has no
 external official evidence, so a native package with no readable attached bundle takes this path.
 The refusal is:

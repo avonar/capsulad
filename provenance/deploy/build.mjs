@@ -238,6 +238,7 @@ function main() {
     mkdirSync(join(outputDir, 'static'), { recursive: true });
     copyRuntimeTree(sourceRoot, functionDir);
     cpSync(handler, join(functionDir, 'verify.mjs'));
+    cpSync(join(provenanceDir, 'signing.mjs'), join(functionDir, 'signing.mjs'));
     cpSync(join(deployDir, 'runtime', 'server.mjs'), join(functionDir, 'server.mjs'));
 
     const packageJson = readPackageJson(functionDir);

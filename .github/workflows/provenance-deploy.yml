@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "provenance/**"
+      - "internal/provenance/response-signing.pub.pem"
       - ".github/workflows/provenance-ci.yml"
       - ".github/workflows/provenance-deploy.yml"
   workflow_dispatch:

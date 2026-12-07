@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { POSITIVE_FIXTURE_SHA256, runChecks } from './lib/smoke.mjs';
@@ -41,7 +41,10 @@ async function main() {
   const options = parseArgs(process.argv.slice(2));
   const claimText = readFileSync(options.claim, 'utf8');
   const claim = JSON.parse(claimText);
-  const local = await startLocalServer({ outputDir: options.outputDir });
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-384' });
+  const signingKey = privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const local = await startLocalServer({ outputDir: options.outputDir, signingKey });
   try {
     const result = await runChecks({
       baseUrl: local.baseUrl,
@@ -54,6 +57,7 @@ async function main() {
       fixtureSha256: options.fixtureSha256,
       retry: { attempts: options.attempts, delayMs: options.delayMs },
       live: options.live,
+      publicKey: publicKeyPem,
     });
     process.stdout.write(`${JSON.stringify({ ...result, mode: 'local' })}\n`);
   } finally {

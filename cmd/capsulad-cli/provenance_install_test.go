@@ -18,6 +18,7 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/provenance"
+	"capsulad/internal/provenance/provenancetest"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -393,6 +394,10 @@ repository = "example/app"
 
 func TestOfflineVerifiedPackageInstallsWithoutPrompt(t *testing.T) {
 	var seen string
+	key, err := provenancetest.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Kind   string `json:"kind"`
@@ -402,17 +407,24 @@ func TestOfflineVerifiedPackageInstallsWithoutPrompt(t *testing.T) {
 			t.Error(err)
 		}
 		seen = req.SHA256
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := provenancetest.WriteSignedJSON(w, key, r.Header.Get(provenance.NonceHeader), http.StatusOK, map[string]any{
 			"status": "verified", "sha256": req.SHA256,
 			"repository": "m4l3vich/capsulad", "repository_id": "1454367395",
 			"workflow":            ".github/workflows/release-apps.yml",
 			"workflow_ref":        "refs/tags/apps-1",
 			"commit_sha":          strings.Repeat("b", 40),
 			"verified_at_unix_ms": 1, "trusted_root_current": true,
-		})
+		}); err != nil {
+			t.Errorf("write signed response: %v", err)
+		}
 	}))
 	defer srv.Close()
 	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", srv.URL)
+	previous := provenanceVerifierForTest
+	provenanceVerifierForTest = func(string, string, bool) (*provenance.Client, error) {
+		return provenance.NewClientWithResponseKeyForTest(srv.URL, &key.PublicKey)
+	}
+	defer func() { provenanceVerifierForTest = previous }()
 	archive := nativeCLIPackage(t, "test.cli.verified")
 	data := t.TempDir()
 	nonterminal := false

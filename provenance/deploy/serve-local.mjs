@@ -1,9 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export async function startLocalServer({ outputDir, host = '127.0.0.1', port = 0 }) {
+export async function startLocalServer({ outputDir, host = '127.0.0.1', port = 0, signingKey } = {}) {
   const functionDir = join(
     resolve(outputDir),
     '.vercel',
@@ -15,8 +16,22 @@ export async function startLocalServer({ outputDir, host = '127.0.0.1', port = 0
   );
   const serverFile = join(functionDir, 'server.mjs');
   if (!existsSync(serverFile)) throw new Error(`missing packaged function: ${serverFile}`);
-  const module = await import(`${pathToFileURL(serverFile).href}?v=${Date.now()}`);
-  const handler = module.default;
+  const stamp = randomUUID();
+  const module = await import(`${pathToFileURL(serverFile).href}?v=${stamp}`);
+  let handler;
+  if (signingKey !== undefined) {
+    if (typeof module.createHandler !== 'function') {
+      throw new Error('packaged function does not expose createHandler for an injected signer');
+    }
+    const signing = await import(
+      `${pathToFileURL(join(functionDir, 'signing.mjs')).href}?v=${stamp}`
+    );
+    handler = module.createHandler({ signer: signing.loadResponseSigner(signingKey) });
+  } else {
+    handler = typeof module.createHandler === 'function'
+      ? module.createHandler()
+      : module.default;
+  }
   if (typeof handler !== 'function') throw new Error('packaged function has no default handler');
   const server = createServer((req, res) => {
     Promise.resolve(handler(req, res)).catch(() => {

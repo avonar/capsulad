@@ -366,6 +366,10 @@ host. No stock boot hook is changed. Official first-party packages need no decla
 canonical archive digest is checked against evidence published by the official release workflow.
 Built-in Clock and Ring are checked against the core executable's attestation.
 
+The daemon accepts an online verdict only if it is signed by the pinned verifier key and bound
+to the current request. Unsigned or unauthenticated responses are treated as unavailable;
+changing the signing policy invalidates the verified status of older receipts until rechecked.
+
 The verifier verifies public-repository evidence against the Sigstore public-good root and
 private-repository evidence against GitHub's pinned private TUF root with an RFC 3161 timestamp.
 For private evidence it uses no GitHub credentials and does not read the private repository.

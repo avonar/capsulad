@@ -5,12 +5,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"capsulad/internal/artifact"
 	"capsulad/internal/manifest"
+	"capsulad/internal/provenance/provenancetest"
 )
 
 func writeTestPackage(t *testing.T, manifestTOML string, files map[string]string) (string, *manifest.Manifest) {
@@ -172,6 +176,71 @@ repository = "owner/repo"
 	if bout.Evidence != EvidenceNone || bout.Status != InstallVerificationFailed || !bout.RequiresConfirmation() {
 		t.Fatalf("unreadable declaration = %+v", bout)
 	}
+}
+
+func TestCheckInstallRequiresAuthenticatedVerifierResponse(t *testing.T) {
+	ctx := context.Background()
+	dir, m := writeTestPackage(t, nativeManifest, map[string]string{"app": "binary"})
+	digest, err := artifact.Digest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testSigningKey(t)
+	wrong := testSigningKey(t)
+	cases := []struct {
+		name   string
+		reply  func(w http.ResponseWriter, r *http.Request)
+		status InstallStatus
+	}{
+		{"unsigned success is unavailable", func(w http.ResponseWriter, r *http.Request) {
+			body, _ := json.Marshal(verifiedResult(digest))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		}, InstallUnavailable},
+		{"wrong key is unavailable", func(w http.ResponseWriter, r *http.Request) {
+			if err := provenancetest.WriteSignedBody(w, wrong, http.StatusOK, verifiedResultBody(t, digest, r)); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		}, InstallUnavailable},
+		{"signed success verifies", func(w http.ResponseWriter, r *http.Request) {
+			if err := provenancetest.WriteSignedBody(w, key, http.StatusOK, verifiedResultBody(t, digest, r)); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		}, InstallVerified},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tc.reply(w, r) }))
+			defer srv.Close()
+			client := newSignedTestClient(t, srv.URL, key)
+			out, err := CheckPackageDir(ctx, client, dir, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Status != tc.status {
+				t.Fatalf("status = %s (%s), want %s", out.Status, out.Detail, tc.status)
+			}
+			if tc.status != InstallVerified {
+				if !out.RequiresConfirmation() {
+					t.Fatalf("unsigned/bad response suppressed the install warning: %+v", out)
+				}
+				if out.VerifiedRepository != "" || out.VerifiedCommitSHA != "" || out.TrustedRootCurrent {
+					t.Fatalf("untrusted response left trusted fields: %+v", out)
+				}
+			}
+		})
+	}
+}
+
+func verifiedResultBody(t *testing.T, digest string, r *http.Request) []byte {
+	t.Helper()
+	res := verifiedResult(digest)
+	res.Nonce = r.Header.Get(NonceHeader)
+	body, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
 }
 
 func TestInstallEvidenceRequiresPopulatedBundle(t *testing.T) {

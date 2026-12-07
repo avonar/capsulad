@@ -9,7 +9,8 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeCodeSha256, sha256File, sha256Hex, validateClaim } from './lib/claim.mjs';
-import { runChecks, sleep } from './lib/smoke.mjs';
+import { loadPinnedPublicKey, runChecks, sleep } from './lib/smoke.mjs';
+import { SIGNATURE_HEADER, verifyResponseSignature } from '../signing.mjs';
 
 const deployDir = dirname(fileURLToPath(import.meta.url));
 
@@ -173,6 +174,7 @@ function hostOfUrl(value) {
 }
 
 async function waitForDeployment(productionUrl, expected, attempts = 12, delayMs = 5_000) {
+  const publicKey = loadPinnedPublicKey();
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
@@ -181,7 +183,14 @@ async function waitForDeployment(productionUrl, expected, attempts = 12, delayMs
         signal: AbortSignal.timeout(15_000),
       });
       if (response.status === 200) {
-        const metadata = await response.json();
+        const bytes = Buffer.from(await response.arrayBuffer());
+        const signature = response.headers.get(SIGNATURE_HEADER);
+        if (!signature || !verifyResponseSignature(publicKey, bytes, signature)) {
+          lastError = new Error('production metadata signature is missing or invalid');
+          if (attempt < attempts) await sleep(delayMs);
+          continue;
+        }
+        const metadata = JSON.parse(bytes.toString('utf8'));
         if (metadata?.source?.commit_sha === expected.commitSha &&
             metadata?.build?.code_sha256 === expected.codeSha256 &&
             metadata?.build?.claim_sha256 === expected.claimSha256 &&
@@ -246,6 +255,12 @@ function writeProjectLink(deployRoot) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  if (process.env.PROVENANCE_RESPONSE_SIGNING_KEY) {
+    throw new Error(
+      'PROVENANCE_RESPONSE_SIGNING_KEY must not be present in deployment tooling; ' +
+      'it is a Vercel Production runtime secret only',
+    );
+  }
   const summary = JSON.parse(readFileSync(join(options.dist, 'build-summary.json'), 'utf8'));
   const claimText = readFileSync(join(options.dist, 'deployment-claim.json'), 'utf8');
   const claim = validateClaim(JSON.parse(claimText), claimText);

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { bundleFromJSON } from '@sigstore/bundle';
+import { NONCE_HEADER } from '../signing.mjs';
 import { X509Certificate } from '@sigstore/core';
 import { TrustedRoot } from '@sigstore/protobuf-specs';
 import { toTrustMaterial, toSignedEntity, Verifier } from '@sigstore/verify';
@@ -58,7 +59,7 @@ function makeReq(body, options = {}) {
   const req = new PassThrough();
   req.method = options.method ?? 'POST';
   req.url = options.url ?? VERIFY_PATH;
-  req.headers = {};
+  req.headers = options.headers ?? {};
   if (options.stream) {
     req.end(typeof body === 'string' ? body : JSON.stringify(body));
   } else if (body !== undefined) {
@@ -723,6 +724,42 @@ test('unknown routes and methods do not verify anything', async () => {
   const method = await call(handler, undefined, { method: 'GET', url: VERIFY_PATH });
   assert.equal(method.status, 405);
   assert.equal(method.headers.allow, 'POST');
+});
+
+test('a valid request nonce is echoed in signed JSON outcomes', async () => {
+  const nonce = Buffer.alloc(32, 7).toString('base64url');
+  assert.equal(nonce.length, 43);
+  const headers = { [NONCE_HEADER]: nonce };
+
+  const invalid = await call(handlerWith(), {}, { headers });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.json.status, 'invalid_request');
+  assert.equal(invalid.json.nonce, nonce);
+
+  const failed = await call(
+    handlerWith(),
+    githubRequest({ sha256: ZERO_DIGEST }),
+    { headers },
+  );
+  assert.equal(failed.status, 200);
+  assert.equal(failed.json.status, STATUS_VERIFICATION_FAILED);
+  assert.equal(failed.json.nonce, nonce);
+
+  const absent = await call(handlerWith(), githubRequest({ sha256: ZERO_DIGEST }));
+  assert.equal(absent.status, 200);
+  assert.ok(!Object.hasOwn(absent.json, 'nonce'));
+});
+
+test('a malformed request nonce is rejected without echoing it', async () => {
+  for (const value of ['short', `${'A'.repeat(42)}=`, 'A'.repeat(44), 'A'.repeat(42)]) {
+    const result = await call(handlerWith(), {}, {
+      headers: { [NONCE_HEADER]: value },
+    });
+    assert.equal(result.status, 400);
+    assert.equal(result.json.status, 'invalid_request');
+    assert.equal(result.json.detail, 'invalid nonce');
+    assert.ok(!Object.hasOwn(result.json, 'nonce'));
+  }
 });
 
 test('GitHub private Sigstore issuer names are recognized', () => {

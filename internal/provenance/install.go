@@ -54,6 +54,7 @@ type InstallOutcome struct {
 	VerifiedRepository, VerifiedRepositoryID, VerifiedWorkflow, VerifiedCommitSHA string
 	VerifiedAtUnixMS                                                              int64
 	VerifierFingerprint                                                           string
+	SignerFingerprint                                                             string
 	TrustedRootCurrent                                                            bool
 }
 
@@ -154,7 +155,7 @@ func CheckPackageDir(ctx context.Context, c *Client, dir string, m *manifest.Man
 	if m == nil || dir == "" {
 		return InstallOutcome{}, errors.New("package is required")
 	}
-	o := InstallOutcome{AppID: m.ID, AppName: m.Name, Runtime: string(m.Entrypoint.Runtime), Evidence: EvidenceNone, VerifierFingerprint: c.Fingerprint()}
+	o := InstallOutcome{AppID: m.ID, AppName: m.Name, Runtime: string(m.Entrypoint.Runtime), Evidence: EvidenceNone, VerifierFingerprint: c.Fingerprint(), SignerFingerprint: c.SignerFingerprint()}
 	if o.AppName == "" {
 		o.AppName = o.AppID
 	}
@@ -508,5 +509,5 @@ func installBase64(value string) ([]byte, bool) {
 	return decoded, err == nil
 }
 func (o InstallOutcome) InstallReceipt(appID, version string) Receipt {
-	return Receipt{AppID: appID, Version: version, Digest: o.Digest, Status: o.Status, Evidence: o.Evidence, SubjectSHA256: o.SubjectSHA256, Detail: o.Detail, VerifiedRepository: o.VerifiedRepository, VerifiedRepositoryID: o.VerifiedRepositoryID, VerifiedWorkflow: o.VerifiedWorkflow, VerifiedCommitSHA: o.VerifiedCommitSHA, VerifiedAtUnixMS: o.VerifiedAtUnixMS, TrustedRootCurrent: o.TrustedRootCurrent, CheckedAtUnixMS: time.Now().UnixMilli(), VerifierFingerprint: o.VerifierFingerprint}
+	return Receipt{AppID: appID, Version: version, Digest: o.Digest, Status: o.Status, Evidence: o.Evidence, SubjectSHA256: o.SubjectSHA256, Detail: o.Detail, VerifiedRepository: o.VerifiedRepository, VerifiedRepositoryID: o.VerifiedRepositoryID, VerifiedWorkflow: o.VerifiedWorkflow, VerifiedCommitSHA: o.VerifiedCommitSHA, VerifiedAtUnixMS: o.VerifiedAtUnixMS, TrustedRootCurrent: o.TrustedRootCurrent, CheckedAtUnixMS: time.Now().UnixMilli(), VerifierFingerprint: o.VerifierFingerprint, SignerFingerprint: o.SignerFingerprint}
 }

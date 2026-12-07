@@ -19,6 +19,7 @@ import { bundleFromJSON } from '@sigstore/bundle';
 import { getTrustedRoot } from '@sigstore/tuf';
 import { Verifier, toTrustMaterial, toSignedEntity } from '@sigstore/verify';
 import os from 'node:os';
+import { NONCE_HEADER, isValidNonce, signJsonBody } from './signing.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1055,19 +1056,21 @@ function readRequestBody(req, maxBytes) {
   });
 }
 
-function send(res, statusCode, body) {
+function send(res, statusCode, body, nonce = null, signer = null) {
   if (res.writableEnded || res.destroyed) return;
-  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  const { payload, signature } = signJsonBody(signer, nonce ? { ...body, nonce } : body);
   res.statusCode = statusCode;
   res.setHeader?.('content-type', 'application/json; charset=utf-8');
   res.setHeader?.('content-length', String(payload.length));
   res.setHeader?.('cache-control', 'no-store');
   res.setHeader?.('x-content-type-options', 'nosniff');
   res.setHeader?.('referrer-policy', 'no-referrer');
+  if (signature) res.setHeader?.('x-capsulad-provenance-signature', signature);
   res.end(payload);
 }
 
 export function createHandler(overrides = {}) {
+  const responseSigner = overrides.signer ?? null;
   const options = {
     ...LIMITS,
     fetchImpl: globalThis.fetch,
@@ -1145,13 +1148,15 @@ export function createHandler(overrides = {}) {
 
   return async function provenanceHandler(req, res) {
     let sha256 = '';
+    let nonce = null;
+    const respond = (statusCode, body) => send(res, statusCode, body, nonce, responseSigner);
     const clientAbort = new AbortController();
     const onAborted = () => clientAbort.abort();
     req.once?.('aborted', onAborted);
     try {
       const parsedUrl = new URL(req.url || '/', 'http://localhost');
       if (parsedUrl.pathname !== VERIFY_PATH) {
-        send(res, 404, {
+        respond(404, {
           status: STATUS_NOT_FOUND,
           sha256,
           detail: 'unknown endpoint',
@@ -1160,12 +1165,25 @@ export function createHandler(overrides = {}) {
       }
       if ((req.method || 'GET').toUpperCase() !== 'POST') {
         res.setHeader?.('allow', 'POST');
-        send(res, 405, {
+        respond(405, {
           status: 'invalid_request',
           sha256,
           detail: 'method not allowed',
         });
         return;
+      }
+
+      const nonceHeader = req.headers?.[NONCE_HEADER];
+      if (nonceHeader !== undefined) {
+        if (!isValidNonce(nonceHeader)) {
+          respond(400, {
+            status: 'invalid_request',
+            sha256,
+            detail: 'invalid nonce',
+          });
+          return;
+        }
+        nonce = nonceHeader;
       }
 
       const raw = await readRequestBody(req, options.maxBodyBytes);
@@ -1189,7 +1207,7 @@ export function createHandler(overrides = {}) {
       } else {
         const lookup = await lookupFirstParty(request, options);
         if (lookup.status === STATUS_NOT_FOUND) {
-          send(res, 200, result(STATUS_NOT_FOUND, sha256, lookup.detail));
+          respond(200, result(STATUS_NOT_FOUND, sha256, lookup.detail));
           return;
         }
         candidates = lookup.bundles;
@@ -1237,7 +1255,7 @@ export function createHandler(overrides = {}) {
             trust.current,
           );
           if (verified.ok) {
-            send(res, 200, result(STATUS_VERIFIED, sha256, 'attestation verified', verified.evidence));
+            respond(200, result(STATUS_VERIFIED, sha256, 'attestation verified', verified.evidence));
             return;
           }
           if (verified.reason) lastReason = verified.reason;
@@ -1247,10 +1265,10 @@ export function createHandler(overrides = {}) {
       if (unavailableTrust) {
         throw new UpstreamUnavailable('Sigstore trusted root is unavailable for this attestation');
       }
-      send(res, 200, result(STATUS_VERIFICATION_FAILED, sha256, lastReason));
+      respond(200, result(STATUS_VERIFICATION_FAILED, sha256, lastReason));
     } catch (error) {
       if (error instanceof InvalidRequest) {
-        send(res, 400, {
+        respond(400, {
           status: 'invalid_request',
           sha256,
           detail: safeDetail(error.message),
@@ -1258,14 +1276,14 @@ export function createHandler(overrides = {}) {
         return;
       }
       if (error instanceof EvidenceInvalid) {
-        send(res, 200, result(STATUS_VERIFICATION_FAILED, sha256, error.message));
+        respond(200, result(STATUS_VERIFICATION_FAILED, sha256, error.message));
         return;
       }
       if (error instanceof UpstreamUnavailable) {
-        send(res, 503, result(STATUS_UNAVAILABLE, sha256, error.message));
+        respond(503, result(STATUS_UNAVAILABLE, sha256, error.message));
         return;
       }
-      send(res, 503, result(STATUS_UNAVAILABLE, sha256, 'internal verification error'));
+      respond(503, result(STATUS_UNAVAILABLE, sha256, 'internal verification error'));
     } finally {
       req.removeListener?.('aborted', onAborted);
     }
