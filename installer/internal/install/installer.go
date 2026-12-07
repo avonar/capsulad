@@ -418,15 +418,26 @@ type DeployError struct {
 	Exit               int
 	Log                string
 	Unconfirmed        bool
+	Detail             string
 	CredentialsApplied bool
 }
 
 func (e *DeployError) Error() string {
 	var msg string
 	if e.Unconfirmed {
-		msg = "deployment outcome is unconfirmed: the device did not answer before the timeout"
+		if e.Detail != "" {
+			msg = "deployment outcome is unconfirmed: " + e.Detail
+		} else {
+			msg = "deployment outcome is unconfirmed: the device did not answer before the timeout"
+		}
 	} else {
 		msg = fmt.Sprintf("deployment failed (exit %d)", e.Exit)
+		for _, line := range strings.Split(e.Log, "\n") {
+			if cause, ok := strings.CutPrefix(strings.TrimSpace(line), "capsulad-cli: "); ok {
+				msg += ": " + cause
+				break
+			}
+		}
 	}
 	if e.CredentialsApplied {
 		msg += "; credentials were written before the deployment"
@@ -459,6 +470,7 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		return DeployResult{}, err
 	}
 	i.Plan = i.Plan.WithAttempt(attempt)
+	i.logf("device deployment log: %s", i.Plan.LogPath)
 	i.CLI = i.Plan.CLIPath
 	claimed := false
 	launched := false
@@ -513,9 +525,6 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		return DeployResult{}, err
 	}
 	scriptLocal := filepath.Join(tmp, "deploy.sh")
-	if err := os.WriteFile(scriptLocal, []byte(device.DeployScript(i.Plan)), 0o755); err != nil {
-		return DeployResult{}, err
-	}
 
 	if _, err := i.run(ctx, device.Command{Args: EnsureStagingArgs(i.Plan.RemoteDir), MaxStdout: 64 << 10}); err != nil {
 		return DeployResult{}, fmt.Errorf("prepare %s: %w", i.Plan.RemoteDir, err)
@@ -544,22 +553,26 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	if err := i.Dev.Push(ctx, cliLocal, i.Plan.CLIPath); err != nil {
 		return DeployResult{}, fmt.Errorf("push capsulad-cli: %w", err)
 	}
+	if _, err := i.run(ctx, device.Command{Args: ChmodArgs("0755", i.Plan.CLIPath)}); err != nil {
+		return DeployResult{}, err
+	}
+	usage, err := i.run(ctx, device.Command{Args: []string{i.Plan.CLIPath, "deploy", "-h"}})
+	if err != nil {
+		return DeployResult{}, fmt.Errorf("inspect the bundle's deployment CLI: %w", err)
+	}
+	help := string(usage.Stdout) + string(usage.Stderr)
+	if i.Plan.MigrateCapsdemo && !strings.Contains(help, "migrate a reviewed stock /data/capsdemo installation") {
+		return DeployResult{}, errors.New("the bundle's CLI does not support migration across stock platforms; rebuild the stock core artifacts with the current checkout")
+	}
+	i.Plan.DiscardArchive = strings.Contains(help, "-discard-staged-archive")
+	if err := os.WriteFile(scriptLocal, []byte(device.DeployScript(i.Plan)), 0o755); err != nil {
+		return DeployResult{}, err
+	}
 	if err := i.Dev.Push(ctx, scriptLocal, i.Plan.ScriptPath); err != nil {
 		return DeployResult{}, fmt.Errorf("push deploy script: %w", err)
 	}
-	for _, cmd := range [][]string{
-		ChmodArgs("0755", i.Plan.CLIPath),
-		ChmodArgs("0755", i.Plan.ScriptPath),
-	} {
-		if _, err := i.run(ctx, device.Command{Args: cmd}); err != nil {
-			return DeployResult{}, err
-		}
-	}
-	if i.Plan.MigrateCapsdemo {
-		res, err := i.run(ctx, device.Command{Args: []string{i.Plan.CLIPath, "deploy", "-h"}})
-		if err != nil || !strings.Contains(string(res.Stdout)+string(res.Stderr), "migrate a reviewed stock /data/capsdemo installation") {
-			return DeployResult{}, errors.New("the bundle's CLI does not support migration across stock platforms; rebuild the stock core artifacts with the current checkout")
-		}
+	if _, err := i.run(ctx, device.Command{Args: ChmodArgs("0755", i.Plan.ScriptPath)}); err != nil {
+		return DeployResult{}, err
 	}
 
 	// Verify anything that must be proven before the deployment changes state.
@@ -678,6 +691,11 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	return result, nil
 }
 
+// waitDeploy polls the attempt's log until the detached worker publishes its
+// exit line. The staging directory is on tmpfs, so a reboot removes the log
+// and the device-wide lock while killing the worker: when the device answers
+// again with neither, the attempt can never publish a result. Report that
+// instead of waiting out the whole reconnect window for an impossible answer.
 func (i *Installer) waitDeploy(ctx context.Context) (string, int, error) {
 	window := i.ReconnectWindow
 	if window <= 0 {
@@ -685,24 +703,57 @@ func (i *Installer) waitDeploy(ctx context.Context) (string, int, error) {
 	}
 	deadline := i.now().Add(window)
 	var lastLog string
+	var lastProgress, lastOffline string
+	lostChecks := 0
 	for {
 		if ctx.Err() != nil {
 			return lastLog, -1, &DeployError{Exit: -1, Log: lastLog, Unconfirmed: true}
 		}
 		if err := i.Dev.Connect(ctx); err == nil {
+			if lastOffline != "" {
+				i.logf("device answered; checking the deployment log")
+				lastOffline = ""
+			}
 			res, err := i.Dev.Run(ctx, device.Command{Args: []string{"cat", i.Plan.LogPath}, MaxStdout: device.MaxTextRead})
 			if errors.Is(err, device.ErrOutputLimit) {
 				return lastLog, -1, fmt.Errorf("deploy log exceeded the %d byte read cap", device.MaxTextRead)
 			}
 			if err == nil && res.ExitCode == 0 {
+				lostChecks = 0
 				lastLog = string(res.Stdout)
 				if code, ok := device.ParseDeployExit(lastLog); ok {
 					return lastLog, code, nil
 				}
-				i.logf("deploy is still running: %s", lastLine(lastLog))
+				if line := lastLine(lastLog); line != lastProgress {
+					i.logf("deploy is still running: %s", line)
+					lastProgress = line
+				}
+			} else {
+				// The log is gone. Only the lock distinguishes a worker that
+				// has not written its first line yet from staging wiped by a
+				// reboot: the worker keeps the lock until the host releases it
+				// after observing the terminal result.
+				state, lockErr := i.deployLockState(ctx)
+				if lockErr == nil && state == "absent" {
+					lostChecks++
+					if lostChecks >= 2 {
+						return lastLog, -1, &DeployError{
+							Exit:        -1,
+							Log:         lastLog,
+							Unconfirmed: true,
+							Detail:      "the device answered, but this attempt's staging was gone, so the detached deployment could not report a result (a reboot clears /tmp/capsulad-installer); check the installed release before retrying",
+						}
+					}
+				} else {
+					lostChecks = 0
+				}
 			}
 		} else {
-			i.logf("device offline while the daemon restarts: %v", err)
+			lostChecks = 0
+			if detail := err.Error(); detail != lastOffline {
+				i.logf("device offline while the daemon restarts: %v", err)
+				lastOffline = detail
+			}
 		}
 		if i.now().After(deadline) {
 			return lastLog, -1, &DeployError{Exit: -1, Log: lastLog, Unconfirmed: true}

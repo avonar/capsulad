@@ -567,8 +567,10 @@ liveness contract:
   inherited descriptor (fd 3) and writes a keepalive every 2 s **for at most 5 minutes**, so planned
   restarts and upgrades do not reset the board while a speaker whose framework never comes back
   still resets instead of running unmanaged. The next `capsulad` reclaims it through
-  `run/watchdog.handback`; `S99capsulad.sh start` and the deploy tool do the same, and `disable`
-  releases it before the vendor chain takes over. The feeder is a shell on purpose: a process
+  `run/watchdog.handback`; `S99capsulad.sh start` keeps the feeder running until that happens, and
+  `disable` releases it before the vendor chain takes over. Releasing the feeder before the daemon
+  starts would leave only the remaining hardware timeout to cover a cold start, which can reset the
+  board during a deployment restart. The feeder is a shell on purpose: a process
   running a copy of the daemon would keep the old binary's inode alive on `/data` after the daemon
   exits, which leaves no room to stage a 40 MiB replacement on the 78.5 MiB partition. Its pid file
   (`run/watchdog.feeder`) records `<pid> shell`; a feeder left by an older release is a daemon copy
@@ -579,9 +581,11 @@ liveness contract:
   timeout. That is the intended fail-safe: the supervisor owns the timer and its death returns the
   device to a known state.
 - Proof limits: the driver facts (21 s, ignored magic close, `ENOTTY` disable, no
-  `/sys/class/watchdog`) are probe results on the rev 4, and the health-gated reset itself has not
-  been observed on hardware. Host tests pin the supervisor's decisions, the feeder lifetime, the
-  handback path and the stale-pid cleanup, not a real reset.
+  `/sys/class/watchdog`) are probe results on the rev 4. A deployment restart was observed to
+  reset the board with `dw_wdt: keepalive missed, machine will reset` after the hook released the
+  feeder before the new daemon was ready; the corrected ordering has not yet been exercised on the
+  unit, and a stall-triggered health reset is still unobserved. Host tests pin the supervisor's
+  decisions, the feeder lifetime, the handback path and the stale-pid cleanup, not a real reset.
 
 Killing a vendor watchdog holder by hand without giving the timer a new owner resets the board after
 the 21 s timeout (`dw_wdt: keepalive missed, machine will reset`); handover is always the daemon's

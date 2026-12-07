@@ -28,7 +28,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Platform, sandbox, boot | Device: previous stock hook; host: canonical service, dispatcher and deploy fixtures | New stock cold boot, vendor handback and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#boot-service) |
 | Legacy stock `/data/capsdemo` migration | Host: installer review and deploy fixtures for Rockchip Mini, Fat Capsula and Amlogic stock; Fat rollback fixture | On-device watchdog handover and rollback not exercised | [Installer guide](../installer/README.md#upgrading-datacapsdemo-on-stock-firmware) |
 | CLI data directory discovery | Host CLI subprocess regression: symlinked invocation, explicit overrides, and staged-bundle fallback | ADB invocation on a speaker not exercised | [DEVELOPMENT.md](DEVELOPMENT.md#service-restart) |
-| Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
+| Hardware watchdog | Device: driver probe and an observed `dw_wdt` keepalive-miss reset at a deployment restart; host: supervisor decisions | Corrected boot-hook handoff not yet exercised on the unit; a stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
 | Panel input and gestures | Device: evdev key shape and edge-ordered delivery; simulator/unit: gesture-recognition contract | Physical gesture feel, cross-device consistency, wakeword-device handoff; Mini single-edge physical swipe is indistinguishable from a lone key edge and must not be claimed as multi-contact recognition; full-capture circles/hold/sweep remain device confirmation gates | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
@@ -69,6 +69,14 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 - Replacing the optional assistant and native runtime while the daemon was stopped through the boot
   service preserved the settings revision and user choices; the expected runs reported
   `APP_READY`.
+- A deployment restart on the unit reset the board at the watchdog handoff:
+  `/data/capsulad/capsulad.log` recorded the daemon handing `/dev/watchdog` to the feeder, and the
+  next boot's `dmesg` recorded `dw_wdt: keepalive missed, machine will reset`. The hook released
+  that feeder before starting the new daemon, leaving only the armed hardware timeout (~21 s) to
+  cover a cold start. The hook now starts the daemon first and lets its watchdog supervisor reclaim
+  the feeder; host tests cover that ordering and the installer's response when a reboot clears the
+  attempt staging. The corrected hook and a post-fix install have not yet been exercised on the
+  unit.
 
 ### Display, ring and brightness
 
@@ -225,6 +233,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   and confirm the reason reaches the log and wraps in the completion summary. A read-only check
   on Rockchip Mini found OpenCapsula 0.1.0 running as the selected assistant with a verified
   0.2.0 archive already staged; replacement was not attempted.
+- Fat Capsula: three staged daemon probes failed during Go runtime startup
+  (`out of memory allocating heap arena map`), leaving the installed daemon
+  unchanged. A separate read-only probe of the same bundle ran with and without
+  its compressed copy resident, and freeing that copy returned about 19 MiB
+  of available RAM. That comparison did not reproduce the crash or exercise
+  a live upgrade; host tests cover discarding the installer-owned copy before
+  the probe and surfacing the deployer's first error line.
 - A read-only network ADB backup on a stock Rockchip Mini with BusyBox 1.35
   produced a validated 345-entry archive over the raw PTY fallback. BusyBox
   reported two nonfatal socket warnings; keeping diagnostics off the tar stream

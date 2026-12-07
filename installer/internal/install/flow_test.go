@@ -62,7 +62,10 @@ type fakeDevice struct {
 	clockNoSet      bool
 	legacyRoot      bool
 	activeDeploy    bool
+	discardArchive  bool
 	launchFail      bool
+	rebootOnLaunch  bool
+	logMissing      bool
 	lockPresent     bool
 	lockOwner       string
 	deployScript    string
@@ -206,6 +209,9 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 		case p == "/proc/device-tree/serial-number":
 			return out(f.serial + "\x00")
 		case strings.HasPrefix(p, device.RemoteInstallDir+"/deploy-") && strings.HasSuffix(p, ".log"):
+			if f.logMissing {
+				return device.Result{ExitCode: 1, Stderr: []byte("cat: can't open '" + p + "': No such file or directory")}, nil
+			}
 			return out(f.deployLog)
 		case strings.HasSuffix(p, "/security/server.crt"):
 			return out(string(f.certPEM))
@@ -234,6 +240,13 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 		if f.launchFail {
 			return device.Result{}, fmt.Errorf("transport lost while acknowledging the launch")
 		}
+		if f.rebootOnLaunch {
+			// A reboot clears tmpfs: the detached worker, its log and the
+			// device-wide lock are all gone when adb answers again.
+			f.lockPresent = false
+			f.lockOwner = ""
+			f.logMissing = true
+		}
 		return device.Result{}, nil
 	}
 
@@ -256,7 +269,11 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 		return device.Result{Stderr: []byte("usage: capsulad-cli auth verify-password -password-stdin\n       capsulad-cli auth migrate-password -password-stdin\n")}, nil
 	}
 	if len(args) == 3 && args[1] == "deploy" && args[2] == "-h" {
-		return device.Result{Stderr: []byte("  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n")}, nil
+		help := "  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n"
+		if f.discardArchive {
+			help += "  -discard-staged-archive\n"
+		}
+		return device.Result{Stderr: []byte(help)}, nil
 	}
 	// cli -data-dir DIR subcommand...
 	i := 0
@@ -826,7 +843,7 @@ func TestFakeFlowRefusesActiveDeviceDeployment(t *testing.T) {
 
 func TestFakeFlowDeployFailure(t *testing.T) {
 	fx := newFlowFixture(t, true, "org.capsulad.simon")
-	fx.dev.deployLog = "capsulad deploy: failed to start\nboom\nexit=1\n"
+	fx.dev.deployLog = "capsulad-cli: staged daemon does not run (fatal error: out of memory allocating heap arena map\n\nruntime stack:\n" + strings.Repeat("runtime frame\n", 50) + "exit=1\n"
 	dep, err := fx.inst.Deploy(context.Background(), false, func(ctx context.Context) error {
 		return fx.inst.ApplyPassword(ctx, "generated-Password-1234", "capsula-mini", fx.dev.Addr())
 	})
@@ -837,7 +854,7 @@ func TestFakeFlowDeployFailure(t *testing.T) {
 	if !asDeployError(err, &derr) || derr.Exit != 1 || derr.Unconfirmed {
 		t.Fatalf("error = %#v (%v)", err, err)
 	}
-	if !strings.Contains(derr.Log, "boom") {
+	if !strings.Contains(derr.Log, "runtime stack:") {
 		t.Fatalf("log = %q", derr.Log)
 	}
 	if !derr.CredentialsApplied || !dep.CredentialsApplied {
@@ -845,6 +862,22 @@ func TestFakeFlowDeployFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "credentials were written") {
 		t.Fatalf("error does not name the credential state: %v", err)
+	}
+	if !strings.Contains(err.Error(), "out of memory allocating heap arena map") || strings.Contains(err.Error(), "runtime frame") {
+		t.Fatalf("error does not summarize the useful first line: %v", err)
+	}
+}
+
+func TestFakeFlowNegotiatesDisposableRemoteArchive(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		fx := newPlatformFlowFixture(t, device.PlatformFatCapsulaStock, true)
+		fx.dev.discardArchive = supported
+		if _, err := fx.inst.Deploy(context.Background(), false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(fx.dev.deployScript, "-discard-staged-archive"); got != supported {
+			t.Fatalf("flag sent = %t, staged CLI support = %t", got, supported)
+		}
 	}
 }
 
@@ -1333,6 +1366,38 @@ func TestUnconfirmedDeployLeavesLockHeld(t *testing.T) {
 	}
 	if fx.dev.lockOwner != dep.Attempt {
 		t.Fatalf("an unconfirmed deployment must retain its lock, owner = %q", fx.dev.lockOwner)
+	}
+}
+
+// A reboot clears the tmpfs staging that held the detached worker, its log and
+// the device-wide lock. The device may answer ADB again, but the attempt can
+// never publish a result; the installer must say so promptly instead of
+// polling a vanished log for the whole reconnect window.
+func TestRebootClearsStagingAndEndsTheWait(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.rebootOnLaunch = true
+	fx.inst.ReconnectWindow = time.Hour
+	now := time.Unix(1795564800, 0)
+	fx.inst.Now = func() time.Time {
+		now = now.Add(2 * time.Second)
+		return now
+	}
+	dep, err := fx.inst.Deploy(context.Background(), false, nil)
+	if err == nil {
+		t.Fatal("expected an unconfirmed deployment")
+	}
+	derr, ok := err.(*DeployError)
+	if !ok || !derr.Unconfirmed || !dep.Launched || !dep.Unconfirmed {
+		t.Fatalf("result = %+v, error = %#v", dep, err)
+	}
+	if !strings.Contains(err.Error(), "staging was gone") || strings.Contains(err.Error(), "did not answer before the timeout") {
+		t.Fatalf("error does not name the cleared staging: %v", err)
+	}
+	if fx.dev.connects > 3 {
+		t.Fatalf("waited %d reconnects instead of ending after the staging disappeared", fx.dev.connects)
+	}
+	if fx.dev.lockOwner != "" || fx.dev.lockPresent {
+		t.Fatalf("cleanup did not clear the reboot-wiped lock: owner=%q present=%t", fx.dev.lockOwner, fx.dev.lockPresent)
 	}
 }
 

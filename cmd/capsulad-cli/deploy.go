@@ -218,18 +218,19 @@ func platformFlag(args []string) string {
 
 // deployment is one validated bundle plus the state needed to apply it.
 type deployment struct {
-	bundlePath string
-	bundleRoot string
-	archive    bool
-	dataDir    string
-	socket     string
-	platform   string
-	initScript string
-	restart    string
-	dryRun     bool
-	timeout    time.Duration
-	preAccept  func() error
-	staging    string
+	bundlePath     string
+	bundleRoot     string
+	archive        bool
+	dataDir        string
+	socket         string
+	platform       string
+	initScript     string
+	restart        string
+	dryRun         bool
+	timeout        time.Duration
+	discardArchive bool
+	preAccept      func() error
+	staging        string
 
 	daemonSrc     string
 	cliSrc        string
@@ -284,6 +285,7 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	stagingDir := fs.String("staging", "", "staging parent directory (default: the operating system temporary directory)")
 	timeout := fs.Duration("timeout", 45*time.Second, "time to wait for a healthy daemon after restart")
 	migrate := fs.Bool("migrate-capsdemo", false, "migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh")
+	discardArchive := fs.Bool("discard-staged-archive", false, "remove a disposable input archive after extraction to free staging memory")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -318,6 +320,9 @@ Flags:
 	}
 	if len(positional) != 1 {
 		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
+	}
+	if *discardArchive && *dryRun {
+		return fmt.Errorf("-discard-staged-archive cannot be used with -dry-run")
 	}
 	// The parsed value is authoritative; the pre-scan only seeded the defaults.
 	if _, err := selectDeployProfile(*platformName); err != nil {
@@ -360,15 +365,16 @@ Flags:
 		}
 	}
 	d := &deployment{
-		bundlePath: positional[0],
-		platform:   *platformName,
-		dataDir:    resolvedDataDir,
-		socket:     resolveSocket(resolvedDataDir, socket),
-		preAccept:  preAccept,
-		initScript: *initScript,
-		restart:    *restartMode,
-		dryRun:     *dryRun,
-		timeout:    *timeout,
+		bundlePath:     positional[0],
+		platform:       *platformName,
+		dataDir:        resolvedDataDir,
+		socket:         resolveSocket(resolvedDataDir, socket),
+		preAccept:      preAccept,
+		initScript:     *initScript,
+		restart:        *restartMode,
+		dryRun:         *dryRun,
+		timeout:        *timeout,
+		discardArchive: *discardArchive,
 	}
 	d.legacy = legacy
 	// Staging lives outside the data directory. An archive has to be unpacked
@@ -486,6 +492,17 @@ func (d *deployment) prepare() error {
 		return err
 	}
 	d.bundleRoot, d.archive = root, archive
+	if d.discardArchive {
+		if !archive {
+			return fmt.Errorf("-discard-staged-archive requires a regular .tar.gz archive")
+		}
+		// On stock, the installer-owned copy and the extracted tree
+		// both occupy RAM. Drop the copy before starting another Go
+		// process alongside the deployer and the running daemon.
+		if err := os.Remove(d.bundlePath); err != nil {
+			return fmt.Errorf("remove disposable deploy archive: %w", err)
+		}
+	}
 	if err := d.scanBundle(); err != nil {
 		return err
 	}

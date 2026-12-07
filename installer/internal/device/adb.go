@@ -27,13 +27,13 @@ const (
 // ADB is a Device over the adb binary. Every invocation names the serial
 // explicitly, so several attached devices cannot make it act on the wrong one.
 type ADB struct {
-	Path     string
-	Address  string
-	USB      bool
-	Timeout  time.Duration
-	Log      func(string, ...any)
-	Interval time.Duration
-	execOut  *bool
+	Path        string
+	Address     string
+	USB         bool
+	Timeout     time.Duration
+	Log         func(string, ...any)
+	Interval    time.Duration
+	execOut     *bool
 	transportID string
 }
 
@@ -63,9 +63,9 @@ func (a *ADB) Close() error { return nil }
 
 // ADBDevice is one row from `adb devices -l`.
 type ADBDevice struct {
-	Serial string
-	State  ADBState
-	USB    bool
+	Serial      string
+	State       ADBState
+	USB         bool
 	TransportID string
 }
 
@@ -295,7 +295,9 @@ func (a *ADB) Connect(ctx context.Context) error {
 			return fmt.Errorf("adb connect: %w (is Android platform-tools installed?)", err)
 		}
 		state := ParseConnectOutput(out)
-		a.logf("adb %s: %s", a.Address, firstNonEmptyLine(out))
+		if state != ADBAlready {
+			a.logf("adb %s: %s", a.Address, firstNonEmptyLine(out))
+		}
 		switch state {
 		case ADBUnauthorized:
 			return ErrUnauthorized

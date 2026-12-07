@@ -98,7 +98,7 @@ func main() {
 		if errors.Is(err, ui.ErrAborted) {
 			fmt.Fprintln(os.Stderr, "capsulad-installer: stopped by the user; the current step was cancelled.")
 			if errors.Is(err, ui.ErrAbortedDuringDeploy) {
-				fmt.Fprintln(os.Stderr, "The device-side deploy is detached; reconnect and read /tmp/capsulad-installer/deploy.log, then retry or run /etc/init.d/S99capsulad.sh start (stock) / rc-service capsulad start (Alpine).")
+				fmt.Fprintln(os.Stderr, "The device-side deploy is detached; reconnect and inspect the latest deploy-*.log under /tmp/capsulad-installer before retrying.")
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "capsulad-installer: %v\n", err)

@@ -174,10 +174,17 @@ core `release.json` for compatibility with older combined releases.
    diagnostic and releases nothing, because boot-service descendants can
    outlive the CLI. After a terminal result, signals leave cleanup to the host
    release marker. An uncatchable host or worker crash likewise leaves the
-   lock and inputs in place for inspection. Reboot clears `/tmp`. The installer
-   reconnects to
+   lock and inputs in place for inspection. Reboot clears `/tmp` and kills the
+   detached worker, so an attempt that is gone cannot publish a result. The
+   installer reconnects to
    the original network address or selected USB serial with bounded retries and
-   reads only that attempt's line. For USB health it creates a temporary
+   reads only that attempt's line. When the device answers but both the attempt
+   log and the device-wide lock are gone, it stops waiting and reports the
+   cleared staging instead of treating the prompt reply as silence until the
+   timeout. The stock boot hook keeps a handed-off watchdog feeder running
+   until the new daemon's watchdog supervisor reclaims the timer, so a cold
+   daemon start during a deployment restart does not outlive the hardware
+   timeout and reset the board. For USB health it creates a temporary
    port forward only for that serial, verifies HTTPS against the pinned device
    certificate and its hostname SAN, then removes the forward on success,
    failure or cancellation. A USB serial is never treated as a LAN IP. The
@@ -223,6 +230,16 @@ core `release.json` for compatibility with older combined releases.
     or a usable certificate name the installer explains the limitation; the
     temporary USB tunnel is already closed. The summary also includes the
     fingerprint, Wi-Fi state, app results, backup and rollback command.
+
+On deployment failure, the error screen shows the deployer's first error line
+and the exact attempt log (`/tmp/capsulad-installer/deploy-<attempt>.log`).
+The older shared `deploy.log` can describe a previous installation. If the
+device rebooted, the attempt log was cleared with `/tmp`; the error then says
+that the attempt's staging was gone and asks you to check the installed
+release before retrying, rather than claiming only that the device timed out.
+When supported by the bundled CLI, the installer discards its temporary device
+archive after extraction to free RAM before probing the new daemon. The host
+copy is retained for retries; manually supplied CLI archives are kept by default.
 
 ### Recovering a USB install with an epoch-dated certificate
 

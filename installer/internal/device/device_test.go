@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -758,6 +759,45 @@ func TestADBNetworkTransportStillConnectsExplicitAddress(t *testing.T) {
 	if got := string(data); !strings.Contains(got, "connect 192.168.1.50:5555") ||
 		!strings.Contains(got, "-s 192.168.1.50:5555 get-state") {
 		t.Fatalf("network adb calls = %q", got)
+	}
+}
+
+// A reconnect poll runs `adb connect` every few seconds. "already connected"
+// is the steady state, not an event: repeating it floods the installer log and
+// hides the transitions that matter.
+func TestADBConnectDoesNotRepeatAlreadyConnected(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  "connect 10.0.0.2:5555") echo 'already connected to 10.0.0.2:5555' ;;
+  "-s 10.0.0.2:5555 get-state") echo device ;;
+  "connect 10.0.0.3:5555") echo 'connected to 10.0.0.3:5555' ;;
+  "-s 10.0.0.3:5555 get-state") echo device ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	a := NewADB(path, "10.0.0.2")
+	a.Log = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	for range 3 {
+		if err := a.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(logged) != 0 {
+		t.Fatalf("already-connected polls were logged: %v", logged)
+	}
+	b := NewADB(path, "10.0.0.3")
+	b.Log = a.Log
+	if err := b.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "connected to 10.0.0.3:5555") {
+		t.Fatalf("a new connection was not reported once: %v", logged)
 	}
 }
 

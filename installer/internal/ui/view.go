@@ -826,6 +826,9 @@ func (m *model) viewError(width int) string {
 	}
 	if m.errOp == opDeploy {
 		b.WriteString(subtitleStyle.Render(wrap(m.cat.deployPartialNote)) + "\n")
+		if m.deploy != nil && m.deploy.LogPath != "" {
+			b.WriteString(subtitleStyle.Render(wrap(m.deploy.LogPath)) + "\n")
+		}
 		b.WriteString(subtitleStyle.Render(wrap(m.recoveryAdvice(cleanLine(m.addrInput.Value()), cleanLine(m.wifi.APSSID), cleanLine(m.wifi.APPasswordHint)))) + "\n")
 		if m.deployTail != "" {
 			b.WriteString("\n" + titleStyle.Render(m.cat.deployLogHeading) + "\n")

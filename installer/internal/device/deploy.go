@@ -46,6 +46,7 @@ type DeployPlan struct {
 	Timeout         time.Duration
 	Jingle          bool
 	MigrateCapsdemo bool
+	DiscardArchive  bool
 }
 
 // NewDeployPlan fills the conventional layout. Deploy replaces the shared
@@ -189,6 +190,9 @@ func DeployScript(p DeployPlan) string {
 	migrate := ""
 	if p.MigrateCapsdemo {
 		migrate = " -migrate-capsdemo"
+	}
+	if p.DiscardArchive {
+		migrate += " -discard-staged-archive"
 	}
 	fmt.Fprintf(&b, "%s -data-dir %s deploy %s -platform %s -staging /run -timeout %ds%s > \"$LOG\" 2>&1 &\n",
 		ShellQuote(p.CLIPath), ShellQuote(p.DataDir), ShellQuote(p.BundlePath),
