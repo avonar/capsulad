@@ -131,7 +131,7 @@ feedback.
   one alert by ID.
 - **Assistant.** A framework-owned Mini circle/play-pause (south) hold activates the selected
   assistant after 700 ms, even when hands-free detection is disabled. In hold-to-summon,
-  release leaves that turn open; in hold-to-talk it ends that turn's input. The unmarked
+  release leaves that turn open; in hold-to-talk it ends that turn's input. On Mini, the unmarked
   centre is neutral and never activates the assistant. A short circle press toggles current media.
   In hold-to-talk mode a short primary-panel tap does not start an unpaired microphone turn either.
   The per-turn rule travels on the touch activation (`hold_to_talk`), so an assistant never reads
@@ -198,19 +198,20 @@ feedback.
   + SYN: full-panel up reports `volume_down` (0x72), right `mic_toggle` (0xf8), down `mic_toggle` and
   left `volume_up` (0x73), while a swipe anchored at the physical centre can report the centre key
   (0x2c0 or 0x246) instead. A bare volume edge is therefore indistinguishable from a deliberate
-  volume tap, so the **centre key is the measured gesture evidence on a single contact**; a
-  whole-pad crossing that reports only its two end-stop edges is recognised from their order and
-  timing. **Mini single-edge physical limitation:** on real Mini hardware a physical swipe may be
+  volume tap, so the **centre key is the measured gesture evidence on a single contact**. A
+  whole-pad crossing that reports only its two end-stop edges is not distinguishable evidence:
+  whatever its order, overlap or press gap, the framework treats it as two deliberate volume
+  taps. **Mini single-edge physical limitation:** on real Mini hardware a physical swipe may be
   reported as a single indistinguishable key edge pair. The contract does not claim multi-contact
   swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe, and
   otherwise the event remains its normal key action. No hardware claim is made beyond the observed
   reporting contract. The hardware event shape is in [HARDWARE.md](HARDWARE.md#touch-and-keys).
 
   **Uncaptured Mini:** each key acts on its own edge without waiting for a possible gesture.
-  A centre contact followed by a volume edge, an opposite → centre → direction chain, or
-  a sufficiently close opposite-volume pair can resolve as a swipe. On a full-panel pair
-  the leading volume step has already acted and is reverted when the pair resolves. A lone
-  edge remains its ordinary key action. This inference does not make a single reported
+  A centre contact followed by a volume edge or an opposite → centre → direction chain can
+  resolve as a swipe. A bare opposite-volume pair stays two ordinary volume steps: its order,
+  overlap and press gap cannot separate a deliberate correction from a whole-pad crossing. A
+  lone edge remains its ordinary key action. This inference does not make a single reported
   physical key pair distinguishable from a tap.
 
   **Mini partial capture:** app-owned `center` and `play_pause` edges are buffered for bounded
@@ -218,12 +219,25 @@ feedback.
   suppresses its buffered constituent edges; otherwise the edges are delivered in order,
   with a tap for a short standalone centre. Volume and microphone remain framework-owned.
   Uncaptured timing is unchanged.
-  **Mini full capture** forwards cardinal and centre key edges immediately and adds inferred
-  gestures, suppressing framework panel effects; it never invents coordinates.
+  **Mini full capture** forwards cardinal and centre key edges immediately and adds
+  centre-evidenced gestures, suppressing framework panel effects; it never invents coordinates.
 
   **Fat capture:** partial capture delays a single tap anywhere before delivering `center` edges
   and a tap, while a rapid double tap delivers only `play_pause` edges. Directional swipes are
   exclusive; circular movement controls framework volume rather than delivering a circle.
+  A contact held continuously for 700 ms emits `hold/start` at the threshold and `hold/end` on
+  its lift instead of a tap; movement that becomes a swipe or circle cancels it. A lift and a
+  re-acquisition are rejoined only inside the measured 40 ms / 0.13-unit stitch window; a
+  tracking-ID relabel that opens a second slot just before the old one lifts is the same
+  physical contact. Any rejoin cancels its hold, so fragments cannot add up to a 700 ms hold. A
+  short-gap rejoin resolves at most one tap; a tracking-ID relabel never resolves a bare tap or
+  double tap, because the identity change is the signature of a truncated hold. Both recovered
+  forms may still resolve an exclusive swipe or circle. Gaps beyond the stitch window stay
+  separate contacts and are never stitched into a hold. With no capture, the same hold activates
+  the selected assistant during the hold (or drives the stopwatch hold gesture); hold-to-talk
+  ends the turn on the matching lift, hold-to-summon leaves it open, and a dismissing press
+  consumes its hold and release. A hold that reaches the threshold while muted does not activate
+  and is not retried on unmute.
   Full capture forwards normalized raw coordinates and the cardinal or centre key fixed at
   touchdown, with its matching release, and suppresses framework panel effects. The operator
   tested gestures and the centre radius on Capsule-14; the exact touchdown boundaries are not
@@ -856,19 +870,17 @@ alert/audio lifecycle; input logs identify handled, consumed and cancelled contr
 
 Panel recognition logs at Info so a user's swipe can be measured in the field. A resolved gesture
 logs `panel gesture <id> resolved tier=<tier> press_gap=<ms> window=<bound>ms from <trace>`, where the
-tier is one of exactly five names: `chain` (opposite → centre → direction), `centre` (the centre
-gate), `full` (the full-panel crossing of two opposite volume edges), `overlap` (two contacts inside
-one touch) or `keys` (individual key effects); a full-capture
-resolution logs the same fields with `in full capture` inserted after `resolved`, which is also the
+tier is one of exactly four names: `chain` (opposite → centre → direction), `centre` (the centre
+gate), `overlap` (two contacts inside one touch without centre evidence) or `keys` (individual key
+effects); a full-capture resolution logs the same fields with `in full capture` inserted after
+`resolved`, which is also the
 only mode that can resolve a circle. `press_gap` is the measured centre→edge or previous→newest
 press distance, `window` is the bound that applied — 250 ms for a released centre in partial
-capture, 700 ms otherwise, 400 ms for a full-panel crossing and 250 ms for the chain.
+capture, 700 ms otherwise, and 250 ms for the chain.
 `-` means unknown (an out-of-order read).
-A reverted full-panel step logs `panel full-panel swipe reverted the leading volume step`
-just before the gesture action. A pair outside the crossing window logs
-`panel full-panel crossing rejected tier=keys decision=keys reason=contact gap press_gap=<ms>
-window=400ms; both edges stay volume steps` and produces the two steps with no gesture and no revert.
-A centre that misses
+A bare opposite-volume pair is two key steps and logs
+`panel opposite volume pair stayed key steps press_gap=<ms>; both edges act on their own press`
+with no gesture. A centre that misses
 its bound logs `panel centre -> <key> p+<ms> decision=keys tier=centre reason=contact gap
 press_gap=<ms> window=<bound>ms from <trace>`, and any other abandoned shadow logs `panel gesture
 rejected tier=<tier> decision=keys reason=<reason> press_gap=<ms> window=<ms>: <trace>` with its

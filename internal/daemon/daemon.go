@@ -685,8 +685,6 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.input = input.NewManager(ctx, clock, logs, touchCaps(d.dev.Touch()), d.touchState, input.Handlers{
 		VolumeUp:               func() bool { return d.adjustVolume(5) },
 		VolumeDown:             func() bool { return d.adjustVolume(-5) },
-		VolumeLevel:            func() float64 { return d.user.Get().Values.MasterVolume },
-		VolumeRestore:          d.restoreVolumeAfterFullSwipe,
 		MicToggle:              func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
 		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,

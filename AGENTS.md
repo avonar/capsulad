@@ -160,6 +160,9 @@ or equate extra animation with polish.
   bounded input/routing/driver-write traces; `-output-trace` instructions are in the behavior
   document. An audio stream-open log is not proof of sound output: the speaker's output monitor
   can establish digital repetition/drain without recording the microphone.
+- `tools/fat-touch-plot.py -s <adb-serial>` is the live check for Fat Capsula panel reporting:
+  it reads `hy46xx_ts` read-only over an adb shell PTY and plots MT-B contacts without grabbing
+  the node. It needs a Tk-enabled Python; the default interpreter may lack `_tkinter`.
 - Keep proof levels explicit: internal state, backend submission, digital output, electrical
   state, and acoustic/optical measurement are different. Simulator success does not certify
   Linux sandboxing, physical timing, brightness/gamma, recognition accuracy, or peer-device

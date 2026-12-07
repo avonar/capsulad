@@ -57,6 +57,78 @@ panel actions. In partial capture a delayed single tap anywhere delivers `center
 and a tap; a rapid double tap delivers only `play_pause` edges. Directional swipes are
 exclusive and circular movement controls framework volume.
 
+A partial-capture contact held continuously for 700 ms emits a `hold` start at the
+threshold and a `hold` end on its own lift instead of a tap; a swipe or circle cancels the
+pending hold. A lift followed by a re-acquisition is rejoined only when the gap is at most
+40 ms and the new touchdown is within 0.13 panel units of the lift (the measured split-contact
+window below); a longer gap is missing evidence and stays two contacts. A tracking-ID relabel
+that opens a slot just before the old slot lifts is the same physical contact. Any rejoin
+cancels its hold, so fragments cannot add up to a 700 ms hold. A short-gap rejoin resolves at
+most one tap; a tracking-ID relabel never resolves a bare tap or double tap, because the
+identity change is the signature of a truncated hold. Both recovered forms may still resolve an
+exclusive swipe or circle. The
+same hold is the uncaptured framework action. It activates the selected assistant during the
+hold, or drives the stopwatch hold gesture; hold-to-talk ends the turn on the matching lift,
+hold-to-summon leaves it open, and a dismissing press consumes its hold and release.
+Microphone mute gates activation in the wake layer: a hold that reaches the threshold while
+muted does not activate and is not retried on unmute. A threshold timer still armed across an
+unmute is evaluated against the then-current mute state, exactly like the key path; the input
+layer keeps no press-time mute snapshot.
+
+**Split-contact raw evidence (2026-12-07, digital).** The F10-1 and F10-2 uncaptured hold
+trials in the `084225Z` bundle reported the one-second physical hold as several contacts of
+107, 17, 18 and 10 ms (F10-1) and 78, 9 and 9 ms (F10-2), separated by 58, 132 and 616 ms
+(F10-1) and 559 and 879 ms (F10-2) gaps. Those gaps are missing evidence, not a split contact:
+they are not stitched and no hold is claimed for those trials. Circle trials split into 6–11
+tracking IDs. Short, nearby fragments in the clockwise regression trace stitch into one
+circle in host replay, stepping volume without the original stray media action. Not every
+gap is short or nearby enough to stitch.
+
+The `093223Z` retest changed tracking IDs across overlapping slots: slot 0 held the centre,
+slot 1 opened 3.6 ms before slot 0 lifted, and every contact was gone by 174 ms (F10-1) and
+187 ms (F10-2), before the 700 ms threshold and with no `SYN_DROPPED`. The rest of the
+physical one-second hold produced no events at all, while the earlier `084225Z` hold reported
+its real lift near 1 s. That is upstream controller/driver loss, not a framework timing
+window: the framework cannot recover the missing hold, must not synthesize it, and now treats
+the relabelled pair as one recovered contact that produces no bare media tap. Host unit tests
+cover continuous-contact hold, release, cancellation, short-gap stitching, long-gap
+separation and relabel suppression.
+
+### Field retests
+
+- **Physical circle observations:** three of four trials changed volume in the intended
+  direction without a reported media interruption. One clockwise trial still paused
+  intermittently; raw gaps of 49 and 220 ms exceeded the stitch window. The log did not
+  identify the cause of the pause. The reported dirty version matched the prior capture
+  and could not independently identify the installed binary.
+- **Physical hold observations:** early attempts did not summon an assistant and the raw
+  contacts ended before 700 ms. Those attempts also had no default assistant selected.
+  The operator later reported that one-finger holds mostly summoned OpenCapsula once
+  selected. This is not a measured activation-latency or hold-to-talk release result.
+- **Hands-off digital capture:** during an episode of unintended input the untouched
+  panel reported 120 new tracking contacts in eight seconds, with no `SYN_DROPPED`.
+  In a separate hold trial the daemon logged three unintended previous-track actions.
+  Ghost contacts are upstream of gesture interpretation; the recognizer can still act on
+  them. The operator could not reproduce the episode after rebooting into stock or after
+  returning to capsulad. This does not isolate a hardware, driver, environmental, or
+  stack-dependent cause. If it recurs, capture raw input while hands-off before switching
+  stacks or rebooting.
+
+### Live raw touch plot
+
+With the speaker already connected over ADB, run this on a computer with Tk-enabled Python:
+
+```sh
+python3 tools/fat-touch-plot.py -s <adb-serial>
+```
+
+The plot shows active kernel-reported contacts and a `SYN_DROPPED` count. It does not show
+framework gesture decisions or record a trace. Leave the panel untouched to look for ghost
+contacts; close the window when done. The reader opens the input node without grabbing it
+and uses a temporary PID file on the speaker for cleanup. Run only one plot per speaker.
+The default `/dev/input/event0` is the measured Capsule-14 node; verify the `hy46xx_ts` node
+and pass `--node` if the device enumerates it differently.
+
 ## Physical microphone switch
 
 Device-tree node: `/proc/device-tree/gpio-keys/mute`.

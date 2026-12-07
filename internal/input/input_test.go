@@ -526,8 +526,7 @@ func TestFullCaptureForwardsControlsWithoutDismissal(t *testing.T) {
 // The measured panel emits one key per swipe. A centre press followed by the
 // volume edge inside the inter-contact bound is a skip, and the edge's own
 // volume step is suppressed; neither contact's release may leak a step.
-// Opposite volume edges farther apart than the full-panel window stay two
-// deliberate steps.
+// Opposite volume edges in either order stay two deliberate steps.
 func TestCentreEvidenceSelectsTheSwipe(t *testing.T) {
 	clock := ids.NewClock()
 	logs, err := logbus.New(clock, 100, "")

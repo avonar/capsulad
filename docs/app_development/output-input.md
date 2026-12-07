@@ -208,6 +208,26 @@ Request a capture mode explicitly. For touch, the framework rejects
 its normal panel behavior for the device. In particular, uncaptured Mini keys act on their
 own edges; the bounded app-edge buffering above applies only to Mini partial capture.
 
+**Fat hold in partial capture.** A contact held continuously for 700 ms emits a `hold` gesture
+with phase `start` at the threshold and phase `end` on its own lift; it does not also emit a
+tap. A shorter contact remains on the tap/double-tap path. The hold belongs to one continuous
+contact: a lift followed by a re-acquisition is rejoined only when the gap is at most 40 ms and
+the touchdown lands within 0.13 panel units of the lift, which is the measured split-contact
+window on this controller. A longer gap is missing evidence and is two contacts, never a hold.
+Any rejoined contact cancels its hold, so fragments cannot add up to one. A short-gap rejoin
+keeps a plausible single tap; a tracking-ID relabel across overlapping slots never resolves a
+bare `center` tap or `play_pause` double tap, because the identity change is the signature of a
+truncated hold. Both recovered forms may still resolve an exclusive swipe or circle. Movement
+that becomes a swipe, or movement recognised as a circle, cancels the pending hold. Fat full
+capture emits no `hold`; it forwards raw reports and the touchdown key edges without stitching.
+
+**Fat uncaptured hold.** With no app capture, the same continuous 700 ms hold activates the
+selected assistant during the hold, or drives the stopwatch's hold gesture when it owns the
+button. In hold-to-talk the matching lift ends the turn; in hold-to-summon it leaves the turn
+open. A press that dismisses a sounding alert or an assistant turn is consumed with its hold
+and release and never activates. A short contact remains a media tap. None of this changes the
+Mini contract above.
+
 For `touch.panel.main`, capability advertisement and delivered evidence are backend-specific.
 Mini advertises partial gestures without raw coordinates; it does not emit raw coordinate
 contacts and never invents them. Fat may advertise raw coordinates, but fixed touchdown key
@@ -255,7 +275,8 @@ the functional wire strings `up/down/left/right/center`; partial capture also us
   partial capture, a delayed single tap anywhere delivers `center` and a tap; a rapid double tap
   delivers only `play_pause` edges. The framework retains circular volume.
 - In full capture, both Mini and Fat deliver cardinal and `center` key names. Mini infers
-  swipes without coordinates. Fat delivers raw normalized coordinates; fixed touchdown key and
+  swipes from centre evidence without coordinates; a bare opposite-volume pair stays two key
+  steps. Fat delivers raw normalized coordinates; fixed touchdown key and
   centre size are pending calibration.
 - On Fat full capture, backend contact loss emits a `cancelled` gesture first, followed by
   available raw ends and matching key releases. Clear held state on `cancelled` without
@@ -280,7 +301,7 @@ the functional wire strings `up/down/left/right/center`; partial capture also us
 | Touch capture without a mode | `INVALID_ARGUMENT`. |
 | Full capture on a key-only backend | Supported for delivered keys and inferred gestures; raw coordinates are absent and never invented. |
 | Raw coordinates on the Mini | Not available and never invented. |
-| Mini single-edge physical swipe | A physical swipe over the full panel may be reported as a single indistinguishable key edge pair. The framework does not claim multi-contact swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe. Otherwise the event remains its normal key action. |
+| Mini single-edge physical swipe | A physical swipe over the full panel may be reported as a single indistinguishable key edge pair. The framework does not claim multi-contact swipe recognition from such evidence; only distinguishable ordered key paths produce a swipe. Otherwise the event remains its normal key action. A bare opposite-volume pair is not such evidence and stays two key steps. |
 | Input bypass | Not available; `WatchInput` requires the selected capture. |
 | Force release | Administrator only. |
 | Retroactive gesture | A capture that becomes selected mid-sequence cancels the pending sequence; no retroactive gesture is delivered for it. Keys/edges already resolved or consumed under the previously active contract remain governed by that contract. |

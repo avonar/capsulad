@@ -113,9 +113,10 @@ the selected default baseline. No selected presentation means an explicit blank 
 not "skip writing".
 
 Mini's five discrete panel keys support partial and full capture modes and inferred swipes.
-Uncaptured keys act on their own edges; a full-panel crossing of opposite volume edges reverts
-its already-applied leading step. Mini partial capture instead buffers app-owned centre and
-play-pause edges for exclusive swipe resolution, while full capture forwards keys immediately.
+Uncaptured keys act on their own edges; a bare opposite-volume pair stays two steps because its
+order and timing cannot distinguish a correction from a whole-pad crossing. Mini partial capture
+instead buffers app-owned centre and play-pause edges for exclusive swipe resolution, while full
+capture forwards keys immediately.
 A physical swipe reported as one key pair cannot be distinguished from a tap. Fat uses a
 coordinate panel with touchdown classification; the Capsule-14 operator tested its centre
 radius. See [touch modes](app_development/output-input.md#touch-capture-modes).

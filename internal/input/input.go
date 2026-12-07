@@ -7,11 +7,11 @@
 // gestures are inferred only from ordered press sequences, never from invented
 // positions. A physical swipe that the hardware reports as one indistinguishable
 // key edge pair is not recognizable as a swipe; only distinguishable ordered key
-// paths produce gestures. The centre key is the usual evidence; a bare crossing
-// of the whole panel is inferred from two opposite volume edges pressed close
-// together. On the uncaptured discrete-key path every key acts on its own edge:
-// no contact is deferred. A full-panel crossing is recognized only after both
-// edges have acted, so its leading step is reverted instead of prevented.
+// paths produce gestures. The centre key is the usual evidence; a bare
+// opposite-volume pair is two deliberate key steps, not a crossing, because its
+// order, overlap and press gap cannot distinguish a correction from a whole-pad
+// swipe. On the uncaptured discrete-key path every key acts on its own edge:
+// no contact is deferred.
 //
 // The framework owns gesture interpretation. Partial capture forwards the
 // circle/play-pause and centre keys plus semantic gestures to the capturing
@@ -60,21 +60,11 @@ type Handlers struct {
 	// when the volume hits a bound instead of ticking at the limit.
 	VolumeUp   func() bool
 	VolumeDown func() bool
-	// VolumeLevel reports the current master level and VolumeRestore restores
-	// a level captured immediately before a volume step. The panel uses them
-	// to undo the leading edge of a full-panel swipe: the pair is recognized
-	// only after both bare edges have already acted, so the step that played
-	// must be reverted instead of prevented. VolumeRestore goes through the
-	// same canonical master-volume path as the step. A nil handler, or a step
-	// that did not apply (a bound), leaves the gesture dispatched without a
-	// revert.
-	VolumeLevel   func() float64
-	VolumeRestore func(level float64)
-	MicToggle     func()
-	MicSwitch     func(state int)
-	Activation    func(origin string)
-	Release       func()
-	HoldToTalk    func() bool
+	MicToggle  func()
+	MicSwitch  func(state int)
+	Activation func(origin string)
+	Release    func()
+	HoldToTalk func() bool
 	// DismissAlert silences a sounding framework alert (a clock timer or
 	// alarm) and reports whether one was showing. A true result consumes the
 	// physical control that asked for it, so the same press cannot also summon
@@ -1034,7 +1024,10 @@ func (m *Manager) subscribe(captureID string, contacts bool) (*Subscription, err
 	if contacts {
 		initial = &backend.RawReport{}
 		if m.fatOwner == captureID && m.fatMode == mode {
-			for id := range m.fatDown {
+			for id, fc := range m.fatDown {
+				if fc.pendingLift {
+					continue
+				}
 				initial.Contacts = append(initial.Contacts, backend.Contact{ID: id, Touching: true})
 			}
 		}

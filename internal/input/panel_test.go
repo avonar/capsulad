@@ -125,8 +125,8 @@ func TestVolumeStepResolvesOnPressWithoutDeferral(t *testing.T) {
 	}
 }
 
-// Two bare volume taps 1.2 s apart are two steps and no gesture; opposite
-// edges farther apart than the full-panel window are two deliberate steps too.
+// Two bare volume taps 1.2 s apart are two steps and no gesture; an opposite
+// pair is two deliberate steps as well, whatever its press gap.
 func TestBareVolumeTapsStaySteps(t *testing.T) {
 	var mode atomic.Int32
 	m, c := newPanelModeManager(t, &mode, "")
@@ -144,8 +144,7 @@ func TestBareVolumeTapsStaySteps(t *testing.T) {
 		t.Fatalf("two taps became a skip: next=%d prev=%d", c.mediaNext.Load(), c.mediaPrevious.Load())
 	}
 
-	// Opposite edges farther apart than the full-panel window are two
-	// deliberate steps, never a skip.
+	// Opposite edges are two deliberate steps, never a skip.
 	panelKeyAt(m, "volume_down", true, base+2_000*ms)
 	panelKeyAt(m, "volume_down", false, base+2_070*ms)
 	panelKeyAt(m, "volume_up", true, base+2_450*ms)
@@ -544,7 +543,6 @@ func TestFullCaptureMapsPanelDirections(t *testing.T) {
 		})
 	}
 }
-
 
 func TestPartialStandalonePanelKeysReplay(t *testing.T) {
 	for _, key := range []string{"center", "play_pause"} {
@@ -1049,25 +1047,26 @@ func TestCentreDecisionLoggedAtInfo(t *testing.T) {
 			want: []string{"panel gesture rejected", "decision=keys", "tier=overlap", "reason=contact gap", "overlap"},
 		},
 		{
-			name: "opposite volume edges within 400 ms form a swipe",
+			name: "opposite volume pair inside the bound stays key steps",
 			events: []panelKeyEvent{
 				{"volume_down", true, 1_000_000_000},
 				{"volume_down", false, 1_000_000_000 + 60*ms},
-				{"volume_up", true, 1_000_000_000 + 380*ms},
-				{"volume_up", false, 1_000_000_000 + 440*ms},
+				{"volume_up", true, 1_000_000_000 + 120*ms},
+				{"volume_up", false, 1_000_000_000 + 180*ms},
 			},
-			want: []string{"panel gesture swipe_right resolved", "tier=full"},
+			want:   []string{"panel opposite volume pair stayed key steps", "press_gap=120ms"},
+			reject: []string{"panel gesture swipe_right resolved", "panel gesture swipe_left resolved", "tier=full"},
 		},
 		{
-			name: "opposite volume edges beyond 400 ms are still not a gesture",
+			name: "opposite volume edges beyond the bound are still not a gesture",
 			events: []panelKeyEvent{
 				{"volume_down", true, 1_000_000_000},
 				{"volume_down", false, 1_000_000_000 + 60*ms},
 				{"volume_up", true, 1_000_000_000 + 500*ms},
 				{"volume_up", false, 1_000_000_000 + 560*ms},
 			},
-			want: []string{},
-			reject: []string{"panel gesture swipe_right resolved", "panel gesture swipe_left resolved"},
+			want:   []string{},
+			reject: []string{"panel gesture swipe_right resolved", "panel gesture swipe_left resolved", "tier=full"},
 		},
 		{
 			name: "chain accepted",

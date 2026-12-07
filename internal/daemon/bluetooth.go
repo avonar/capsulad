@@ -181,9 +181,8 @@ const (
 	// slider and is adopted at once, even while a write is in flight.
 	bluetoothVolumeEchoSlack = 1
 	// bluetoothVolumeMirrorSettle coalesces the intermediate levels of one
-	// gesture: a key repeat, a slider drag or a full-panel swipe (whose revert
-	// lands ~100 ms after the leading step) replaces the pending level inside this
-	// window, so the peer sees one write per settled level. It is a fixed delay
+	// gesture: a key repeat or a slider drag replaces the pending level inside
+	// this window, so the peer sees one write per settled level. It is a fixed delay
 	// from the first pending change, not a debounce a continuous gesture can
 	// extend, and it runs on the mirror goroutine, never on the key path.
 	bluetoothVolumeMirrorSettle = 450 * time.Millisecond

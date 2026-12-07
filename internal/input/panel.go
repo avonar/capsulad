@@ -27,7 +27,9 @@ import (
 //
 // Two consequences drive this resolver:
 // A bare volume edge is indistinguishable from a deliberate volume tap, so it
-// resolves immediately. Opposite volume edges may still form an inferred swipe.
+// resolves immediately. An opposite volume pair is likewise two deliberate taps:
+// their order, overlap and press gap cannot distinguish a fast correction from
+// a whole-pad crossing, so only centre evidence forms a swipe.
 //
 // The centre key is the usual gesture evidence. A swipe is recognized when
 // the centre appears in the contact sequence: a volume edge pressed while the
@@ -60,16 +62,6 @@ const (
 	// gesture is suppressed — so the window is generous enough for a two-finger
 	// roll: 700 ms, the same budget as a hold.
 	panelCentreGateWindow = 700 * time.Millisecond
-	// panelFullSwipeWindow bounds the full-panel crossing: two opposite volume
-	// edges with no centre between them, pressed this close together, are one
-	// finger crossing the whole pad. Deliberate opposite taps on the unit are
-	// ~1.2 s apart and a measured hand crossing is 90–180 ms, so 400 ms covers
-	// a slow real crossing while staying far from a deliberate pair. Both edges
-	// keep acting on their own press; the step of the leading edge is reverted
-	// when the second edge resolves the gesture, so nothing waits for a
-	// possible opposite edge and a lone tap keeps zero added latency. A slower
-	// opposite pair stays two deliberate steps.
-	panelFullSwipeWindow = 400 * time.Millisecond
 	// panelContactLimit bounds the contact shadow. The longest form is the
 	// opposite -> centre -> direction chain; a longer run is abandoned.
 	panelContactLimit = 5
@@ -134,13 +126,6 @@ type panelContact struct {
 	// overlapsPrevious records that this contact began while an earlier contact
 	// in the same sequence was still down.
 	overlapsPrevious bool
-	// priorVolume is the master level immediately before this contact's volume
-	// step; volumeKnown and stepApplied bound when it may be restored. Only a
-	// full-panel swipe reads them, to undo the leading edge's step. The fixed
-	// fields keep the event path allocation-free.
-	priorVolume float64
-	volumeKnown bool
-	stepApplied bool
 }
 
 // panelSequence is the bounded shadow of recent contacts and partial-capture
@@ -232,8 +217,6 @@ func (m *Manager) schedulePanelPendingLocked() {
 		if last.released {
 			deadline = last.releaseNS + uint64(panelReleasedCentreWindow(s.mode))
 		}
-	} else if last.key == "volume_up" || last.key == "volume_down" {
-		deadline = last.pressNS + uint64(panelFullSwipeWindow)
 	}
 	if s.pendingTimer != nil {
 		s.pendingTimer.Stop()
@@ -276,7 +259,8 @@ func (s *panelSequence) retainHeldCentre() {
 }
 
 // panelOppositeVolumePair reports whether key is the opposite volume edge to
-// prev. It is the only bare pair that can complete a full-panel crossing.
+// prev. The pair is never gesture evidence on its own: it stays two deliberate
+// key steps in either order, at any press gap and with or without overlap.
 func panelOppositeVolumePair(prev, key string) bool {
 	return (prev == "volume_down" && key == "volume_up") ||
 		(prev == "volume_up" && key == "volume_down")
@@ -304,12 +288,6 @@ func panelPendingAllows(seq *panelSequence, key string, ts uint64) bool {
 		}
 		gap := panelGapFrom(last.releaseNS, ts)
 		return gap >= 0 && gap <= panelReleasedCentreWindow(seq.mode)
-	}
-	if panelOppositeVolumePair(last.key, key) {
-		// A full-panel crossing is measured press-to-press with its own,
-		// wider window; every other bare contact keeps the inter-contact bound.
-		gap := panelGapFrom(last.pressNS, ts)
-		return gap >= 0 && gap <= panelFullSwipeWindow
 	}
 	return panelWithin(last.pressNS, ts)
 }
@@ -448,6 +426,10 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 	}
 	volumeEdge := key == "volume_up" || key == "volume_down"
 	oppositePair := volumeEdge && seq.n > 0 && panelOppositeVolumePair(seq.contacts[seq.n-1].key, key)
+	oppositeGap := time.Duration(-1)
+	if oppositePair {
+		oppositeGap = panelGapFrom(seq.contacts[seq.n-1].pressNS, ts)
+	}
 	heldCentre := centrePending && !seq.contacts[seq.n-1].released
 	heldCentreEdge := heldCentre && volumeEdge && centreGap >= 0 && centreGap <= panelGestureTotal
 	reason := ""
@@ -470,13 +452,6 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 			m.logs.Infof("input", "", "panel centre -> %s p+%s decision=keys tier=centre reason=%s press_gap=%s window=%dms from %s",
 				key, panelGapMS(panelGapFrom(seq.contacts[0].pressNS, ts)), reason, panelGapMS(centreGap),
 				panelReleasedCentreWindow(seq.mode)/time.Millisecond, panelContactTrace(seq))
-		} else if oppositePair {
-			// The leading step is already applied and stays applied: a pair
-			// outside the crossing window is two deliberate steps, and no
-			// gesture is produced from it.
-			m.logs.Infof("input", "", "panel full-panel crossing rejected tier=keys decision=keys reason=%s press_gap=%s window=%dms; both edges stay volume steps: %s",
-				reason, panelGapMS(panelGapFrom(seq.contacts[seq.n-1].pressNS, ts)),
-				panelFullSwipeWindow/time.Millisecond, panelContactTrace(seq))
 		} else {
 			m.logs.Infof("input", "", "panel gesture rejected tier=%s decision=keys reason=%s press_gap=%s window=%dms: %s",
 				panelTier(seq), reason, panelGapMS(panelGapFrom(seq.contacts[seq.n-1].pressNS, ts)),
@@ -493,32 +468,12 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 
 	gestureID := ""
 	gestureMode, gestureCapture := mode, captureID
-	fullPanel := false
-	var restoreLevel float64
-	restore := false
 	if reason == "" {
 		gestureID, _ = panelMatch(seq)
-		// A full-panel swipe is recognized only after its leading edge already
-		// stepped: capture that step's undo information before the sequence is
-		// reset. One revert per gesture, and only when the step applied.
-		if gestureID != "" {
-			if _, ok := panelFullSwipe(seq); ok {
-				fullPanel = true
-				if leading := &seq.contacts[seq.n-2]; leading.volumeKnown && leading.stepApplied && m.h.VolumeRestore != nil {
-					restoreLevel = leading.priorVolume
-					restore = true
-				}
-			}
-		}
 	}
 	if gestureID != "" {
 		tier := panelTier(seq)
 		gap := centreGap
-		if fullPanel {
-			// A full-panel match has no centre: its evidence is the
-			// press-to-press distance of the two volume edges.
-			gap = panelGapFrom(seq.contacts[seq.n-2].pressNS, ts)
-		}
 		window := panelGestureWindow(tier)
 		if tier == "centre" && !heldCentre {
 			window = int64(panelReleasedCentreWindow(mode) / time.Millisecond)
@@ -578,46 +533,17 @@ func (m *Manager) panelPress(key string, ts uint64, captureID, appID string, mod
 	m.panelMu.Unlock()
 	m.deliverPendingPanelBatch(replay)
 	if gestureID != "" {
-		if restore {
-			m.h.VolumeRestore(restoreLevel)
-			m.logs.Infof("input", "", "panel full-panel swipe reverted the leading volume step")
-		}
 		m.dispatchPanelGesture(gestureID, gestureMode, gestureCapture)
 	} else if mode == routing.TouchPartial && appOwnedPanelKey(key) {
 		// The app edge remains pending until the candidate resolves.
 	} else {
-		volumeKey := key == "volume_up" || key == "volume_down"
-		var priorVolume float64
-		known := false
-		if volumeKey && m.h.VolumeLevel != nil {
-			// Read before the step: this is the level a later full-panel swipe
-			// restores if this edge turns out to lead one.
-			priorVolume = m.h.VolumeLevel()
-			known = true
+		if oppositePair && reason == "" {
+			// The pair stayed two key steps. Log it at Info so the field can
+			// confirm that a fast correction no longer becomes a media skip.
+			m.logs.Infof("input", "", "panel opposite volume pair stayed key steps press_gap=%s; both edges act on their own press",
+				panelGapMS(oppositeGap))
 		}
-		applied := m.applySystemPanelKey(key, true, ts, captureID, appID, mode)
-		if volumeKey {
-			m.recordVolumeStep(key, ts, priorVolume, known, applied)
-		}
-	}
-}
-
-// recordVolumeStep attaches a volume contact's undo information to the shadow.
-// The step has already run, so only the newest matching contact can be the one
-// that stepped; a gesture or reset in between leaves nothing to record.
-func (m *Manager) recordVolumeStep(key string, pressNS uint64, level float64, known, applied bool) {
-	if !known && !applied {
-		return
-	}
-	m.panelMu.Lock()
-	defer m.panelMu.Unlock()
-	for i := m.panelSeq.n - 1; i >= 0; i-- {
-		if c := &m.panelSeq.contacts[i]; c.key == key && c.pressNS == pressNS {
-			c.priorVolume = level
-			c.volumeKnown = known
-			c.stepApplied = applied
-			return
-		}
+		m.applySystemPanelKey(key, true, ts, captureID, appID, mode)
 	}
 }
 
@@ -705,8 +631,8 @@ func panelGapFrom(prev, ts uint64) time.Duration {
 // is the three-contact centre chain, then the two-contact centre gate. The held
 // gate requires the edge to overlap the centre and stays bounded by the total
 // budget; only the released gate uses panelInterContact. A sequence without the
-// centre key is never a gesture: the hardware adds no other evidence, so bare
-// edges are their own keys.
+// centre key is never a gesture: two bare volume edges in either order, however
+// close or overlapping, are two deliberate taps, so bare edges are their own keys.
 // panelCentreGate reports the swipe a centre contact gates. Held centre: the
 // edge began while the centre was still down, so the overlap is the evidence
 // and only the sequence budget bounds it. Released centre: the edge must follow
@@ -738,40 +664,10 @@ func panelCentreGate(centre, edge *panelContact) (string, bool) {
 	return id, true
 }
 
-// panelFullSwipe reports the full-panel crossing completed by the newest two
-// contacts: opposite volume edges with no centre between them, pressed inside
-// panelFullSwipeWindow. The pad reports one key at a time, so a finger crossing
-// the whole panel is exactly this pair. It is consulted after the centre forms,
-// so a documented chain or centre gate always wins.
-func panelFullSwipe(seq *panelSequence) (string, bool) {
-	n := seq.n
-	if n < 2 {
-		return "", false
-	}
-	first, second := &seq.contacts[n-2], &seq.contacts[n-1]
-	if second.pressNS < first.pressNS || second.pressNS-first.pressNS > uint64(panelFullSwipeWindow) {
-		return "", false
-	}
-	if !panelOppositeVolumePair(first.key, second.key) {
-		return "", false
-	}
-	if n >= 3 && seq.contacts[n-3].key == first.key {
-		// Two same-direction taps immediately before the opposite edge are a
-		// deliberate volume sequence, not one hand crossing: the repeat says
-		// the finger was stepping, and the opposite edge is its own step.
-		return "", false
-	}
-	if second.key == "volume_up" {
-		return "swipe_right", true // west -> east
-	}
-	return "swipe_left", true // east -> west
-}
-
 // panelMatch reports the gesture a contact sequence completes: the three-contact
-// chain, then the two-contact centre gate, then a full-panel crossing. A
-// sequence with neither the centre key nor an opposite volume pair is never a
-// gesture: the hardware adds no other evidence, so bare edges are their own
-// keys.
+// chain, then the two-contact centre gate. A sequence without the centre key is
+// never a gesture: the hardware adds no other evidence, so bare edges — including
+// an opposite volume pair — are their own keys.
 func panelMatch(seq *panelSequence) (string, bool) {
 	n := seq.n
 	if n >= 3 {
@@ -788,9 +684,6 @@ func panelMatch(seq *panelSequence) (string, bool) {
 		if id, ok := panelCentreGate(&seq.contacts[n-2], &seq.contacts[n-1]); ok {
 			return id, true
 		}
-	}
-	if id, ok := panelFullSwipe(seq); ok {
-		return id, true
 	}
 	return "", false
 }
@@ -843,10 +736,9 @@ func closedCircle(seq *panelSequence) (string, bool) {
 }
 
 // panelTier names the evidence that governed the current sequence, without
-// allocating in the event path. Only these five names are used: chain (opposite
-// -> centre -> direction), centre (the centre gate), full (the full-panel
-// crossing), overlap (contacts inside one touch) and keys (individual key
-// effects).
+// allocating in the event path. Only these four names are used: chain (opposite
+// -> centre -> direction), centre (the centre gate), overlap (contacts inside
+// one touch without centre evidence) and keys (individual key effects).
 func panelTier(seq *panelSequence) string {
 	n := seq.n
 	if n >= 3 {
@@ -863,9 +755,6 @@ func panelTier(seq *panelSequence) string {
 		if _, ok := panelCentreGate(&seq.contacts[n-2], &seq.contacts[n-1]); ok {
 			return "centre"
 		}
-		if _, ok := panelFullSwipe(seq); ok {
-			return "full"
-		}
 	}
 	if n >= 2 && seq.contacts[n-1].overlapsPrevious {
 		return "overlap"
@@ -875,13 +764,10 @@ func panelTier(seq *panelSequence) string {
 
 // panelGestureWindow renders the bound that applied to a matched gesture, so a
 // field log cannot be misread: the centre gate is far more generous than the
-// volume window, and a full-panel crossing has its own 400 ms press window.
+// inter-contact bound used by the chain.
 func panelGestureWindow(tier string) int64 {
-	switch tier {
-	case "centre":
+	if tier == "centre" {
 		return panelCentreGateWindow.Milliseconds()
-	case "full":
-		return panelFullSwipeWindow.Milliseconds()
 	}
 	return panelInterContact.Milliseconds()
 }
@@ -1152,4 +1038,3 @@ func (m *Manager) cancelPanelForRouting(captureID string, mode routing.TouchMode
 	m.panelMu.Unlock()
 	m.deliverPendingPanelBatch(b)
 }
-

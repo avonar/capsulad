@@ -568,16 +568,15 @@ func (d *Daemon) showVolumeOSD(pct int) {
 	}
 	// Ownership is a generation, not the timer pointer: the callback must never
 	// read the variable the caller is still assigning to (a data race the race
-	// detector caught through the full-panel swipe revert), and a stale callback
-	// must not blank a newer percentage.
+	// detector caught), and a stale callback must not blank a newer percentage.
 	d.osdGen++
 	gen := d.osdGen
 	d.osdTimer = time.AfterFunc(volumeOSDTimeout, func() { d.expireVolumeOSD(gen) })
 }
 
-// hideVolumeOSD closes a volume overlay without showing a level. It is used when
-// the step that opened it was taken back, so the display returns to its selected
-// baseline instead of flashing a number the user never chose.
+// hideVolumeOSD closes a volume overlay without showing a level, releasing its
+// system capture and presentation so the display returns to its selected
+// baseline.
 func (d *Daemon) hideVolumeOSD() {
 	d.osdMu.Lock()
 	defer d.osdMu.Unlock()

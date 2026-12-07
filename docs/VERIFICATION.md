@@ -102,11 +102,39 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   `swipe_right` (`tier=centre`, `press_gap=79ms`, `window=700ms`) and sent
   `BLUETOOTH_MEDIA_NEXT`; a 114 ms centre→`volume_down` pair sent `BLUETOOTH_MEDIA_PREVIOUS`.
   Both volume releases were consumed by the gestures. Plain volume taps resolved as `tier=keys`
-  on the press edge with no deferral, and opposite volume edges 1.5–3.3 s apart stayed steps.
+  on the press edge with no deferral. A later Rockchip bundle (2026-12-07) showed deliberate
+  volume corrections at 20–367 ms being resolved as full-panel swipes while genuine left
+  crossings used the same tier, so the bare opposite-volume pair is no longer gesture evidence:
+  it always stays two steps.
+  After redeployment all six correction trials stayed volume-only. The four two-tap trials
+  had raw press gaps of 196–326 ms; the faster centre-to-volume trial still skipped forward
+  (`tier=centre`, 137 ms). This verifies those uncaptured cases on the tested unit.
 - The pad reports one key at a time, so a centre and an edge never overlap; the released-centre
   window is the usable form. A physical swipe reported as a single key pair is indistinguishable
-  from a tap. Recognition of a full-panel crossing, full-capture circles and the 700 ms hold
-  summon remains open; these earlier uncaptured observations do not verify partial-capture buffering.
+  from a tap, and a bare opposite-volume pair stays two key steps. Recognition of full-capture
+  circles and the 700 ms hold summon remains open; these earlier uncaptured observations do not
+  verify partial-capture buffering.
+- Fat hold timing and release are host-verified. A continuously held contact of 700 ms delivers
+  `hold` start at the threshold and `hold` end on its lift in partial capture; with no capture it
+  requests assistant activation during the hold, ends a hold-to-talk turn on the matching lift,
+  and leaves a hold-to-summon turn open. Movement or circular motion cancels it, a discarded
+  contact's timer cannot activate a later contact, and activation rejected while muted is not
+  retried on unmute. Contact continuity is host-verified against the raw traces: a lift followed
+  by a re-acquisition within 40 ms and 0.13 panel units, or a tracking-ID relabel that opens a
+  slot just before the old one lifts, is one recovered contact; any hold is cancelled so
+  fragments cannot add up to 700 ms. A short-gap rejoin resolves at most one tap; a relabel never
+  resolves a bare tap because the identity change is the signature of a truncated hold. Both may
+  still resolve an exclusive swipe or circle. Gaps beyond that window stay separate and never
+  fabricate a hold. On the 2026-12-07 F10-1/F10-2
+  raw evidence the one-second physical hold arrived as several short contacts (107/17/18/10 ms
+  and 78/9/9 ms) separated by 58–616 ms gaps; those gaps are missing evidence, so no hold is
+  fabricated and the device hold gate remains open. The retest bundle showed the hold relabelled
+  from slot 0 to slot 1 3.6 ms before the first lift, with every contact gone by 174/187 ms and no
+  `SYN_DROPPED`; the controller stopped reporting while the finger was still down, which is
+  upstream loss the framework cannot recover and must not turn into a media toggle. Circle
+  fragments with 4.8–26.5 ms lift gaps and at most 0.113 units of jump stitch into one circle and
+  no longer emit stray swipes in host replay. See the [Fat field retests](hardware/fat-capsula-input.md#field-retests)
+  for the remaining device limits.
 
 ### Microphone gate and privacy indication
 
@@ -264,9 +292,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
   assertion with one profile request per connection, the two-minute request window, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
-  stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
-  full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
-  echo-suppressed display mirror.
+  stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated gesture and
+  opposite-pair key steps, the framework Bluetooth provider with and without a playing source, and
+  the echo-suppressed display mirror.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
@@ -447,12 +475,12 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
    vendor firmware.
 2. **Panel resolver on the unit.** With physical presses, confirm a bare volume tap steps exactly
    once with no added latency; the centre gate both held and released-then-edge; the
-   opposite→centre→direction chain after its leading edge has acted; the ≤ 400 ms full-panel
-   crossing resolving once with its completing edge suppressed and leading step reverted; a slow
-   opposite pair staying two steps; a lone end-stop key staying a step; the 700 ms hold summon;
-   full-capture-only circles; and that an unfinished sequence produces no further effect. Windows
-   must follow the kernel timestamp even when the read loop is delayed. The centre→edge form is
-   device-confirmed; the rest is not.
+   opposite→centre→direction chain after its leading edge has acted; an opposite volume pair at
+   fast, medium and slow correction speeds staying two steps with no media action; a lone end-stop
+   key staying a step; the 700 ms hold summon; full-capture-only circles; and that an unfinished
+   sequence produces no further effect. Windows must follow kernel timestamps even when the
+   read loop is delayed. Fast opposite pairs and centre→edge are device-confirmed in the
+   tested uncaptured sequences; the full matrix remains open.
 3. **Watchdog behavior on the unit.** `kill -STOP` the daemon and confirm the board resets about
    19–21 s later with `dw_wdt: keepalive missed, machine will reset`; with a throwaway build that
    wedges the output loop, confirm the health gate causes a reset after `no core progress for 10s`;

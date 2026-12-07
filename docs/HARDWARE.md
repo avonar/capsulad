@@ -224,13 +224,13 @@ acts on its own edge with no delay. The gesture contract treats the pad as an in
 a Mini without coordinates, a crossing that reports only two opposite volume edges is ambiguous (a
 single step or a whole-pad swipe). The framework recognizes a two-contact swipe only with
 distinguishable evidence: a `center` contact released and followed by the opposite-direction edge
-inside the centre gate window (the usable one-key-at-a-time form); the documented
-`opposite -> center -> direction` chain; or a full-panel `volume_down` then `volume_up` close in time
-(or reverse) with no `center` between them. A bare volume edge with no qualifying second contact is
-a volume action; a leading volume edge that later resolves as a full-panel crossing is reverted to
-its pre-step level. This is a **software recognition gap, not a firmware defect to paper over with
-heuristics**. No hardware-claim is made here beyond the observed/reporting contract: device
-confirmation is still required for physical feel and on-device recognition behavior.
+inside the centre gate window (the usable one-key-at-a-time form), or the documented
+`opposite -> center -> direction` chain. A bare opposite-volume pair is not distinguishable
+evidence: whatever its order, overlap or press gap, it stays two deliberate volume steps, and a
+bare volume edge with no qualifying second contact is a volume action. This is a **software
+recognition gap, not a firmware defect to paper over with heuristics**. No hardware-claim is made
+here beyond the observed/reporting contract: device confirmation is still required for physical feel
+and on-device recognition behavior.
 
 Touch capture modes are explicit. Mini **partial gestures** (`TOUCH_PARTIAL_GESTURES`) retains
 framework volume and microphone handling; a winning swipe suppresses buffered app-owned
@@ -387,8 +387,8 @@ transport read on resync) becomes the framework master through the canonical mas
 persists it and applies the local gain, so moving the phone's slider moves the speaker. A change made
 on the speaker (dial, keys, Web UI, an app) is written back to the source's register so the source's
 own level display can follow it; the write is a display mirror, applied asynchronously and never on
-the key or render path, coalesced over about 100 ms so the leading step of a full-panel swipe and its
-revert produce one write. The native sink's only gain stage is the framework mixer's canonical 60 dB
+the key or render path, coalesced over about 100 ms so the intermediate levels of one gesture produce
+one write. The native sink's only gain stage is the framework mixer's canonical 60 dB
 logarithmic master taper, with no per-stream trim and no compensation for the source's share.
 BlueZ accepts the mirror write without refusal; whether a peer applies or displays it is the peer's
 decision. A peer that reports the written value back without attenuating the A2DP stream is not
@@ -808,7 +808,7 @@ and audio remain device gates.
 ## Unverified hardware facts
 
 Channel maps and key codes are measured, but emitted ring gamma (2.2) has no photometer result, the
-full-panel and circle gesture matrix has not been exercised with physical presses, and no Amlogic
+key-edge gesture and circle matrix has not been exercised with physical presses, and no Amlogic
 A113X unit has been probed. Those subsystems report `PARTIAL`/`UNVERIFIED` rather than inventing a
 result. The current gate list, with the evidence needed to close each one, is in
 [VERIFICATION.md](VERIFICATION.md#open-gates).
