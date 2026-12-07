@@ -262,6 +262,18 @@ func TestA2DPSBCPayloadFrames(t *testing.T) {
 	}
 }
 
+func TestA2DPMediaPayloadKeepsHeaderAndSequence(t *testing.T) {
+	payload := []byte{0xc3, 0x9c, 0xbd} // F|S, three fragments remaining
+	packet := append([]byte{0x80, 0x60, 0xff, 0xfe, 0, 0, 0, 0, 0, 0, 0, 1}, payload...)
+	seq, got, ok := A2DPMediaPayload(packet)
+	if !ok || seq != 0xfffe || !bytes.Equal(got, payload) {
+		t.Fatalf("A2DPMediaPayload = %d, %x, %t", seq, got, ok)
+	}
+	if _, _, ok := A2DPMediaPayload(packet[:13]); ok {
+		t.Fatal("a payload of only the header octet was accepted")
+	}
+}
+
 func TestFindA2DPTransportRejectsIdleStoredPath(t *testing.T) {
 	stored := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
 	active := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd1")

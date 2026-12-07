@@ -282,7 +282,7 @@ under the operator's environment.
 | `/data/capsulad/lib` | Native runtime (`libcapsulad`, `capsulad-native.json`, script hosts). |
 | `/data/capsulad/run/hal.sock` | Framework Unix socket (host path). |
 | `/run/capsulad/hal.sock` | The same socket inside an app's mount namespace. |
-| `/data/capsulad/capsulad.log` | Active daemon log, capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total. |
+| `/data/capsulad/capsulad.log` | Daemon `ERROR` records, each preceded by up to 20 records logged just before it (that app's and the framework's for an app error; everything for a framework error), bounded at 4 KiB per error and about 4 KiB of context per minute; capped at 500 KiB; older logs rotate to `/tmp/capsulad-logs` up to 2 MiB total. The full log, including app output, is in memory: `capsulad-cli logs`. |
 
 ## Simulator
 

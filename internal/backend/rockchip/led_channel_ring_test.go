@@ -1,10 +1,13 @@
 package rockchip
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"capsulad/internal/backend"
 	"capsulad/internal/backend/profile"
@@ -24,6 +27,20 @@ func makeChannelLEDs(t *testing.T, root string, count int) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// readChannel reads a fake brightness attribute the way the LED core parses
+// one: the value up to the first newline. A real sysfs attribute stores each
+// pwrite at offset 0 as a whole new value; a regular file keeps the old tail
+// past a shorter value, which this ignores just as kstrtoul would never see it.
+func readChannel(t *testing.T, root string, channel int) string {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(root, "sys/class/leds", "led"+strconv.Itoa(channel), "brightness"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _, _ := strings.Cut(string(got), "\n")
+	return value
 }
 
 func TestFatChannelRingMappingAndIsolation(t *testing.T) {
@@ -47,17 +64,14 @@ func TestFatChannelRingMappingAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for channel := 1; channel <= 39; channel++ {
-		got, err := os.ReadFile(filepath.Join(root, "sys/class/leds", "led"+strconv.Itoa(channel), "brightness"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		got := readChannel(t, root, channel)
 		want := "77"
 		if channel <= 36 {
 			index := channel - 1
 			pixel := pixels[(index/3+9)%12]
 			want = strconv.Itoa(int([3]uint8{pixel.G, pixel.R, pixel.B}[index%3]))
 		}
-		if string(got) != want {
+		if got != want {
 			t.Errorf("channel %d = %q, want %q", channel, got, want)
 		}
 	}
@@ -65,10 +79,130 @@ func TestFatChannelRingMappingAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for channel := 1; channel <= 36; channel++ {
-		got, err := os.ReadFile(filepath.Join(root, "sys/class/leds", "led"+strconv.Itoa(channel), "brightness"))
-		if err != nil || string(got) != "0" {
-			t.Fatalf("blank channel %d = %q, %v", channel, got, err)
+		if got := readChannel(t, root, channel); got != "0" {
+			t.Fatalf("blank channel %d = %q", channel, got)
 		}
+	}
+}
+
+// failingChannel wraps a real attribute and fails writes on demand.
+type failingChannel struct {
+	channelFile
+	fail   *bool
+	writes *int
+}
+
+func (f failingChannel) WriteAt(p []byte, off int64) (int, error) {
+	if *f.fail {
+		return 0, errors.New("injected write error")
+	}
+	*f.writes++
+	return f.channelFile.WriteAt(p, off)
+}
+
+// An animated frame rewrites only the channels whose value changed. A value
+// changed behind the daemon's back is restored by the periodic resync, and a
+// write error drops the cache so the next frame rewrites every channel.
+func TestChannelRingWritesOnlyChangedChannelsAndRecovers(t *testing.T) {
+	root := t.TempDir()
+	makeChannelLEDs(t, root, 36)
+	cfg := ConfigFor(profile.RK3308FatStock)
+	cfg.RootPrefix = root
+	r, err := openChannelRing(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	clock := time.Unix(1000, 0)
+	r.now = func() time.Time { return clock }
+	fail, writes, opens := false, 0, 0
+	r.open = func(path string) (channelFile, error) {
+		opens++
+		f, err := openChannelFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return failingChannel{channelFile: f, fail: &fail, writes: &writes}, nil
+	}
+	frame := func(lit int) backend.RingFrame {
+		pixels := make([]backend.RGB, 12)
+		pixels[lit] = backend.RGB{R: 200, G: 100, B: 50}
+		return backend.RingFrame{Pixels: pixels, Brightness: 1}
+	}
+	write := func(f backend.RingFrame) bool {
+		t.Helper()
+		visible, err := r.WriteRingVisible(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return visible
+	}
+	// The first frame writes every channel once.
+	if !write(frame(0)) || writes != 36 || opens != 36 {
+		t.Fatalf("first frame: writes=%d opens=%d", writes, opens)
+	}
+	// Moving the lit pixel changes six channels; the rest are skipped, and the
+	// descriptors are reused.
+	writes = 0
+	clock = clock.Add(100 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(root, "sys/class/leds/led1/brightness"), []byte("99\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !write(frame(1)) || writes != 6 || opens != 36 {
+		t.Fatalf("moved pixel: writes=%d opens=%d", writes, opens)
+	}
+	// Channel 1 (pixel 9, unchanged) was skipped, so the stray value persists…
+	if got := readChannel(t, root, 1); got != "99" {
+		t.Fatalf("unchanged channel was rewritten: %q", got)
+	}
+	// …while the moved pixel's channels hold the new frame: pixel 1 lights
+	// channels 13–15 (G/R/B) and pixel 0 (channels 10–12) went dark.
+	for channel, want := range map[int]string{10: "0", 11: "0", 12: "0", 13: "100", 14: "200", 15: "50"} {
+		if got := readChannel(t, root, channel); got != want {
+			t.Fatalf("channel %d = %q, want %q", channel, got, want)
+		}
+	}
+	// An identical frame writes nothing but still reports the whole frame.
+	writes = 0
+	if !write(frame(1)) || writes != 0 {
+		t.Fatalf("identical frame: writes=%d", writes)
+	}
+	// The resync bound rewrites every channel, restoring channel 1.
+	clock = clock.Add(channelRingResync)
+	if !write(frame(1)) || writes != 36 {
+		t.Fatalf("resync: writes=%d", writes)
+	}
+	if got := readChannel(t, root, 1); got != "0" {
+		t.Fatalf("resync left channel 1 = %q", got)
+	}
+	// A write error fails the frame and reports nothing visible…
+	fail = true
+	if visible, err := r.WriteRingVisible(frame(2)); err == nil || visible {
+		t.Fatalf("failed write = %v, %v", visible, err)
+	}
+	// …closes the failing descriptor and drops the cache, so recovery reopens
+	// it and rewrites every channel even though most values look unchanged.
+	fail, writes = false, 0
+	if err := os.WriteFile(filepath.Join(root, "sys/class/leds/led1/brightness"), []byte("98\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !write(frame(2)) || writes != 36 || opens != 37 {
+		t.Fatalf("recovery: writes=%d opens=%d", writes, opens)
+	}
+	if got := readChannel(t, root, 1); got != "0" {
+		t.Fatalf("recovery left channel 1 = %q", got)
+	}
+	// Brightness quantization to zero is a whole-frame state, not a skip.
+	if visible, err := r.WriteRingVisible(backend.RingFrame{Pixels: frame(2).Pixels, Brightness: 0.001}); err != nil || visible {
+		t.Fatalf("quantized-dark frame = %v, %v", visible, err)
+	}
+	// Close drops the descriptors and the cache; the next frame reopens.
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writes = 0
+	if !write(frame(2)) || writes != 36 || opens != 73 {
+		t.Fatalf("after close: writes=%d opens=%d", writes, opens)
 	}
 }
 
@@ -135,6 +269,11 @@ func TestChannelRingWaitsForVendorOwnershipAndReportsVisibility(t *testing.T) {
 	frame.Brightness = 1
 	if visible, err := r.WriteRingVisible(frame); err != nil || !visible {
 		t.Fatalf("nonzero write = %v, %v", visible, err)
+	}
+	// A channel that disappears fails the next frame that must write it (or
+	// the next resync); a failed write never reports a visible frame.
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.RemoveAll(filepath.Join(root, "sys/class/leds/led10")); err != nil {
 		t.Fatal(err)

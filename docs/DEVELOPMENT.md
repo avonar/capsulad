@@ -36,8 +36,8 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/sandbox` | Linux namespace/UID launcher and runtime discovery |
 | `internal/artifact`, `internal/manifest`, `internal/registry` | package format, manifest schema, installation |
 | `internal/assets` | shared read-only asset store |
-| `internal/websecurity` | self-signed TLS, Argon2id password, API keys, sessions |
-| `internal/provenance` | Sigstore/GitHub attestation verification |
+| `internal/websecurity` | self-signed TLS, Argon2id password (one 32 MiB derivation at a time, returned to the OS right after), API keys, sessions |
+| `internal/provenance` | Sigstore/GitHub attestation verification (verifier only with `-tags provenance`) |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |
 | `sdk/native` | Rust shared engine behind the C ABI: UDS gRPC, HTTP/TLS, remote gRPC, primitives, header and C example |
@@ -115,6 +115,20 @@ They are not part of the release interface and are not used by CI.
 rebuilds the checked-in Web UI assets. Go targets whose `GOOS` is `darwin` still use
 `-linkmode=external`, and the CLI still builds with `-tags=grpcnotrace`.
 
+The daemon's Sigstore verifier for app provenance is a build option, off by default.
+`make capsulad PROVENANCE=1` (or `PROVENANCE=1 make core …`, which `tools/build-core.sh`
+passes into the container) builds the daemon with `-tags=provenance`; any other value than `0`
+or `1` is rejected. The default build leaves out sigstore-go and its Rekor, TUF, OpenAPI,
+in-toto and logging dependencies (`go list -deps ./cmd/capsulad` lists none of them): a
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64` release-flag daemon (`-trimpath -ldflags '-s -w'`)
+measured 22,872,248 bytes without the verifier and 30,015,672 bytes with it. `capsulad-cli`
+never links the verifier. Without it, `GetBinaryProvenance` reports declared evidence as
+`PROVENANCE_UNVERIFIED` with a detail naming the build (see
+[app_development/security.md](app_development/security.md#provenance-and-trust)), and a daemon
+started with `-trusted-root` logs one warning that the flag is ignored. `make test-go` also runs
+`go test -tags provenance ./internal/provenance/...`, so the verifier stays tested; the module
+keeps the sigstore requirement because `go mod tidy` considers every build tag.
+
 CI is split the same way:
 
 - `.github/workflows/ci.yml` runs on pull requests, `main` and as the release gate.
@@ -173,7 +187,7 @@ readelf --version-info build/lib/libcapsulad.so.1.0.0 | grep -o 'GLIBC_[0-9.]*' 
 ## Web UI
 
 ```sh
-make web        # npm ci && npm run build into internal/webui/dist
+make web        # npm ci && npm run build into internal/webui/dist, then go generate ./internal/webui
 make capsulad   # re-embed the new assets
 ```
 
@@ -192,8 +206,18 @@ the `capsulad` (light) and `capsulad-dark` themes are byte-for-byte the same tok
 outputs; add a class used by a settings document to the config's safelist when the checked-in
 build must keep emitting it.
 
-The checked-in `internal/webui/dist` is embedded with `go:embed`, so an ordinary Go build
-needs no Node toolchain. For frontend work, run Vite against a live simulator daemon; Vite
+The checked-in `internal/webui/dist` is the reviewable bundle; the daemon embeds its
+compressed copy `internal/webui/distgz` (also checked in), so an ordinary Go build needs no Node
+toolchain. `go generate ./internal/webui` (the last step of `make web`) derives `distgz` with
+Go alone: each file gzip-compressed at the best level with an empty header, or copied unchanged
+when gzip saves less than 10% (the icon font). The output is deterministic for a Go release, and
+`TestEmbeddedDistMatchesSource` fails when `distgz` does not decode to exactly `dist`, so a
+rebuilt bundle that was not regenerated is caught by `make test`. The 1,255,369-byte bundle
+embeds as 421,065 bytes. The daemon sends a stored-gzip file as-is with `Content-Encoding: gzip`
+and `Vary: Accept-Encoding` when the request accepts gzip, and decodes it while streaming for a
+client that does not; status, `Content-Type`, `Cache-Control`, the `/index.html` redirect, the
+SPA fallback and the security headers are unchanged. A `Range` request applies to the encoded
+bytes when gzip is accepted and to the decoded bytes otherwise. For frontend work, run Vite against a live simulator daemon; Vite
 serves sources and proxies `/api`, `/healthz` and `/ws` to the daemon's real HTTPS surface.
 Every user-visible string lives in `web/src/locales/en-GB.json` (the source catalogue) and
 `ru-RU.json`; add a locale by importing its catalogue, adding it to the `MESSAGES` map in
@@ -266,10 +290,11 @@ cookies from `localhost`.
 `sh tools/dev-media.sh build/dev-web` installs the stopped `dev.media` fixture for exercising the
 Overview "Now playing" card: it starts READY and stopped, so the card reads "Nothing is playing"
 until playback actually starts (a simulator tap, the app's `Play` action or an operator media
-command), and the row appears and disappears live without a reload. The card is a strict
-projection — only `PLAYBACK_PLAYING` players, and a provider with none is omitted — so an idle or
-paused provider is deliberately absent there while `capsulad-cli media list`, `ListPlayers` and
-the explicit transport controls still report and reach it.
+command), and the row appears, turns paused and disappears live without a reload. The card is a
+projection — playing, buffering and resumable paused players (paused with `MEDIA_PLAY`), and a
+provider with none is omitted — so a stopped or idle provider is deliberately absent there while
+`capsulad-cli media list`, `ListPlayers` and the explicit transport controls still report and
+reach it.
 
 The same listener also serves the daemon's MCP frontend at `https://HOST:8443/mcp`: an
 API-key surface on the same port and process. Use `assistant` for day-to-day voice control,
@@ -719,7 +744,9 @@ app/web checks pass; a reset during the direct daemon write can leave a truncate
 ### The watchdog window
 
 `capsulad` owns `/dev/watchdog` while it runs and feeds it **only while the output loop keeps
-stepping**. Both the keepalive cadence and the gate are derived from the interval the driver
+stepping**. The loop otherwise sleeps while output cannot change, so it always steps at least once
+a second, or every quarter of the stall window when that is shorter, even with static or no
+output. Both the keepalive cadence and the gate are derived from the interval the driver
 actually reports (`WDIOC_GETTIMEOUT`): the cadence is a third of it, capped at 2 s, and the stall
 window is half of it, capped at 10 s, so both stay strictly inside the timer the hardware runs —
 a fixed window would either miss a short timer or reset a long one. A driver that reports nothing
@@ -808,7 +835,7 @@ Operating consequences:
 /data/capsulad/assets/
 /data/capsulad/run/hal.sock
 /data/capsulad/security/
-/data/capsulad/capsulad.log       active daemon log (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
+/data/capsulad/capsulad.log       ERROR records with their preceding context (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
 /etc/init.d/S99capsulad.sh
 /etc/init.d/S99sysmon.sh          pre-listed dispatcher
 ```
@@ -846,7 +873,30 @@ simulator accepts no injected input.
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
 `-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
-`-wakeword-trace`, `-watchdog`.
+`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`,
+`-log-error-context N` (default 20; 0 writes error lines only),
+`-trusted-root FILE` (offline Sigstore root; effective only in a `PROVENANCE=1` build).
+
+The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
+6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or
+`-log-file`), so routine records do not wear the flash, each preceded by up to 20 of the in-memory records logged just before it that are not already in the file (original order, timestamps and severity; at most 4 KiB per error, and a 16 KiB budget refilled at 4 KiB per minute, so at most about 5.6 MiB of context per day under a continuous error storm; when the budget is spent the file says `context omitted: budget exhausted` once and error lines continue alone). An error from an app carries
+framework records and that app's own records only; a framework error carries everything,
+including app output, since an app's activity is often the cause. An error and its context are
+one write, so rotation never separates them, and context gives way to the error when the writer
+queue is short of room. `-log-error-context=0` writes error lines only. When the hardware
+watchdog stops being fed, the daemon asks the writer to `fsync` the file once (asynchronously)
+so the last error and its context survive the reset. `-log-errors-to-disk=false` opens no log
+file or archive at all. File writes happen on one writer goroutine, in record order, outside the
+lock every logger takes; at most 256 records wait for it, and if the flash stalls beyond that the
+writer appends a `logbus` WARN line with the number of records it could not write. An orderly
+shutdown drains the queue (bounded at 5 s). Each app run's `stdout` and `stderr` together are
+limited to a burst of 200 lines and 20 lines/s, with one `supervisor` WARN summary of the
+suppressed lines at most every 10 s, so a print loop cannot cycle the ring in seconds; identical
+consecutive records within 10 s are collapsed into `last message repeated N times: …` (the summary
+keeps the record's severity, so a collapsed run of `ERROR`s leaves the first record and the count
+in the file). Read the full log from the running daemon with
+`capsulad-cli -data-dir DIR logs [-app ID] [-n N] [-timeout D]` (the `DiagnosticsService.WatchLogs`
+stream, which the Web UI log view also uses); it does not survive a daemon restart.
 
 `-single-app <app-id>` is a launch policy for a dedicated speaker deployment: the daemon
 starts that application at boot — even when its manifest does not set `start_on_boot` or

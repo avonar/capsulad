@@ -89,6 +89,15 @@ type Config struct {
 	DeviceModel     string
 	DeviceID        string
 	LogFile         string
+	// LogErrorsToDisk mirrors ERROR records to LogFile (default
+	// <data-dir>/capsulad.log). False opens no log file or archive at all.
+	// Either way every record stays in the in-memory ring that WatchLogs,
+	// `capsulad-cli logs` and the Web UI read.
+	LogErrorsToDisk bool
+	// LogErrorContext is how many unpersisted ring records preceding each
+	// ERROR are written to LogFile before it (budgeted by logbus); 0 writes
+	// error lines only.
+	LogErrorContext int
 	// LogArchiveDir receives rotated daemon logs. Empty means
 	// filepath.Join(os.TempDir(), "capsulad-logs").
 	LogArchiveDir  string
@@ -131,24 +140,42 @@ type Config struct {
 	DiscoveryServices discovery.ServiceManager
 }
 
+// logOptions keeps only errors on flash: routine records live in the ring.
+func logOptions(cfg Config, clock *ids.Clock) logbus.Options {
+	opts := logbus.Options{Clock: clock, MaxEntries: 6000}
+	if !cfg.LogErrorsToDisk {
+		return opts
+	}
+	opts.Path = cfg.LogFile
+	if opts.Path == "" {
+		opts.Path = filepath.Join(cfg.DataDir, "capsulad.log")
+	}
+	opts.ArchiveDir = cfg.LogArchiveDir
+	opts.FileMinLevel = logbus.Error
+	opts.ErrorContext = cfg.LogErrorContext
+	return opts
+}
+
 func DefaultConfig() Config {
 	base := ".capsulad"
 	run := filepath.Join(base, "run")
 	sim := profile.Simulator
 	return Config{
-		Profile:        &sim,
-		Platform:       "simulator",
-		DataDir:        base,
-		RunDir:         run,
-		SocketPath:     filepath.Join(run, "hal.sock"),
-		WebUIAddr:      "127.0.0.1:8443",
-		AppsDir:        filepath.Join(base, "apps"),
-		AssetsDir:      filepath.Join(base, "assets"),
-		SandboxMode:    "auto",
-		SandboxUIDBase: 20000,
-		MemLimitMB:     sim.Memory.HeapLimitMB,
-		Watchdog:       "auto",
-		DeviceModel:    sim.Model.ModelFallback,
+		Profile:         &sim,
+		Platform:        "simulator",
+		DataDir:         base,
+		RunDir:          run,
+		SocketPath:      filepath.Join(run, "hal.sock"),
+		WebUIAddr:       "127.0.0.1:8443",
+		AppsDir:         filepath.Join(base, "apps"),
+		AssetsDir:       filepath.Join(base, "assets"),
+		SandboxMode:     "auto",
+		SandboxUIDBase:  20000,
+		MemLimitMB:      sim.Memory.HeapLimitMB,
+		Watchdog:        "auto",
+		DeviceModel:     sim.Model.ModelFallback,
+		LogErrorsToDisk: true,
+		LogErrorContext: logbus.DefaultErrorContext,
 	}
 }
 
@@ -170,6 +197,10 @@ type Daemon struct {
 	resOrder  []string
 	// ringSubmission is published without holding a lock across hardware I/O.
 	ringSubmission ringSubmissionState
+	// output wakes the physical writer on state changes (output.go).
+	output outputSignal
+	// autoWake wakes the auto-brightness loop on a brightness-mode change.
+	autoWake wakeSignal
 
 	pres     *presentations.Manager
 	builtins *builtinProviders
@@ -230,6 +261,9 @@ type Daemon struct {
 
 	provMu sync.Mutex
 	prov   map[string]provenance.Result
+	// provEpoch advances on every package replacement or removal (under
+	// pkgMu and provMu); see GetBinaryProvenance.
+	provEpoch uint64
 
 	// pkgMu serialises starting an application against replacing or removing
 	// its package. One lock, not one per app: the registry rescan a package
@@ -343,6 +377,7 @@ type Daemon struct {
 	btStream         *a2dpStream
 	btStreamGen      uint64
 	btStreamStart    bool
+	btStreamAgain    *btAcquireRequest
 
 	touchActivation string
 	touchAssistant  string
@@ -455,16 +490,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		cancel()
 		return nil, fmt.Errorf("set %s mode: %w", cfg.AssetsDir, err)
 	}
-	logPath := cfg.LogFile
-	if logPath == "" {
-		logPath = filepath.Join(cfg.DataDir, "capsulad.log")
-	}
-	logs, err := logbus.Open(logbus.Options{
-		Clock:      clock,
-		MaxEntries: 6000,
-		Path:       logPath,
-		ArchiveDir: cfg.LogArchiveDir,
-	})
+	logs, err := logbus.Open(logOptions(cfg, clock))
 	if err != nil {
 		cancel()
 		return nil, err
@@ -591,6 +617,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.pres = presentations.NewManager(clock, logs, func(resourceID string) {
 		d.router.Recompute(resourceID, "presentation changed")
 	})
+	d.pres.OnUpdate(func(string) { d.output.kick() })
 	stockRing, stockRingErrs := loadStockAssistantRings(cfg.Profile.LED)
 	for _, err := range stockRingErrs {
 		logs.Warnf("daemon", "", "stock assistant ring unavailable: %v", err)
@@ -673,15 +700,15 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.input = input.NewManager(ctx, clock, logs, touchCaps(d.dev.Touch()), d.touchState, input.Handlers{
 		VolumeUp:               func() bool { return d.adjustVolume(5) },
 		VolumeDown:             func() bool { return d.adjustVolume(-5) },
-		VolumeLevel:            func() float64 { return d.user.Get().Values.MasterVolume },
+		VolumeLevel:            func() float64 { return d.user.View().Values.MasterVolume },
 		VolumeRestore:          d.restoreVolumeAfterFullSwipe,
-		MicToggle:              func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
+		MicToggle:              func() { d.setMuted(!d.user.View().Values.MicrophoneMuted) },
 		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,
 		CoordinateCenterRadius: cfg.Profile.Input.CoordinateCenterRadius,
 		Activation:             func(origin string) { d.wake.Trigger(origin, "") },
 		Release:                d.sendTouchRelease,
-		HoldToTalk:             func() bool { return d.user.Get().Values.TouchHoldMode == settings.HoldToTalk },
+		HoldToTalk:             func() bool { return d.user.View().Values.TouchHoldMode == settings.HoldToTalk },
 		DismissAlert:           d.dismissFrameworkAlerts,
 		DismissAssistant:       func() bool { return d.dismissAssistantTurn() },
 		PrimaryActive:          d.clockPrimaryActive,
@@ -879,6 +906,9 @@ func (d *Daemon) Run() error {
 		d.logs.Warnf("sandbox", "", "probe: %v", err)
 	}
 	d.logs.Infof("sandbox", "", "mode=%s (%s)", d.launcher.Mode(), d.launcher.Detail())
+	if d.cfg.TrustedRootPath != "" && !provenance.VerifierAvailable() {
+		d.logs.Warnf("daemon", "", "-trusted-root is ignored: this build has no Sigstore verifier (rebuild with make PROVENANCE=1); declared app provenance reports UNVERIFIED")
+	}
 
 	if t := d.dev.Touch(); t != nil {
 		go func() {
@@ -1147,6 +1177,14 @@ func (d *Daemon) shutdown() {
 		d.resetBluetoothRoutes()
 		if d.bt != nil {
 			_ = d.bt.Close()
+		}
+		// Every volume source (input, Bluetooth, gRPC) is closed: write the
+		// pending master volume before the process exits and a restart, the
+		// deploy path or a migration reads settings.json.
+		if d.user != nil {
+			if err := d.user.Close(); err != nil {
+				d.logs.Warnf("settings", "", "could not write pending settings at shutdown: %v", err)
+			}
 		}
 		if d.wd != nil {
 			// disarm is a barrier and Wait covers an open or release that was

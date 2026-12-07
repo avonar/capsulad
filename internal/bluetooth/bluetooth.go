@@ -87,9 +87,12 @@ func ValidateAdapterName(name string) (string, error) {
 
 // A2DPTransport is an acquired A2DP media transport. The caller owns File and
 // must close it to release the stream; Config is the negotiated SBC media
-// configuration.
+// configuration. Path is the MediaTransport1 object the handle was acquired
+// from: a source that closes or reconfigures its stream gets a new object, so
+// the path tells the owner whether a usable transport is still the one it reads.
 type A2DPTransport struct {
 	File    *os.File
+	Path    string
 	ReadMTU uint16
 	Config  []byte
 }
@@ -113,9 +116,19 @@ type A2DPSink interface {
 	// AcquireA2DP acquires the configured transport. It returns ErrNoTransport
 	// until BlueZ has created one.
 	AcquireA2DP(ctx context.Context) (*A2DPTransport, error)
-	// ReleaseA2DP releases the current transport. It is safe to call when none
-	// is acquired.
-	ReleaseA2DP(ctx context.Context) error
+	// ReleaseA2DP gives back the ownership t acquired. It is a no-op for a
+	// handle that no longer owns its transport (released already, taken back
+	// by BlueZ on a suspend, or superseded by a later Acquire of the same
+	// object), so a late release can never end a newer stream.
+	ReleaseA2DP(ctx context.Context, t *A2DPTransport) error
+}
+
+// A2DPTransportReporter is optionally implemented by an A2DPSink that tracks
+// the usable transport. UsableA2DPTransport reports the newest observation,
+// the one its latest EventTransport carried (an empty path when none is
+// usable), so a consumer that lost that event to a full queue can converge.
+type A2DPTransportReporter interface {
+	UsableA2DPTransport() (path, state string)
 }
 
 // A2DPRegistrar is optionally implemented by a manager that can report whether
@@ -160,6 +173,13 @@ type Direction struct {
 	Present  bool
 	Playing  bool
 	Evidence string
+	// Confirmed is set only for a Playing direction that came from command
+	// memory: the source's own evidence (receipts, AVRCP status, transport
+	// state) already agrees that it is playing, so the Play this daemon sent
+	// has been acted on. Memory alone is never observed playback; memory plus
+	// agreeing peer evidence is, without waiting for the memory window to
+	// expire (an expiry publishes no event of its own).
+	Confirmed bool
 }
 
 // DirectionResolver is optionally implemented by a manager that can resolve the
@@ -224,6 +244,20 @@ type MediaState struct {
 	PositionMS    uint64
 	Revision      uint64
 	Detail        string
+	// Resumable reports that the displayed source holds a track it can resume:
+	// it was observed playing (AVRCP status or an active A2DP transport, never
+	// a command this daemon sent) at some point during its current
+	// connection, it still publishes track metadata, and its player does not
+	// report stopped. A Resumable source that is not playing is paused, and
+	// Play resumes it. The latch belongs to one connection: a disconnect
+	// clears it, so a phone that connects already paused with the previous
+	// session's metadata is not resumable until it plays again.
+	Resumable bool
+}
+
+// hasTrack reports whether the source publishes any track metadata.
+func (m MediaState) hasTrack() bool {
+	return m.Title != "" || m.Artist != "" || m.Album != ""
 }
 
 // Command is one AVRCP transport command.
@@ -265,9 +299,11 @@ const (
 	// It is emitted only when the level actually changes, so the framework
 	// mirroring it cannot loop back into another change.
 	EventVolume
-	// EventTransport reports an A2DP transport that became usable (pending or
-	// active). Callers acquire the stream when they see it instead of polling
-	// for the transport.
+	// EventTransport reports a change of the usable A2DP transport: one that
+	// became usable (pending or active), or none usable any more (the source
+	// suspended or removed it; TransportPath is empty). Callers acquire the
+	// stream when one becomes usable instead of polling for the transport, and
+	// end a stream whose transport is no longer usable.
 	EventTransport
 	// EventResync reports that the watcher fell behind and at least one
 	// lifecycle event was coalesced away. Media is the newest snapshot the
@@ -306,6 +342,13 @@ type Event struct {
 	// Detail is a short explanation for a diagnostic event
 	// (EventVolumeUnavailable). It is never playback state.
 	Detail string
+	// TransportPath and TransportState describe EventTransport: the A2DP
+	// transport a stream can be acquired from now and its state ("pending"
+	// or "active"). An empty TransportPath reports that no transport is
+	// usable any more: the source suspended its stream, or the transport
+	// object was removed.
+	TransportPath  string
+	TransportState string
 }
 
 // watchEventBuffer is the per-subscriber queue depth. A watcher can fall behind
@@ -420,6 +463,31 @@ type Memory struct {
 	// Next/Previous keep their historical no-op behavior by default.
 	playlist []string
 	track    int
+
+	// played is the per-connection "observed playing" latch for the displayed
+	// source (playedDevice); stopped models a player that reports stopped.
+	// Together they derive MediaState.Resumable exactly as the BlueZ manager
+	// does, so simulator and host tests exercise the same projection rule.
+	played       bool
+	playedDevice string
+	stopped      bool
+}
+
+// settleResumableLocked recomputes the displayed source's Resumable latch
+// after any change of m.media. Callers hold m.mu.
+func (m *Memory) settleResumableLocked() {
+	if !m.media.Present {
+		m.played, m.playedDevice, m.stopped = false, "", false
+		m.media.Resumable = false
+		return
+	}
+	if !strings.EqualFold(m.playedDevice, m.media.DeviceAddress) {
+		m.played, m.playedDevice = false, m.media.DeviceAddress
+	}
+	if m.media.Playing {
+		m.played, m.stopped = true, false
+	}
+	m.media.Resumable = m.played && !m.stopped && m.media.hasTrack()
 }
 
 // NewMemory returns a powered simulator adapter with no devices. Incoming
@@ -612,6 +680,7 @@ func (m *Memory) Command(_ context.Context, cmd Command) error {
 		m.mu.Unlock()
 		return ErrUnsupported
 	}
+	m.settleResumableLocked()
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventMedia, Media: m.media}
@@ -716,6 +785,11 @@ func (m *Memory) SimulateConnect(dev Device, media MediaState) {
 	m.revision++
 	media.Revision = m.revision
 	m.media = media
+	// A (re)connect starts a new connection: nothing has been observed
+	// playing on it yet.
+	m.played, m.playedDevice, m.stopped = false, dev.Address, false
+	m.settleResumableLocked()
+	media = m.media
 	m.playlist = nil
 	m.track = 0
 	m.hasVolume = true
@@ -759,11 +833,30 @@ func (m *Memory) SimulateDisconnect(address string) {
 		m.playlist = nil
 		m.track = 0
 	}
+	m.settleResumableLocked()
 	m.hasVolume = false
 	m.volume = 0
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventDisconnected, DeviceAddress: address, Media: m.media}
+	m.mu.Unlock()
+	m.broadcast(event)
+}
+
+// SimulateTransport publishes an A2DP transport transition for the displayed
+// source: path and state of the transport that became usable, or an empty path
+// when none is usable any more. The simulator itself owns no transport; this
+// is for sinks layered on top of it.
+func (m *Memory) SimulateTransport(path, state string) {
+	m.mu.Lock()
+	event := Event{
+		Kind: EventTransport, Media: m.media,
+		DeviceAddress: m.media.DeviceAddress, DeviceName: m.media.DeviceName,
+		TransportPath: path, TransportState: state,
+	}
+	if path == "" {
+		event.TransportState = ""
+	}
 	m.mu.Unlock()
 	m.broadcast(event)
 }
@@ -780,6 +873,7 @@ func (m *Memory) SetPlaylist(titles []string) {
 		m.media.Title = m.playlist[0]
 		m.media.PositionMS = 0
 	}
+	m.settleResumableLocked()
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventMedia, Media: m.media}
@@ -804,7 +898,31 @@ func (m *Memory) SetMedia(media MediaState) {
 	m.revision++
 	media.Revision = m.revision
 	m.media = media
+	// A replaced state for the same source keeps its connection's latch; the
+	// caller's Resumable is derived, not taken as given.
+	m.stopped = false
+	m.settleResumableLocked()
+	media = m.media
 	event := Event{Kind: EventMedia, Media: media}
+	m.mu.Unlock()
+	m.broadcast(event)
+}
+
+// SimulateStop models a source whose player reports stopped (not paused): it
+// is not playing and has nothing to resume, so it is not Resumable even after
+// it played. A later Play (or a state that is playing) clears it.
+func (m *Memory) SimulateStop() {
+	m.mu.Lock()
+	if !m.media.Present {
+		m.mu.Unlock()
+		return
+	}
+	m.media.Playing = false
+	m.stopped = true
+	m.settleResumableLocked()
+	m.revision++
+	m.media.Revision = m.revision
+	event := Event{Kind: EventMedia, Media: m.media}
 	m.mu.Unlock()
 	m.broadcast(event)
 }

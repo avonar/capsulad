@@ -1,0 +1,54 @@
+SBC reference vectors and FFmpeg's decode of each (TestFourSubbandsMatchFFmpeg).
+
+<name>.sbc          an SBC stream (back-to-back frames)
+<name>.ffmpeg.s16   FFmpeg 8.0's SBC decoder output for it, S16LE interleaved
+
+ffmpeg-*   encoded by FFmpeg's SBC encoder from 50 ms of sox-generated audio
+           (a 200 Hz - 12 kHz sweep mixed with pink noise, peaks near -5 dBFS per
+           channel). FFmpeg's encoder always uses Loudness allocation and picks
+           subbands and blocks from -sbc_delay: <= 3 ms gives 4 subbands.
+synthetic-* written by TestWriteSyntheticVectors (packFrame: conforming side
+           information with a correct CRC, random sample bits, scale factors
+           <= 9) for what the encoder cannot produce: SNR allocation, dual
+           channel, every sampling rate and block length, bitpool 2. The name
+           is r<rate>-b<blocks>-m<mode>-a<alloc>-s<subbands>-bp<bitpool>
+           (indices into the SBC header fields; s0 = 4 subbands, s1 = 8).
+
+Regenerate (FFmpeg and sox on PATH):
+
+  SBC_VECTOR_OUT=$OUT go test -ldflags '-linkmode=external' ./internal/sbc -run TestWriteSyntheticVectors
+  sig() { # rate channels file
+    if [ "$2" = 2 ]; then
+      sox -n -r "$1" -c 2 -b 16 "$3" synth 0.05 sine 200-12000 pinknoise remix 1v0.4,2v0.1 1v0.1,2v0.35
+    else
+      sox -n -r "$1" -c 1 -b 16 "$3" synth 0.05 sine 200-12000 pinknoise remix 1v0.35,2v0.15
+    fi
+  }
+  enc() { # name rate channels delay bitrate
+    sig "$2" "$3" "$T/$1.wav"
+    ffmpeg -nostdin -loglevel error -y -i "$T/$1.wav" -c:a sbc -sbc_delay "$4" -b:a "$5" -f sbc "$OUT/$1.sbc"
+  }
+  enc ffmpeg-44k-joint-4sb-16blk 44100 2 0.003 450k
+  enc ffmpeg-44k-stereo-4sb-16blk 44100 2 0.003 229k
+  enc ffmpeg-44k-joint-4sb-4blk 44100 2 0.001 450k
+  enc ffmpeg-44k-stereo-4sb-12blk 44100 2 0.002 229k
+  enc ffmpeg-44k-mono-4sb-16blk 44100 1 0.003 450k
+  enc ffmpeg-48k-joint-4sb-16blk 48000 2 0.003 450k
+  enc ffmpeg-32k-stereo-4sb-8blk 32000 2 0.0025 229k
+  enc ffmpeg-16k-mono-4sb-4blk 16000 1 0.003 120k
+  enc ffmpeg-16k-mono-8sb-4blk 16000 1 0.004 120k
+  enc ffmpeg-44k-stereo-8sb-16blk 44100 2 0.005 229k
+  enc ffmpeg-44k-joint-8sb-16blk 44100 2 0.005 150k
+  enc ffmpeg-44k-mono-8sb-16blk 44100 1 0.005 150k
+  enc ffmpeg-48k-joint-8sb-16blk 48000 2 0.005 150k
+  for f in "$OUT"/*.sbc; do
+    ffmpeg -nostdin -loglevel error -y -f sbc -i "$f" -f s16le -c:a pcm_s16le "${f%.sbc}.ffmpeg.s16"
+  done
+
+sox's noise is random, so regenerated ffmpeg-* vectors differ from these; the
+test needs only that each stream and its FFmpeg decode belong together.
+
+Measured when recorded (difference from FFmpeg, LSB of 16-bit PCM):
+  8 subbands (the shipped Android-derived path):  max 3-6, RMS 0.96-1.60
+  4 subbands (this decoder's 40-tap path):         max 1-4, RMS 0.58-1.08
+The test requires the 4-subband worst case to stay within the 8-subband one.

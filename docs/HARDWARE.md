@@ -367,19 +367,39 @@ force a release of the previous key. The operations used are `0x4b` (Forward), `
 object; `MediaControl1` has no such method, so a source exposing only that interface answers
 "does not support this operation" and the daemon reports it instead of pretending to have sent it.
 
-RTP is depacketized and decoded in-process by `internal/sbc`, a pure-Go 8-subband SBC decoder ported
-from the Apache-2.0 Android reference (`internal/sbc/NOTICE`). It keeps synthesis filter history
+RTP is depacketized and decoded in-process by `internal/sbc`, a pure-Go SBC decoder whose 8-subband
+path is ported from the Apache-2.0 Android reference (`internal/sbc/NOTICE`) and whose 4-subband path
+implements the specification's 40-tap synthesis in the same fixed point (within 4 LSB, RMS ≤ 1.1 LSB
+of FFmpeg's decoder, closer than the 8-subband path's 6 LSB / 1.6 LSB on the same vectors). It keeps synthesis filter history
 across A2DP packets and writes S16LE straight to the mixer — no `sbcdec` process, temp file, chunk
 boundary or warm-up — and matches the system `sbcdec` and the Android reference sample-for-sample on
 the 172-frame fixture (correlation 1.0, RMS 6936). Configuration: 44.1 kHz joint stereo, 16 blocks,
 8 subbands, loudness allocation, bitpool 2..53, negotiated from the remote SEP's four-octet SBC
 capabilities. The local SEP advertises the spec's four-octet media codec capabilities
 (`F3 7F 02 35`: 44.1/48/32/16 kHz with joint stereo and stereo, 16/12/8 blocks, 8/4 subbands,
-loudness and SNR, bitpool 2..53). The maximum is 53 because that is the A2DP-recommended
+loudness and SNR, bitpool 2..53). The decoder handles every SBC configuration, including the mono,
+dual-channel and 4-block modes this capability does not offer although the A2DP specification makes
+them mandatory for a sink; widening the advertisement is a separate, device-verified change. The
+maximum is 53 because that is the A2DP-recommended
 high-quality ceiling for 44.1 kHz joint stereo and every SBC source must support it; a higher
 advertiseable value (some sources offer 250) buys no audible quality for SBC and only spends
 airtime. PA keeps app playback and the microphones. Negotiation reached CONFIGURED/OPEN and
 created a transport on hardware; audible parity with the vendor chain is a listening gate.
+The acquired transport fd is made non-blocking before it is wrapped, so the reader parks on the Go
+runtime poller between packets (no polling timer) and any stop path's `Close` wakes it. The decoder
+reuses its per-frame scratch; each packet allocates only the PCM slice handed to the mixer.
+The A2DP SBC payload header is honoured: a non-fragmented packet must hold exactly its declared
+number of back-to-back frames (complete frames ahead of a malformed tail are kept, the tail is
+dropped), and a fragmented frame is reassembled from consecutive packets by its F/S/L bits and
+remaining-fragment count into a buffer of one maximum frame (524 octets). A sequence gap, a new
+start, a non-fragmented packet or an inconsistent count abandons the partial frame; no timer is
+involved. Sample data is never searched for a sync word. A packet that is not RTP but starts with
+the sync word is accepted as bare frames only when it is exactly a run of whole frames.
+Frames are validated before bit allocation: the bitpool must be 2..16×subbands (mono, dual
+channel) or 2..32×subbands (stereo, joint stereo) and inside the min/max bitpool of the transport's
+negotiated configuration. Malformed packets are dropped and reported at most once per 10 s with a
+count. A panic in the decode path is recovered: it is logged and the stream stops through the
+normal path, releasing the transport only while the stream's generation is current.
 
 **Volume.** The framework master is the listening level and the AVRCP absolute-volume register mirrors
 it in both directions. A volume the source reports (BlueZ `PropertiesChanged`, or the coalesced
@@ -444,9 +464,11 @@ Some peers expose `Device` and `Position` on `MediaPlayer1` but no `Status` or `
 title/artist stay empty: metadata is read only when a source publishes it.
 
 The Web UI "Now playing" panel is fed by the framework, not by a shipped app: while a source is
-connected, the panel lists one framework-owned player (`bluetooth`) built from the public
-`BluetoothMediaService`, with the playback direction the daemon resolved and the source's metadata,
-and its transport buttons call that service's `Command`. No media app is bundled and no app id is
+observed playing, or is paused after playing during its current connection, the panel lists one
+framework-owned player (`bluetooth`) built from the public `BluetoothMediaService`, as playing or
+paused with the source's metadata, and its transport buttons call that service's `Command`. A
+paused row depends on the source keeping its `MediaPlayer1` (with a non-stopped `Status` and its
+`Track`) while paused; a source that removes its player on pause shows no paused row. No media app is bundled and no app id is
 reserved for one. The simulator proves the provider view and command routing; the rendered Overview
 against a physical phone is not observed.
 

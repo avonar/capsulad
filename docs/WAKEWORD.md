@@ -49,9 +49,20 @@ error rather than reinterpreted.
   background recording that did not play through the speaker measures 2.9 dB overall and 2.7 dB at
   80–300 Hz, which is consumed background evidence, not fan/traffic, music-immunity or zero-FAR proof.
 - **Frontend.** Raw int16 magnitudes → Hann/FFT/mel → pretrained Google/openWakeWord speech
-  embeddings. The incremental backbone reuses convolution/pooling state. ARM64 NEON kernels process
-  complete temporal and frequency convolution positions; other architectures use a generic
-  implementation.
+  embeddings. The incremental backbone reuses convolution/pooling state. The temporal (3x1) and
+  frequency (1x3) convolutions run on a kernel vectorised across output channels, with the weights
+  repacked once at load into an `[oc block][ic][tap][8]` layout (not duplicated); ARM64 uses NEON
+  assembly with independent accumulator chains, other architectures a portable implementation.
+  Both keep the original per-output accumulation order, so embeddings are bit-identical to the
+  earlier frequency-vectorised kernels. The leaky-relu and clamp that follow every activated
+  convolution run as one fused pass over each stage's new positions; on ARM64 it is NEON compares
+  and bit selects with no data-dependent branch. It matches the two-pass reference bit for bit for
+  all 2^32 float32 inputs (including ±0, denormals, ±Inf and NaN payloads; the exhaustive check runs
+  with `OWW_EXHAUSTIVE=1`). The mel filterbank sums only each filter's non-zero support (229 of the
+  8,224 dense weights) in the original bin order, bit-identical to the dense sum for every frame
+  with a finite power spectrum (always, for int16 input; any other frame keeps the dense sum). Mel
+  frames are written straight into the frontend's history, so a steady 80 ms hop allocates only
+  the embedding handed to the caller and the slice carrying it (`TestFrontendAllocationCeiling`).
 - **Head.** One 96-dimensional embedding every 80 ms, beginning after 12,512 samples. Sixteen
   embeddings form a keyword context: shared 96→24 ReLU projection, flattened 384→24 ReLU layer,
   sigmoid output. Training and runtime run the same Go forward pass. Version-3 JSON records
@@ -79,8 +90,10 @@ error rather than reinterpreted.
   rejected with a regeneration instruction; embeddings are never relabelled as warm.
 - **Ensemble.** Every installed word shares **one** frontend and **one** 16×96 embedding ring; each
   word adds only its weights, scratch and last score. That sharing is mandatory on this device: a
-  complete frontend emits an embedding in 37.9 ms against an 80 ms hop, so N frontends cannot keep
-  up, while N heads over the one embedding stream cost a fraction of a millisecond each. Per-hop
+  complete frontend took 37.9 ms per embedding on the RK3308 against an 80 ms hop (measured with the
+  earlier frequency-vectorised kernels; the current kernels are not yet measured on the device), so
+  N frontends cannot keep up, while N heads over the one embedding stream cost a fraction of a
+  millisecond each. Per-hop
   scoring of N heads allocates nothing; only the frontend keeps its pre-existing per-embedding
   allocation, which does not grow with N.
 - **Runtime policy.** Each word has its own consecutive-window streak and its own calibrated
@@ -93,7 +106,9 @@ error rather than reinterpreted.
 - **Runtime gates.** Detection runs only on the declared processed tap, and pauses while the
   microphone is muted, while a training take is recording, and while any app an activation could
   address (the selected assistant **or** a bound app) holds capture or playback, including its
-  1.2-second tail. Activations keep the readiness, bounded pre-roll and mute semantics; manual
+  1.2-second tail. A mute or enablement transition resets the runner's context only when it happens
+  after the runner started; a runner built after enablement begins in the current generation and
+  does not reset on its first frame. Activations keep the readiness, bounded pre-roll and mute semantics; manual
   talk-button activation needs no trained keyword model.
 - **Storage.** Words live under `<data-dir>/wakeword/models/<id>.json`, one version-3 artifact per
   word. The file name stem is the identity used by the settings binding, the activation's
@@ -115,10 +130,17 @@ error rather than reinterpreted.
 ## Numerical and device evidence
 
 The embedding package has ONNX reference vectors, incremental/full-window parity checks and
-ARM64/generic kernel comparisons; its race-enabled checks pass. `tools/export_oww.py` verifies the
+ARM64/generic kernel comparisons; its race-enabled checks pass. A golden stream
+(`testdata/golden_<arch>.txt`, 291 embeddings from 24 s of seeded speech-like synthetic audio)
+pins every embedding bit for bit per architecture. `tools/export_oww.py` verifies the
 upstream ONNX digests and `tools/gen_oww_fixtures.py` regenerates vectors.
 
-Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM:
+Measured on the RK3308 (four Cortex-A35 cores, 1.008 GHz) over ten seconds of PCM, with the earlier
+frequency-vectorised kernels, the two-pass activations and the dense mel filterbank. Everything
+since is host-measured only, with identical output: the output-channel kernels made the streaming
+frontend about 3.7x faster on an Apple M1, and on a heavily loaded M1 (process CPU time, median of
+ten interleaved rounds) the fused activation pass cut it a further 19 % and the sparse filterbank
+with allocation-free mel frames another 20 %. None of these device figures is re-measured yet:
 
 | Measurement | Result |
 |---|---|
@@ -225,7 +247,7 @@ on the device until explicitly deleted in Settings. Saving does not start traini
 retraining of that same model, its saved false takes are selected in Review and may be individually
 excluded; other models' false takes are refused. Normal whole-take splitting and quality gates still
 apply. Deleting a word keeps recordings. Training is serialized, cancellable and bounded to 30
-minutes by the Web UI.
+minutes by the Web UI and to 45 minutes by the daemon itself.
 
 The upstream [README](https://github.com/tangenx/station-wakeword/blob/main/README.md),
 [hit capture](https://github.com/tangenx/station-wakeword/blob/main/internal/daemon/daemon.go),
@@ -238,6 +260,75 @@ A warm `CNEG0002` corpus must already exist at `<data-dir>/wakeword/negatives.bi
 `-wakeword-negatives`); it is not an inference dependency, and a cold corpus is refused rather than
 retrained without warm-up. The browser neither receives features nor uploads classifier JSON: there
 are no feature-read or classifier-install RPCs.
+
+## Training process
+
+The fit does not run inside the always-on daemon. `TrainWakewordClassifier` (and the MCP tool that
+calls it) re-executes the daemon's own image (`/proc/self/exe` on Linux, so a replaced binary on
+disk cannot skew versions) with the hidden first argument `__capsulad_wakeword_train`, dispatched
+at the very top of `cmd/capsulad` before any daemon initialisation. Nothing new is packaged or
+deployed. The code is `internal/wakeword/trainworker`.
+
+**Split of responsibilities.** The daemon still takes the training lock, checks free space and the
+eight-slot limit, chooses the model id, validates the selection and decodes and preprocesses the
+takes (`loadSelection`, including the raw-take conversion through the live DSP), and fixes the seed
+and language (default `ru`). The child receives exactly those decoded takes and options on stdin,
+runs the same `wakeword.Train` and writes the classifier to a path inside a private per-run
+directory `<run-dir>/wakeword-train-*` the daemon created. It opens no socket, hardware, settings
+store or model store. The daemon then treats the file as untrusted input: it checks the reported
+size and SHA-256, refuses unknown fields, loads it through the normal artifact loader, requires the
+requested id, display name, language, capture tap and a gate certificate, and installs those
+validated bytes exactly as before (ensemble build, cancellation-gated atomic rename, durable word
+list, engine restart). A host test runs the real trainer both in-process and in the child on a
+synthetic fixture and requires byte-identical artifacts, including the exact 64-bit seed; a daemon
+test proves the child trains on exactly what `loadSelection` returned.
+
+**Protocol.** stdin carries one job (a length-prefixed JSON header with the options, resource
+limits, run number and output path, then each take's PCM) and stays open as the child's lifeline.
+stdout carries newline-delimited JSON events: `progress` (the stage and stage-local fraction exactly
+as the trainer reported them; the daemon maps them onto the RPC stream unchanged), `log`
+(info/warn diagnostics, including the applied limits) and one terminal `result` — trained (with the
+artifact's size and digest), the same structured `TrainingFailure` the RPC already reports, or the
+trainer's plain error. stderr is only the Go runtime's (a panic, a fatal out-of-memory) and goes
+to the daemon log at WARN. Routine progress is not logged.
+
+**Terminal paths.** Every path returns only after the child is reaped and the private directory is
+removed: success; refusal; RPC cancellation or client disconnect and daemon shutdown (SIGKILL to
+the child's process group, reported as `CANCELLED`); the daemon's own 45-minute bound
+(`DEADLINE_EXCEEDED`); a crashed child, a child killed by the kernel (reported as an `internal`
+failure whose detail names the signal and, for an unexplained SIGKILL, a possible out-of-memory
+condition), a child that exits without a result, sends malformed output, reports another run's
+number or leaves a file that does not match its report (all `internal`, nothing installed). The
+daemon itself is not restarted by any of them. A directory left by a daemon crash is removed when
+the next training starts. On Linux the child also carries `PR_SET_PDEATHSIG` = SIGKILL (the
+daemon holds the forking goroutine on its OS thread until the reap, because the signal follows the
+forking thread), and on every platform EOF on its stdin lifeline makes it exit, so it cannot outlive
+the daemon. Outside Linux (development hosts) there is no death signal: an orphan exits through the
+lifeline when the daemon dies, but not while a wedged daemon still holds the pipe.
+
+**Resources.** The child gets an empty environment and the board profile's `WakewordTraining`
+envelope, applied before it reads any audio: Go soft heap limit 80 MiB with GOGC 50 (the envelope
+the measured in-daemon fit ran in, so its GC behaviour and duration stay comparable), every core,
+nice 10 and `SCHED_BATCH` on every thread (the daemon's capture, LED and inference threads have
+roughly nine times a child thread's CPU weight, without a hard core cap that would lengthen the fit
+by up to a third), and `oom_score_adj` 500 so the kernel OOM killer chooses the training before the
+daemon. The daemon's own heap therefore stays near its idle set during a fit, and the child's peak
+returns to the kernel when it exits. The daemon logs the child's wall time, CPU time and peak RSS
+(`VmHWM`) at INFO when it finishes.
+
+**Still to measure on the device.** The figures in [Numerical and device evidence](#numerical-and-device-evidence)
+were taken with the fit inside the daemon. The child appears in `ps` as
+`capsulad-wakeword-train __capsulad_wakeword_train`. A device run must record: the daemon's
+`VmHWM` and `VmRSS` (`/proc/<daemon pid>/status`) before, during and after a training; the child's
+peak RSS from the daemon log line `training process for <id> finished: wall …, CPU …, peak RSS … kB`;
+`free` during the `train` stage; wall time against the earlier 670.6 s; that detection keeps
+responding during the fit; and that `kill -9` of the child ends the request with an `internal`
+failure while the daemon keeps running and installs nothing.
+
+The offline developer tool `cmd/waketrain` runs the same `wakeword.Train` in its own process from
+WAV directories. It is not the daemon path: it does not apply the sample-store selection rules,
+the free-space check, artifact validation, installation or progress streaming, and its `-language`
+default is `en` where the daemon defaults to `ru`.
 
 ## Multiple wakewords and app binding
 
@@ -301,9 +392,11 @@ The host benchmark below measures the marginal cost of extra heads, not the on-d
 | Measurement (host, Apple arm64) | N=1 | N=2 | N=3 | N=4 | N=5 |
 |---|---|---|---|---|---|
 | `Ensemble.Process` per 80 ms hop | 2.14 ms | 2.04 ms | 2.07 ms | 2.12 ms | 2.16 ms |
-| Allocations per hop | 14 | 14 | 14 | 14 | 14 |
+| Allocations per hop | 2 | 2 | 2 | 2 | 2 |
 
-Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
+The times were measured before the output-channel kernels and are kept as the marginal-cost
+comparison across N; the allocation row is current (it was 14 before the mel frames stopped
+allocating). Re-run with `go test ./internal/wakeword -run '^$' -bench BenchmarkEnsembleProcess`. The per-hop
 allocation count is constant because only the shared frontend allocates; scoring every head allocates
 nothing (`TestEnsembleScoringDoesNotAllocate`), and `TestEnsembleMatchesSingleModelEngine` proves the
 ensemble returns exactly the single-model engine's score for the same artifact and audio.

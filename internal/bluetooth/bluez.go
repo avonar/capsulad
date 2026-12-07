@@ -68,7 +68,13 @@ type BlueZ struct {
 	devices   []Device
 	media     MediaState
 	connected map[string]string
-	revision  uint64
+	// played is the per-connection playback latch behind
+	// MediaState.Resumable, keyed by upper-case device address. An entry is
+	// set when a refresh observes the source playing (AVRCP status or an
+	// active transport) and removed when the device is no longer connected,
+	// so it is bounded by the connected set.
+	played   map[string]bool
+	revision uint64
 	subs      map[int]chan Event
 	nextID    int
 	closed    bool
@@ -111,7 +117,13 @@ type BlueZ struct {
 	// "does not expose" volume while it was about to.
 	volumeMissingDevice string
 	volumeMissingSince  time.Time
-	transportKey        string
+	// transportKey is the usable A2DP transport ("path|state") the last
+	// refresh published; transportPath and transportState are its parts,
+	// reported by UsableA2DPTransport for a consumer reconciling after a
+	// coalesced event.
+	transportKey   string
+	transportPath  dbus.ObjectPath
+	transportState string
 
 	// Command direction memory. A source's MediaPlayer1.Status is BlueZ's cache
 	// of the peer's AVRCP notifications and stays stale for a moment after a
@@ -134,15 +146,27 @@ type BlueZ struct {
 	// the registration, so a stale armed flag can never report readiness.
 	armedGen    uint64
 	endpointGen uint64
-	transport   dbus.ObjectPath
+	// transport is the path of the most recently acquired transport this
+	// sink still owns; owners maps every owned path to the handle that
+	// acquired it. A release by any other handle is a no-op, so a superseded
+	// stream can never end a newer owner's stream on the same object.
+	transport dbus.ObjectPath
+	owners    map[dbus.ObjectPath]*A2DPTransport
+	// ownershipMu serialises the Acquire and Release round trips. BlueZ keys
+	// ownership by D-Bus sender, so a Release sent after a re-Acquire of the
+	// same object would end the new ownership; ordering the calls and checking
+	// the handle under this lock rules that out.
+	ownershipMu sync.Mutex
 
 	// audioStreamProbe is read-only evidence from the sink owner that the
 	// acquired transport is receiving audio right now. While this sink owns the
-	// transport it is the authoritative toggle evidence (an acquired
-	// MediaTransport1 does stay in BlueZ 5.65's object tree, but its State does
-	// not change when the source stops sending, and a source may expose no
-	// MediaPlayer1.Status at all). It is consulted for a toggle only; it never
-	// becomes published playback state.
+	// active transport it is the authoritative toggle evidence (an acquired
+	// MediaTransport1 stays active when a source merely stops sending, and a
+	// source may expose no MediaPlayer1.Status at all). A source that suspends
+	// takes the transport to idle and BlueZ drops the owner; one that closes or
+	// reconfigures its stream removes the object and creates a new one. Either
+	// way the receipts no longer speak for it. It is consulted for a toggle
+	// only; it never becomes published playback state.
 	probeMu          sync.RWMutex
 	audioStreamProbe func(address string) bool
 
@@ -1073,6 +1097,52 @@ func (b *BlueZ) mediaTarget(objs map[dbus.ObjectPath]map[string]map[string]dbus.
 	return mediaTarget{}, false
 }
 
+// settleResumableLocked maintains the per-connection playback latch and derives
+// media.Resumable from it. Evidence that sets the latch is the peer's own: its
+// AVRCP status saying playing, or an active A2DP transport for the device. A
+// command this daemon sent never sets it. A device that is no longer connected
+// loses its entry, so reconnecting starts a new session. The source is
+// resumable only while it still publishes a MediaPlayer1 whose status is
+// neither stopped nor error and still carries track metadata. Callers hold
+// b.mu.
+func (b *BlueZ) settleResumableLocked(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, connected map[string]string, media *MediaState) {
+	live := make(map[string]bool, len(connected))
+	for addr := range connected {
+		live[strings.ToUpper(addr)] = true
+	}
+	for addr := range b.played {
+		if !live[addr] {
+			delete(b.played, addr)
+		}
+	}
+	media.Resumable = false
+	if !media.Present || media.DeviceAddress == "" {
+		return
+	}
+	key := strings.ToUpper(media.DeviceAddress)
+	if !live[key] {
+		return
+	}
+	if media.Playing || transportPlaying(objs, media.DeviceAddress) {
+		if b.played == nil {
+			b.played = make(map[string]bool, len(live))
+		}
+		b.played[key] = true
+	}
+	if !b.played[key] || !media.hasTrack() {
+		return
+	}
+	path, props := findPlayer(objs)
+	if path == "" {
+		return
+	}
+	switch strProp(props, "Status") {
+	case "", "stopped", "error":
+		return
+	}
+	media.Resumable = true
+}
+
 // playingFor resolves playback direction from the strongest evidence available
 // and names it. It is the single resolver both consumers use: mediaTarget for a
 // toggle, and PlaybackDirection for a published playback state, so a consumer
@@ -1097,6 +1167,13 @@ func (b *BlueZ) playingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.V
 		// the opposite. This is the inversion, not a repetition of the cache.
 		return method == "Play", EvidenceMemory
 	}
+	return b.observedPlayingFor(objs, playerProps, device)
+}
+
+// observedPlayingFor is playingFor without command memory: the peer's and the
+// sink's own evidence only. PlaybackDirection uses it to tell whether a Play
+// this daemon remembers has already been acted on.
+func (b *BlueZ) observedPlayingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, playerProps map[string]dbus.Variant, device string) (bool, string) {
 	if b.ownsA2DPTransportFor(objs, device) {
 		return b.audioStreaming(device), EvidenceReceipt
 	}
@@ -1129,9 +1206,14 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 	if err != nil {
 		return Direction{}, err
 	}
+	return b.directionFrom(objs), nil
+}
+
+// directionFrom is PlaybackDirection over one object-tree read.
+func (b *BlueZ) directionFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) Direction {
 	media := mediaFrom(objs)
 	if !media.Present {
-		return Direction{}, nil
+		return Direction{}
 	}
 	// Mirror mediaTarget: a MediaPlayer1 exists for this source on the player
 	// path, so its status is read; the MediaControl1 path has none.
@@ -1140,15 +1222,25 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 		playerProps = objs[path]["org.bluez.MediaPlayer1"]
 	}
 	playing, evidence := b.playingFor(objs, playerProps, media.DeviceAddress)
-	return Direction{Present: true, Playing: playing, Evidence: evidence}, nil
+	direction := Direction{Present: true, Playing: playing, Evidence: evidence}
+	if playing && evidence == EvidenceMemory {
+		// A remembered Play keeps the next toggle a Pause, but whether the
+		// source has started is the peer's evidence, not the memory.
+		direction.Confirmed, _ = b.observedPlayingFor(objs, playerProps, media.DeviceAddress)
+	}
+	return direction
 }
 
 // --- A2DP repair -------------------------------------------------------------
 
 // ownsA2DPTransportFor reports whether the transport this sink acquired belongs
-// to the given source. Only then are the sink's packet receipts authoritative:
-// while PulseAudio owns the stream, or before a transport is acquired, the sink
-// has no receipts to speak for the source.
+// to the given source and is still the one it streams on. Only then are the
+// sink's packet receipts authoritative: while PulseAudio owns the stream, before
+// a transport is acquired, or after the source suspended (BlueZ drops the owner
+// and the state leaves active) or replaced the transport (the recorded object
+// is gone and a new one carries the stream), the sink has no receipts to speak
+// for the source. Ownership is proven only by the recorded path being present
+// and active; a missing object is never assumed to be ours.
 func (b *BlueZ) ownsA2DPTransportFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, device string) bool {
 	b.endpointMu.Lock()
 	path := b.transport
@@ -1157,11 +1249,8 @@ func (b *BlueZ) ownsA2DPTransportFor(objs map[dbus.ObjectPath]map[string]map[str
 		return false
 	}
 	props, ok := objs[path]["org.bluez.MediaTransport1"]
-	if !ok {
-		// Acquired transports stay in BlueZ 5.65's object tree; an object map
-		// that does not have it is a test or a partially read snapshot, and the
-		// recorded path is still this sink's single transport.
-		return true
+	if !ok || strProp(props, "State") != "active" {
+		return false
 	}
 	dev := objectPathProp(props, "Device")
 	if dev == "" || device == "" {
@@ -1327,6 +1416,7 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 		}
 	}
 	b.connected = nextConnected
+	b.settleResumableLocked(objs, nextConnected, &media)
 
 	if prevStatus.Present != status.Present || prevStatus.Powered != status.Powered ||
 		prevStatus.Discoverable != status.Discoverable || prevStatus.Name != status.Name ||
@@ -1401,14 +1491,11 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 	}
 	// A pending or active transport is the point at which the stream can be
 	// acquired; publish the transition instead of having callers poll for it.
-	if key := usableTransportKey(objs); key != b.transportKey {
-		b.transportKey = key
-		if key != "" {
-			events = append(events, Event{
-				Kind: EventTransport, Media: media,
-				DeviceAddress: media.DeviceAddress, DeviceName: media.DeviceName,
-			})
-		}
+	// The transition to no usable transport (a suspend, or the object
+	// removed) is published too: the owner must end a stream whose transport
+	// BlueZ no longer lets it own, or the next start finds the slot taken.
+	if event, ok := b.transportTransitionLocked(objs, media); ok {
+		events = append(events, event)
 	}
 
 	b.media = media
@@ -1548,9 +1635,7 @@ func (b *BlueZ) watchOnce(ctx context.Context) error {
 			if bluezRestarted(sig) {
 				// BlueZ forgets endpoint registrations and transports when
 				// the service restarts; advertise the sink profile again.
-				b.mu.Lock()
-				b.transportKey = ""
-				b.mu.Unlock()
+				b.forgetTransport()
 				b.markA2DPUnarmed()
 				_ = b.refresh(ctx)
 				b.reconcilePower(ctx)
@@ -1977,10 +2062,15 @@ func volumeObservation(last uint16, haveLast, wrote bool, observed uint16) (publ
 	return last != observed, false
 }
 
-// usableTransportKey identifies the A2DP transport a stream can be acquired
-// from right now. It is empty while the endpoint is configured but idle: an
-// idle transport stays silent and acquiring it blocks.
-func usableTransportKey(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) string {
+// usableTransport identifies the A2DP transport a stream can be acquired from
+// right now and its state. It is empty while the endpoint is configured but
+// idle: an idle transport stays silent and acquiring it blocks. The transport
+// this sink owns wins while it is usable, so a second source's pending
+// transport does not displace the one being played; otherwise the choice is
+// the lowest path, so the answer does not depend on map order.
+func usableTransport(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, owned dbus.ObjectPath) (dbus.ObjectPath, string) {
+	var bestPath dbus.ObjectPath
+	var bestState string
 	for path, ifaces := range objs {
 		props, ok := ifaces["org.bluez.MediaTransport1"]
 		if !ok || strProp(props, "UUID") != a2dpSinkUUID {
@@ -1993,9 +2083,76 @@ func usableTransportKey(objs map[dbus.ObjectPath]map[string]map[string]dbus.Vari
 		if codec, ok := props["Codec"]; ok && byteValue(codec) != 0 {
 			continue
 		}
-		return string(path) + "|" + state
+		if owned != "" && path == owned {
+			return path, state
+		}
+		if bestPath == "" || path < bestPath {
+			bestPath, bestState = path, state
+		}
 	}
-	return ""
+	return bestPath, bestState
+}
+
+// usableTransportKey is the published identity of the usable transport:
+// path and state, or empty when none is usable.
+func usableTransportKey(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, owned dbus.ObjectPath) string {
+	path, state := usableTransport(objs, owned)
+	if path == "" {
+		return ""
+	}
+	return string(path) + "|" + state
+}
+
+// transportTransitionLocked records the usable transport observed in objs and
+// returns the EventTransport to publish when it changed, including the change
+// to none. b.mu must be held.
+func (b *BlueZ) transportTransitionLocked(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, media MediaState) (Event, bool) {
+	b.endpointMu.Lock()
+	owned := b.transport
+	b.endpointMu.Unlock()
+	path, state := usableTransport(objs, owned)
+	key := ""
+	if path != "" {
+		key = string(path) + "|" + state
+	}
+	if key == b.transportKey {
+		return Event{}, false
+	}
+	b.transportKey, b.transportPath, b.transportState = key, path, state
+	return Event{
+		Kind: EventTransport, Media: media,
+		DeviceAddress: media.DeviceAddress, DeviceName: media.DeviceName,
+		TransportPath: string(path), TransportState: state,
+	}, true
+}
+
+// forgetTransport handles a BlueZ restart, which drops every transport: a
+// usable transport that was published is withdrawn with the same event a
+// suspend produces, and the next refresh publishes whatever the new BlueZ
+// offers as a fresh transition.
+func (b *BlueZ) forgetTransport() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.transportKey == "" {
+		return
+	}
+	b.transportKey, b.transportPath, b.transportState = "", "", ""
+	event := Event{
+		Kind: EventTransport, Media: b.media,
+		DeviceAddress: b.media.DeviceAddress, DeviceName: b.media.DeviceName,
+	}
+	for _, ch := range b.subs {
+		deliverEvent(ch, event)
+	}
+}
+
+// UsableA2DPTransport reports the usable transport the last refresh observed,
+// the same one its latest EventTransport carried. A consumer that lost that
+// event to a full queue reconciles against it.
+func (b *BlueZ) UsableA2DPTransport() (path, state string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.transportPath), b.transportState
 }
 
 // transportVolumeSignal matches the PropertiesChanged BlueZ emits when the
@@ -2100,6 +2257,7 @@ func controlMethod(cmd Command, playing bool) string {
 func mediaChanged(prev, next MediaState) bool {
 	return prev.Present != next.Present ||
 		prev.Playing != next.Playing ||
+		prev.Resumable != next.Resumable ||
 		prev.DeviceAddress != next.DeviceAddress ||
 		prev.DeviceName != next.DeviceName ||
 		prev.Title != next.Title ||

@@ -32,11 +32,10 @@ type Frontend struct {
 	mel *Mel
 	net *streamNet
 
-	pending []float64
-	frames  []float32 // flat mel history covering [base, total), MelBins per frame
-	base    int       // absolute frame index of frames[0]
-	total   int       // absolute number of frames produced
-	next    int       // absolute frame index at which the next window ends
+	frames []float32 // flat mel history covering [base, total), MelBins per frame
+	base   int       // absolute frame index of frames[0]
+	total  int       // absolute number of frames produced
+	next   int       // absolute frame index at which the next window ends
 }
 
 // NewFrontend builds both stages from the embedded assets.
@@ -58,7 +57,6 @@ func NewFrontend(a *Assets) (*Frontend, error) {
 func (f *Frontend) Reset() {
 	f.mel.Reset()
 	f.net.reset()
-	f.pending = f.pending[:0]
 	f.frames = f.frames[:0]
 	f.base = 0
 	f.total = 0
@@ -72,14 +70,15 @@ func (f *Frontend) Feed(samples []int16) [][]float32 {
 	if len(samples) == 0 {
 		return nil
 	}
-	for _, s := range samples {
-		f.pending = append(f.pending, float64(s))
-	}
-	newFrames := f.mel.Feed(f.pending)
-	f.pending = f.pending[:0]
+	// New mel frames are appended straight to the history, which then covers
+	// [base, total+new). f.total counts the frames already examined for a
+	// completed window; a window ends exactly at f.total, so it never reads a
+	// frame the loop has not reached.
+	start := len(f.frames)
+	f.frames = f.mel.appendPCM(f.frames, samples)
+	newFrames := (len(f.frames) - start) / MelBins
 	var out [][]float32
-	for _, frame := range newFrames {
-		f.frames = append(f.frames, frame...)
+	for range newFrames {
 		f.total++
 		if f.total != f.next {
 			continue
@@ -88,13 +87,13 @@ func (f *Frontend) Feed(samples []int16) [][]float32 {
 		window := f.frames[off : off+WindowFrames*MelBins]
 		out = append(out, f.net.window(window))
 		f.next += WindowStep
-		// Keep only the frames future windows can still need. Trimming per
-		// emission, not per feed, keeps the mel history bounded even when a
-		// caller hands over a long recording in one call.
-		if keep := f.next - WindowFrames; keep > f.base {
-			f.frames = append(f.frames[:0], f.frames[(keep-f.base)*MelBins:]...)
-			f.base = keep
-		}
+	}
+	// Keep only the frames future windows can still need. Trimming once per
+	// call keeps the copy linear in the input even when a caller hands over a
+	// long recording in one call (all of whose frames are already appended).
+	if keep := f.next - WindowFrames; keep > f.base {
+		f.frames = append(f.frames[:0], f.frames[(keep-f.base)*MelBins:]...)
+		f.base = keep
 	}
 	return out
 }

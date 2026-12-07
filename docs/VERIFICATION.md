@@ -119,6 +119,18 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   loop stay at or below the canonical gain, and the limiter holds the bus below 0.95 FS. Fat uses
   the separately recovered stock PulseAudio curve; the above taper values do not apply there.
   These are digital-output measurements; perceived loudness is unmeasured.
+- The playback queue bound is host-tested with controlled mixer ticks: each stream holds at most
+  750 ms (or 1 MiB) of input, writers block beyond it, a longer write is admitted piecewise, a
+  half-close drains every queued frame, and an abort discards the queue and unblocks writers and
+  control callers. Not yet observed on the unit.
+- Allocation guards (host): the mixer tick with three streams playing (44.1 kHz, 48 kHz float,
+  24 kHz ducked) allocates nothing; a capture chunk allocates one block for its raw and processed
+  PCM, plus one event per app capture. Device heap behaviour under these paths is not measured.
+- The polyphase resampler is host-measured against the previous linear interpolation on sine
+  tones (44.1 kHz input: 10 kHz droop −1.5 dB → 0.0 dB, images −20 dBc → −81 dBc; 96 kHz input:
+  a 30 kHz tone aliased at 0 dB → −73 dB), is bit-identical across write/pull splits and has
+  unity DC gain. Its CPU cost on the RK3308 is an estimate from host timing, not a device
+  measurement, and no listening test was made.
 - The PulseAudio sink pin and the fallback's cube-root compensation are host-tested; the real sink
   state and per-stream sink-input volume on the unit remain open (see [Open gates](#open-gates)).
 
@@ -201,6 +213,12 @@ Observed on the rev 4 hardware; these are integrated device outcomes, not host o
 - A sampled idle state reported 72 % CPU idle, daemon RSS 77 MiB, assistant 8.9 MiB and 17.8 MiB
   free on `/data`. The daemon log is capped at 500 KiB with older logs rotating to
   `/tmp/capsulad-logs` up to 2 MiB; wakeword recording and training refuse below 2 MiB free.
+  Since then the daemon writes only `ERROR` records to that file by default
+  (`-log-errors-to-disk`; `false` writes no file), each with up to 20 preceding records under a
+  4 KiB-per-error and 4 KiB-per-minute context budget (`-log-error-context`), and keeps the full
+  log in memory; that change is verified by host unit tests and one simulator run only, not yet
+  observed on the device. The watchdog's one-shot `fsync` before a reset is host-tested for
+  ordering only; whether it reaches NAND before the timer fires is unmeasured.
 
 ## Verified only on the simulator or host
 
@@ -208,6 +226,19 @@ No line here is a device result. Host tests exercise the real framework code, fa
 loopback transports and fixtures; they prove decisions and digital content, not Linux sandboxing,
 physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 
+- Log bus (host unit tests with controlled clocks and barriers only, not measured on the device):
+  the 6000-record ring appends in O(1) once full (about 0.2 µs per record on the host against
+  0.1-0.2 ms with the old shift); file writes run on one writer outside the bus lock, in ring
+  order, behind a bounded queue whose overflow is counted in the file; per-run app output
+  limiting (burst 200, 20 lines/s, summaries) keeps a 10,000-line/s app within its budget without
+  evicting framework records or blocking the app's pipe; identical consecutive records collapse
+  into exact `last message repeated N times` counts, flushed on Close; a slow `WatchLogs` reader
+  is told how many records it lost.
+- Clean shutdown of the built-in clock and ring (host daemon test and one simulator SIGTERM run):
+  their loopback streams ending because the daemon context was cancelled no longer count as stream
+  failures, so both runs end with EXITED "stopped" terminal events, no recovery is scheduled and
+  `capsulad.log` stays empty; before the fix every stop wrote four false `ERROR` lines. A stream
+  the server ends while the run is still wanted is still logged as `ERROR` and recovered.
 - The complete virtual backend covers segment display, RGB ring, contacts, keys and audio. The Go
   suites run with `-race` for the root module and the nested modules; the harness pinning and
   focused entry points are in [DEVELOPMENT.md](DEVELOPMENT.md#tests).
@@ -245,15 +276,89 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   app's ceiling survives extra streams, its fifth stream is `RESOURCE_EXHAUSTED`, the limiter holds
   the bus below 0.95 FS, the sink pin runs against a scripted `pactl`, and an architecture test
   rejects `WritePCM(` outside `mixLoop`.
+- Settings write-behind (host, controlled clock, `-race`): a 40-step volume ramp is accepted at
+  every step and written twice (one mid-ramp window, one final); an unchanged level writes nothing
+  but still advances the revision; Close flushes; a failed deferred write is retried and
+  converges; a synchronous commit carries the pending volume and a superseded timer cannot write;
+  a reopen without Close loses only the pending volume; readers and volume steps proceed while a
+  test-injected write is blocked on a barrier; `UserStore.View` makes 0 allocations. The UBIFS
+  fsync cost and a physical key ramp's write count are not measured on the unit.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
   assertion with one profile request per connection, the two-minute request window, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
   full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
   echo-suppressed display mirror.
+- Wake-word training in a separate child process (host only, macOS arm64): the real trainer run in
+  the child under the board's training envelope and in-process on a synthetic fixture produced a
+  byte-identical artifact (host child peak RSS about 47 MB on that small corpus; not a device
+  figure); a fast refusal is structurally identical on both paths; the job round-trips PCM and
+  options exactly and the child gets an empty environment; request cancellation, daemon shutdown
+  and the daemon timeout kill and reap the child, install nothing and remove its directory; a
+  self-SIGKILLed, panicking, silent, garbage-writing or wrong-run child and a foreign or mismatched
+  artifact end as `internal` failures; the RPC handler streams the child's progress and installs
+  its exact bytes. Linux-only parts (`PR_SET_PDEATHSIG`, per-thread nice/`SCHED_BATCH`,
+  `oom_score_adj`, `/proc/self/exe`) are cross-compiled, not executed; daemon/child memory and
+  training time on the RK3308 are open (see [WAKEWORD.md](WAKEWORD.md#training-process)).
+- The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
+  mode, block count, subband count, allocation method and rate at valid bitpools including the
+  edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
+  result. Over-budget bitpools (the former infinite loop, including misaligned cuts of the capture)
+  fail promptly, and the bit allocation terminates even with validation bypassed. A2DP payload
+  reassembly is covered with synthetic streams only (2, 3, 5 and 7 fragments, a lost middle
+  fragment, a duplicated start, an interleaved whole-frame packet, truncated and overlong
+  fragments, sequence wrap): reassembled frames decode bit-identically to the unfragmented stream
+  and a damaged frame is dropped without changing its neighbours. No source has yet been observed
+  fragmenting on the device. Four-subband decoding is compared with FFmpeg's decoder on FFmpeg-encoded
+  vectors (joint, stereo, mono; 4/8/12/16 blocks; 16/32/44.1/48 kHz) and on synthetic frames (SNR,
+  dual channel, bitpool 2): max 4 LSB and RMS 1.08 LSB, against max 6 LSB and RMS 1.60 LSB for the
+  8-subband path on the same kind of vectors. No source has been observed choosing 4 subbands on the
+  device. The A2DP reader
+  is covered on host socket pairs only: it parks on the runtime poller, `stop` ends it promptly,
+  transport EOF still stops the stream, an owner's close does not make the reader stop on its own,
+  a superseded stream's self-stop releases only its own transport handle and leaves the newer stream
+  installed, PCM decoded after a stop opens no new mixer stream, a decode-path panic becomes one log
+  line and a normal stop, and an unpolled descriptor falls back to a reusable 10 ms timer. Readiness
+  wake-ups on the real L2CAP transport are not yet observed on the device.
+- A2DP pause/resume is covered at host level against a fake BlueZ transport model (one owner per
+  transport object, Acquire refused while owned, a suspend that drops the owner without hanging up
+  the socket, a reconfiguration that replaces the object path), with a running simulator daemon:
+  a suspend ends the stream (queued audio drains, the handle is released once, the descriptor is
+  closed and its reader ends); a start on a new transport path, or on the same path, is acquired
+  and decoded SBC reaches the simulator output again with fresh receipt evidence; a suspend the
+  watcher never saw is converged from the following pending transport; a stale pending event for
+  the transport still owned keeps the stream; two pause/resume cycles leave exactly one stream,
+  one reader and no unreleased handle; and a shutdown during a transport swap releases both
+  handles. The manager publishes the transition to "no usable transport" as well as to a new one,
+  and packet receipts count as playback evidence only while the owned transport is present and
+  `active`, so a replaced or suspended transport falls back to `MediaPlayer1.Status`. How the
+  stock BlueZ on the device numbers transports across a source's suspend/start (same object or a
+  new one) and whether a suspended transport's descriptor ever reports hangup are not observed.
+- Paused Now Playing rows are covered at host level only. `internal/bluetooth` pins the
+  per-connection latch over BlueZ object trees (a phone that connects already paused with a track is
+  not resumable; AVRCP `playing` or an active transport latches it; `paused` and seek states stay
+  resumable, `stopped`/`error`, lost metadata and a disconnect do not; a reconnect starts unlatched;
+  command memory never latches) and that a remembered Play is confirmed by the peer's status. A
+  running simulator daemon with the fake A2DP transport model drives the Web UI's exact
+  `BluetoothMediaService.Command` calls over the socket: playing row, Pause (the phone suspends) →
+  `observed_paused` with title, artist, position and duration kept and the change published on
+  `WatchState`; Play → one AVRCP play sent and the row still paused until the phone acts; the phone
+  resumes on a reconfigured transport → acquired once, decoded audio on the simulator output,
+  `observed_playing`; two round trips leave one stream and no double release; a Play the phone
+  ignores leaves the row paused with no stream; a disconnect while paused removes it. The Web UI
+  package proves the projection against a fake framework: the paused Bluetooth row with Play, the
+  BLUETOOTH_MEDIA_PLAY command, the live flip to playing, no row for an idle connected phone,
+  application rows for playing/buffering/paused-with-Play but not stopped or paused-without-Play,
+  provider order equal to the circle key's priority, and the MCP assistant overview carrying
+  `PLAYBACK_PAUSED`. The SPA's pending-Play rule is a Node unit test; the rendered card, its
+  spinner and the 10 s fallback toast are not observed in a browser.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
+- Runner context resets are pinned at host level: each engine reset corresponds to an observed
+  discard event (capture gap, invalid frame, gate or mute/enablement transition after the runner
+  started, activation), so a runner started after enablement scores its first window without a
+  reset and the earliest detection after start and after unmute lands on the same hop.
 - A word compiled into the daemon is seeded byte-identically into a fresh model store, advertised
   live and unbound, refused when the store already exists, suppressed by an explicit `wakewords`
   list or a legacy artifact, and not resurrected after deletion and restart. These are host tests;
@@ -359,6 +464,37 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Linux arm64 cross-compile. No Amlogic unit was probed; the stock clock-panel vendor ioctl is
   unrecovered and reported `UNVERIFIED`. See
   [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux).
+- Physical writer pacing (host, simulator backend, `-race`): a scripted sequence on a manual
+  clock writes the same backend frames as the previous per-tick writer (explicit blanks with no
+  selection and after release, static frames once, brightness changes, effect samples equal to
+  the effect at its elapsed time); effect phase is unchanged across 16.6 ms, 33 ms and 1 s step
+  gaps; the real loop takes no step for 300 ms of static output, writes a content, settings
+  brightness or release change within 250 ms, samples an animation at about 30 steps/s, retries a
+  failed write without another event, and keeps the liveness gauge fresh at a quarter of a 400 ms
+  stall window with and without a presentation. Timed stock tables report their exact frame
+  boundaries. Wakeup rates on a device and physical frame timing under load are not measured.
+- `WatchRouting` (host, `-race`) follows router change notifications instead of a 4 Hz poll: it
+  sends the current state, each change within 100 ms, nothing while nothing changes (including a
+  recompute of another resource), and converges on the latest revision after a blocked send.
+- The Fat channel ring (host, fake sysfs tree, `-race`) keeps its 36 descriptors open, writes
+  only channels whose value changed with `pwrite` at offset 0, leaves a value changed behind its
+  back until its 1 s resync rewrites every channel, and after an injected write error, `Close` or
+  a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
+  reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
+  attributes and the resulting syscall rate are not observed on a unit.
+- App provenance: host tests cover the default (verifier-less) build reporting declared evidence
+  as `PROVENANCE_UNVERIFIED` with the executable digest, the `-tags provenance` build verifying a
+  genuine public-good Sigstore fixture and rejecting a wrong identity or digest, and the daemon
+  discarding (and repeating) a verification that overlapped a package swap. No `PROVENANCE=1`
+  daemon has run on a unit, and no shipped boot script passes `-trusted-root`.
+- The compressed embedded Web UI bundle is host-verified against the previous `http.FileServer`
+  handler for every bundle file and SPA route, with and without gzip acceptance, HEAD and an
+  identity range (status, `Content-Type`, `Cache-Control`, `Location`, decoded bytes). A browser
+  against a unit running this build has not been checked.
+- Argon2id memory return: `TestDeriveKeyReturnsWorkingMemory` measures Go-mapped heap after one
+  32 MiB derivation on the host — about 30-32 MiB above the pre-KDF baseline without the reclaim
+  (even after a GC), 0 MiB with it — and `TestReclaimCoalesces` bounds reclaims to one running
+  plus one queued pass. Device RSS after a login has not been measured on a unit.
 
 ## Environmental limits and unavailable paths
 
@@ -423,7 +559,10 @@ device, acoustic or optical gate.
    the adapter and whether a peer that abandoned A2DP recovers on the same link after the one
    profile request; confirm PA-module removal timing around an active source; and record real
    AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
-   connection cue once on the unit at an audible level.
+   connection cue once on the unit at an audible level. Pause a playing source from the Web UI,
+   resume it from the source, and confirm the resumed transport is acquired (the daemon logs the
+   suspended transport being released and the new stream starting), playback continues past the
+   source's suspend timeout, the Web UI card returns, and no transport is released twice.
 6. **mDNS on the device.** Save a label, confirm `.local` resolution, restart Avahi through the
    device init system and confirm re-adoption; verify a real write-time collision keeps the prior
    name with a visible error, an invalid label is rejected, and a Settings GET plus restart produces
@@ -488,6 +627,23 @@ device, acoustic or optical gate.
     refused, and that the framework bridge still cannot reach install, settings, pairing or other
     administrator methods. Host regressions cover the bus binding and bridge decisions; no
     device inter-app call is recorded.
+22. **Settings write-behind on flash.** On the unit, hold a volume key through a full sweep and
+    count `settings.json` replacements (e.g. `inotifywait -m` on the data directory, or the file's
+    inode/mtime sampled at 10 Hz): expect about one per second plus a final one, the file's
+    `master_volume` equal to the last level, and no output-loop or watchdog-beat stall while it
+    writes. Time one synchronous commit (file + directory fsync) on UBIFS/ext4, then `restart`
+    through the boot service right after a ramp and confirm the level survived.
+23. **Paused Now Playing card with a real phone.** On the unit with an iPhone (and one Android
+    phone): play → Pause on the Web UI card → the card stays, shows the track as paused with Play
+    and a frozen position, and the phone shows paused; Play on the card → the phone resumes, the
+    daemon logs the new transport being acquired, and the card turns to playing within a second
+    or two (no fallback toast). Pause on the phone itself → the card turns paused; resume on the
+    phone → playing. Disconnect the phone while paused → the card reads "Nothing is playing".
+    Connect a phone that is already paused (not playing since it connected) → no card. With two
+    phones connected, pause one and play the other → the card follows the playing one. Record
+    `busctl introspect org.bluez <player path>` while paused to confirm the phone keeps its
+    `MediaPlayer1` with `Status=paused` and its `Track`; a phone that drops the player on pause
+    shows no paused row, which is the documented limit.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 

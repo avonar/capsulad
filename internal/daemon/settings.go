@@ -519,7 +519,7 @@ func rgb(r, g, b uint8) backend.RGB { return backend.RGB{R: r, G: g, B: b} }
 // displayed value never drifts and the keypad steps stay exact. It reports
 // whether the value changed; a ramp uses that to stop at a bound.
 func (d *Daemon) adjustVolume(delta int) bool {
-	snap := d.user.Get()
+	snap := d.user.View()
 	pct := int(math.Round(snap.Values.MasterVolume*100)) + delta
 	if pct < 0 {
 		pct = 0
@@ -590,7 +590,14 @@ func (d *Daemon) setMuted(muted bool) {
 // The app owns its content and reasserts it only when the rendered signature
 // changed; explicit captures still take priority while held.
 func (d *Daemon) updateSystemRing() {
-	if d.builtins != nil && d.builtins.ring != nil {
-		d.builtins.ring.reassert()
+	if ring := d.systemRing(); ring != nil {
+		ring.reassert()
 	}
+}
+
+func (d *Daemon) systemRing() *builtinRing {
+	if d.builtins == nil {
+		return nil
+	}
+	return d.builtins.ring
 }

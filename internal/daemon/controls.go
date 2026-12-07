@@ -16,11 +16,20 @@ import (
 // a key press, an app call and an AVRCP event from racing into divergent
 // hardware states or bypassing the muted-indicator policy.
 
-// applyMasterVolume persists one validated master-volume level and applies it
-// to the local mixer immediately. The settings watcher also applies it, making
-// the call idempotent. volumeMu orders every canonical caller (physical keys,
-// Bluetooth adoption, the Web UI's audio control and the AirPlay 2 receiver), so
-// two identical requests cannot race into divergent durable or live states.
+// applyMasterVolume commits one validated master-volume level to the settings
+// store and applies it to the local mixer immediately. The settings watcher
+// also applies it, making the call idempotent. The store accepts a
+// master-volume-only commit without waiting for flash and writes it behind
+// (coalesced, at most one write per settings.VolumeFlushDelay), so a key ramp
+// is not paced by fsync.
+//
+// volumeMu orders the callers that commit and apply in one step (physical keys
+// and the Fat ring, Bluetooth adoption, the AudioService RPC used by the
+// AirPlay 2 receiver, the assistant's ControlSpeaker), so two requests cannot
+// race into divergent accepted or live states. SettingsService.UpdateSettings
+// (Web UI, MCP) does not take volumeMu: it only commits, and the settings
+// watcher then applies the newest accepted level under volumeMu through
+// applyLatestMasterVolume, which converges the mixer on the same value.
 func (d *Daemon) applyMasterVolume(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
 		return fmt.Errorf("volume must be a finite value in [0,1]")
@@ -30,12 +39,13 @@ func (d *Daemon) applyMasterVolume(v float64) error {
 	return d.applyMasterVolumeLocked(v)
 }
 
-// applyMasterVolumeLocked is the durable-write boundary. The caller holds
-// volumeMu from the mutation through the live apply, and v is already validated
-// as a finite [0,1] level. check runs under the settings store lock immediately
-// before the commit, so a queued request cannot persist after its context or
-// AirPlay run identity went away while it waited for an independent settings
-// writer.
+// applyMasterVolumeLocked is the commit boundary: the live level is applied
+// only after the store accepted it, so the mixer never runs ahead of the
+// accepted setting. The caller holds volumeMu from the mutation through the
+// live apply, and v is already validated as a finite [0,1] level. check runs
+// under the settings store lock immediately before the commit, so a queued
+// request cannot commit after its context or AirPlay run identity went away
+// while it waited for an independent settings writer.
 func (d *Daemon) applyMasterVolumeLocked(v float64) error {
 	return d.applyMasterVolumeCheckedLocked(v, nil)
 }
@@ -56,17 +66,18 @@ func (d *Daemon) applyLiveMasterVolumeLocked(v float64) {
 	d.applyBluetoothGain(v)
 }
 
-// applyLatestMasterVolume applies the newest durable master level to the mixer
-// and Bluetooth gain. The settings watcher can still be holding an older
+// applyLatestMasterVolume applies the newest accepted master level to the
+// mixer and Bluetooth gain. The settings watcher can still be holding an older
 // queued snapshot when a physical key, a Bluetooth report or the AirPlay
-// receiver has already committed a newer level; reading the durable value
+// receiver has already committed a newer level; reading the accepted value
 // under volumeMu keeps that queued snapshot from briefly restoring the older
-// level. The watcher's unrelated settings reconciliation stays outside the
-// lock.
+// level. "Accepted" is the store's in-memory committed state, which may be up
+// to one write-behind window ahead of settings.json. The watcher's unrelated
+// settings reconciliation stays outside the lock.
 func (d *Daemon) applyLatestMasterVolume() {
 	d.volumeMu.Lock()
 	defer d.volumeMu.Unlock()
-	d.applyLiveMasterVolumeLocked(d.user.Get().Values.MasterVolume)
+	d.applyLiveMasterVolumeLocked(d.user.View().Values.MasterVolume)
 }
 
 // restoreVolumeAfterFullSwipe undoes the leading volume step of a full-panel
@@ -207,7 +218,7 @@ func (d *Daemon) effectiveMicMutedLocked() bool {
 	}
 	software := false
 	if d.user != nil {
-		software = d.user.Get().Values.MicrophoneMuted
+		software = d.user.View().Values.MicrophoneMuted
 	}
 	return software || physicalMuted
 }

@@ -87,6 +87,15 @@ effect starts its phase anew. Publish the effect before taking the normal ring
 capture, and close it on completion or cancellation so the selected baseline
 returns. These presets do not bypass microphone visibility or routing checks.
 
+The framework, not the app, samples effects onto the hardware. A continuously animated built-in
+effect is written every 33 ms; a timed stock table is written at its own frame boundaries (no
+faster than 16.6 ms on RK3308 boards, 33 ms elsewhere); raw frames, blanks, faces, `static`,
+`ready`/`listening`/`speaking` without stock tables and a level palette are written once per
+content or brightness change. Every content update is picked up at once, but updates streamed
+faster than that interval are sampled rather than queued: only the newest content is written.
+Rendering depends on the effect's elapsed time only, so the write rate never changes an
+effect's phase.
+
 ### Readiness and lifetime
 
 - A presentation becomes **eligible** for routing when it receives its first valid content,

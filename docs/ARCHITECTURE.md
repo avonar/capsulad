@@ -113,8 +113,9 @@ the app bus — routed `MediaPlayerService.SkipNext`/`SkipPrevious` for an app p
 A software mixer makes master volume a ceiling on each app's contribution: the persisted 0–1
 volume is a control position mapped once to an exponential 60 dB taper (linear in dB, so 5% is
 about −57 dBFS) rather than used as a linear amplitude. Hot float input is clamped, one app may
-hold four concurrent streams, and a soft limiter (0.95 threshold, 5 ms attack, 150 ms release)
-holds the bus below full scale. The mixer fans out playback, ducks during a conversation, bounds
+hold four concurrent streams, each playback queue is bounded to 750 ms of audio with writer
+backpressure, non-48 kHz input is resampled by a 16-tap polyphase windowed-sinc filter, and a
+soft limiter (0.95 threshold, 5 ms attack, 150 ms release) holds the bus below full scale. The mixer fans out playback, ducks during a conversation, bounds
 capture queues and gates microphone capture on a visible, audible indication. The PulseAudio sink
 is pinned at unity so the mixer's tapered master is the only gain stage.
 
@@ -144,9 +145,16 @@ The Web UI "Now playing" panel lists the connected AVRCP source from the framewo
 `BluetoothMediaService` on the same socket — no system app and no reserved app id — and its
 transport buttons call that service's `Command`. The physical circle key and swipes use the same
 service when no media app is playing or paused, so a phone works with no media package installed.
-The panel is a strict now-playing projection: it lists only players reporting
-`PLAYBACK_PLAYING`, so a source that is connected but idle, paused or stopped adds no row (and no
-error card) even though it stays discoverable and controllable through the same service.
+The panel is a now-playing projection, not provider discovery: it lists a player that is playing
+or buffering, and one that is paused and resumable — an application player reporting
+`PLAYBACK_PAUSED` that advertises `MEDIA_PLAY`, or a Bluetooth source the framework reports as
+`observed_paused` (it was observed playing during its current connection, its AVRCP player is not
+stopped and it still carries its track). A paused row keeps its track and frozen position and
+offers Play, which resumes the source through the same command path; it goes away when the source
+stops, disconnects or loses its track. A source that is connected but never played in this
+connection, or is stopped, adds no row (and no error card) even though it stays discoverable and
+controllable through the same service. Providers are ordered by the circle key's target priority,
+so the card's default row and the key agree on which player is current.
 
 The Bluetooth stack is native: BlueZ adapter power, incoming-connections and discoverable policy,
 pairing-agent support, paired-device listing and unpair, AVRCP transport and absolute volume, and
@@ -208,6 +216,7 @@ brightness and an audible cue the mixer consumed and drained.
 
 On the RK3308 stock kernel the sandbox is mount-only: a mount namespace with a distinct UID, no
 user or network namespace, and no seccomp. Native apps are trusted code; provenance verification
-is evidence, not runtime isolation. Apps share the device network stack, so there is no
-per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
+is evidence, not runtime isolation, and the Sigstore verifier is only in a daemon built with
+`PROVENANCE=1` (the default build reports declared evidence as unverified). Apps share the
+device network stack, so there is no per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
 for the full boundary and [VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.

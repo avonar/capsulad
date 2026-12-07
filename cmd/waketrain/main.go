@@ -7,6 +7,12 @@
 //
 // The recordings are 16 kHz mono signed 16-bit PCM WAV, the same files the
 // device capture writes. Audio never leaves the machine.
+//
+// This is the offline developer tool, not the daemon's training path. The
+// daemon trains in a child process (internal/wakeword/trainworker) on the takes
+// its sample store selects, validates and installs the result, and defaults
+// the language to "ru"; this tool reads directories, writes -out and defaults
+// -language to "en".
 package main
 
 import (

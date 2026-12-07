@@ -22,6 +22,7 @@ import (
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
+	"capsulad/internal/manifest"
 	"capsulad/internal/provenance"
 	"capsulad/internal/settings"
 	"capsulad/internal/uichanges"
@@ -560,6 +561,69 @@ func TestProvenanceReadSerializesWithPackageSwap(t *testing.T) {
 	d.provMu.Unlock()
 	if !cached {
 		t.Fatal("provenance result was not cached for the installed package")
+	}
+}
+
+// Reading and hashing the executable runs outside pkgMu, so a launch or a
+// package operation is not held behind it. A verification that overlapped a
+// swap must not cache (or report) its result for the replaced tree: it is
+// repeated, and a caller that keeps losing that race gets Aborted.
+func TestProvenanceVerificationRunsOutsidePackageLock(t *testing.T) {
+	d, _, _ := newTestDaemon(t)
+	svc := &applicationService{d: d}
+	orig := verifyProvenance
+	t.Cleanup(func() { verifyProvenance = orig })
+
+	calls := 0
+	swapsLeft := 1
+	verifyProvenance = func(appID, appDir string, m *manifest.Manifest, cfg provenance.Config) provenance.Result {
+		calls++
+		if !d.pkgMu.TryLock() {
+			t.Error("verification ran while holding the package mutex")
+			return provenance.Result{AppID: appID}
+		}
+		detail := "fresh"
+		if swapsLeft > 0 {
+			swapsLeft--
+			// A replacement lands while this verification is reading the tree.
+			d.forgetProvenance(appID)
+			detail = "stale"
+		}
+		d.pkgMu.Unlock()
+		return provenance.Result{AppID: appID, Status: provenance.StatusNotProvided, Detail: detail}
+	}
+
+	got, err := svc.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Detail != "fresh" || calls != 2 {
+		t.Fatalf("detail=%q after %d verifications, want the post-swap result from 2", got.Detail, calls)
+	}
+	d.provMu.Lock()
+	cached := d.prov["test.probe"]
+	d.provMu.Unlock()
+	if cached.Detail != "fresh" {
+		t.Fatalf("cached detail = %q, want fresh", cached.Detail)
+	}
+
+	// A cached result is served without verifying again.
+	if _, err := svc.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"}); err != nil || calls != 2 {
+		t.Fatalf("cached read: err=%v calls=%d", err, calls)
+	}
+
+	// Every attempt overlaps a swap: bounded, Aborted, nothing cached.
+	d.forgetProvenance("test.probe")
+	calls, swapsLeft = 0, provenanceAttempts
+	_, err = svc.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
+	if status.Code(err) != codes.Aborted || calls != provenanceAttempts {
+		t.Fatalf("persistent swaps: err=%v calls=%d, want Aborted after %d", err, calls, provenanceAttempts)
+	}
+	d.provMu.Lock()
+	_, ok := d.prov["test.probe"]
+	d.provMu.Unlock()
+	if ok {
+		t.Fatal("a result verified across a swap was cached")
 	}
 }
 

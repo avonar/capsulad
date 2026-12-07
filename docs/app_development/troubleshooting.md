@@ -166,7 +166,7 @@ client call.
 | Visible indication lapsed, blank or too dim | `discontinuity` then `WATCHDOG_EXPIRED` | Keep the selected presentation non-blank, lit and updated (content older than 2 s stops counting; ring effects are exempt). |
 | Volume zero or global mute | Chunks withheld; `MICROPHONE_MUTED` on mute | Restore volume or unmute. |
 | Source read failure | `discontinuity=true` without client drops | Recoverable; resynchronize on the next chunk. Report the device log if it persists. |
-| Playback gaps | Progress stalls, `frames_queued` oscillating | Feed the playback stream steadily; `Write` blocks when the 32-chunk queue is full, which is expected backpressure. |
+| Playback gaps | Progress stalls, `frames_queued` oscillating | Feed the playback stream steadily; the daemon queues at most 750 ms per stream and then stops reading, which is expected backpressure; an SDK `Write` reports `BUSY` once its own queue is also full. |
 | Playback stops early | Stream closed before the tail | Half-close (`Close`) drains; `Abort` discards. Use `Close` when the last words matter. |
 | No audio at all | `GetAudioState.master_volume` is 0 or `microphone_muted=true` | Fix the device state. |
 
@@ -321,10 +321,12 @@ device's sandbox or hardware backends.
 | `capsulad-cli -data-dir $D app list` | Installed apps, versions and runtimes. |
 | `capsulad-cli -data-dir $D app runs <id>` | Run IDs, states (`APP_STARTING`, `APP_READY`, `APP_EXITED`, `APP_FAILED`), PIDs and detail. |
 | `capsulad-cli -data-dir $D logs -app <id> -n 100` | Recent structured records for the app and supervisor. |
+| `output lines suppressed from <app>` in the log | The app exceeded its output budget (burst 200 lines, then 20 lines/s for `stdout` and `stderr` together); the dropped lines are gone. Print less, or print a summary instead of a line per iteration. See [lifecycle](lifecycle.md#what-the-app-sees-as-logs). |
+| `last message repeated N times` in the log | N identical consecutive records were collapsed into this count; nothing else was hidden. |
 | `capsulad-cli -data-dir $D settings app <id>` | Current app settings and revision (masked values redacted). |
 | `capsulad-cli -data-dir $D settings show` | Device settings, including default apps and microphone state. |
 | `capsulad-cli -data-dir $D app provenance <id>` | Computed native-binary provenance status and detail. |
-| `$D/capsulad.log` | Full daemon log. |
+| `$D/capsulad.log` | Daemon `ERROR` records, each preceded by up to 20 records logged just before it — an app error's context holds that app's and the framework's records — bounded at 4 KiB per error and about 4 KiB of context per minute (`context omitted: budget exhausted` marks a withheld dump); absent with `-log-errors-to-disk=false`. Everything else, including most app output, is only in `capsulad-cli logs`, which reads the running daemon's memory and starts empty after a restart. |
 | `$D/app-settings/<app-id>/settings.json` | Stored settings and revision. |
 | `$D/apps/<app-id>` | Installed package tree. |
 | `$D/boot.log` | Boot hook and daemon start/stop history on the device. |

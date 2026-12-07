@@ -62,6 +62,7 @@ docker run --rm --platform linux/arm64 \
     -e MAX_GLIBC="$MAX_GLIBC" \
     -e NATIVE_TARGET="$NATIVE_TARGET" \
     -e BUILDROOT="$BUILDROOT" \
+    -e PROVENANCE="${PROVENANCE:-0}" \
     "$IMAGE" sh -ec '
         make _core GOOS=linux GOARCH=arm64 \
             PROFILE="$PROFILE" \
@@ -69,6 +70,7 @@ docker run --rm --platform linux/arm64 \
             MAX_GLIBC="$MAX_GLIBC" \
             NATIVE_TARGET="$NATIVE_TARGET" \
             BUILDROOT="$BUILDROOT" \
+            PROVENANCE="$PROVENANCE" \
             BINDIR="$BUILDROOT/bin" \
             LIBDIR="$BUILDROOT/lib" \
             INCLUDEDIR="$BUILDROOT/include"

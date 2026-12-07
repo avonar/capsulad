@@ -140,6 +140,7 @@ var AmlogicA113XStock = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
+	WakewordTraining: trainingWorkerBudget,
 	// The stock ambient-brightness curve for this board has not been measured.
 	// The framework policy curve is used so automatic brightness has a defined
 	// response; it makes no claim of matching the vendor agent.
@@ -258,5 +259,6 @@ var AmlogicA113XAlpine = Profile{
 		HeapLimitMB: 80,
 		GCPercent:   50,
 	},
-	Brightness: Simulator.Brightness,
+	WakewordTraining: trainingWorkerBudget,
+	Brightness:       Simulator.Brightness,
 }

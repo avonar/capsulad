@@ -235,3 +235,46 @@ func TestRainbowBrightnessIsAdditive(t *testing.T) {
 		}
 	}
 }
+
+// RingEffectSettle is what lets the output writer stop sampling a ring: it must
+// never call a frame fixed while RingFrame still changes it with time, and an
+// effect it calls animated must actually animate with its defaults.
+func TestRingEffectSettleMatchesRingFrame(t *testing.T) {
+	samples := []float64{0, 0.013, 0.1, 0.24, 0.26, 0.5, 0.97, 1.3, 2.05, 3.7, 7.9, 15.2}
+	for _, info := range Catalog(KindRingEffect, "") {
+		settle := RingEffectSettle(info.ID, nil)
+		var first []backend.RGB
+		changed := false
+		for _, at := range samples {
+			px, err := RingFrame(info.ID, nil, 12, at)
+			if err != nil {
+				t.Fatalf("%s: %v", info.ID, err)
+			}
+			if settle >= 0 && at < settle {
+				continue
+			}
+			if first == nil {
+				first = px
+				continue
+			}
+			for i := range px {
+				changed = changed || px[i] != first[i]
+			}
+		}
+		if settle >= 0 && changed {
+			t.Errorf("%s reports settle %v but its frame still changes", info.ID, settle)
+		}
+		if settle < 0 && !changed {
+			t.Errorf("%s reports a running animation but its frame never changes", info.ID)
+		}
+	}
+	if got := RingEffectSettle("system.ring.indicator", Params{"fade_in": 0.0}); got != 0 {
+		t.Fatalf("indicator without fade settle = %v", got)
+	}
+	if got := RingEffectSettle("system.ring.indicator", Params{"fade_in": 1.5}); got != 1.5 {
+		t.Fatalf("indicator fade settle = %v", got)
+	}
+	if got := RingEffectSettle("system.ring.nope", nil); got != 0 {
+		t.Fatalf("unknown effect settle = %v", got)
+	}
+}

@@ -1,261 +1,272 @@
 #include "textflag.h"
 
-// Batched convolution kernels. Each call computes every output channel for one
-// output time position, keeping the destination row in a vector register across
-// all input channels and taps. This removes the per-tap call and Go indexing
-// overhead that dominated the profile and avoids the read-modify-write of the
-// destination for every tap.
+// Packed convolution kernel, vectorised across output channels (see conv.go
+// for the layout and the accumulation-order argument).
 //
-// Accumulation order is bias, then (input channel, tap), matching convGeneric
-// and the portable kernels in conv.go.
+// One call computes every full block of convBlock=8 output channels for one
+// output position. Within a block the bin axis is tiled 4, 2 or 1 bins wide.
+// A tile keeps one accumulator register per (bin, four channels): 8, 4 or 2
+// independent FMLA chains. A layer exactly two bins wide (the deepest layers)
+// instead runs two blocks at a time, so it also has 8 chains. For each (input channel, tap) it loads the tile's
+// input bins as one vector, the block's 8 weights as two vectors (sequential,
+// post-incremented), and issues one by-element FMLA per accumulator:
+//
+//	acc[x][q] += w[ic][tap][4q:4q+4] * in(ic, tap, x)
+//
+// Every accumulator therefore sees bias, then (ic, tap 0, 1, 2) in order, with
+// fused multiply-add — the arithmetic of the original NEON kernels.
+//
+// The loads for the next tap are issued a full tap of FMLAs ahead of their
+// use, so an in-order core does not wait on them. Only V0-V7 and V16-V31 are
+// used: V8-V15 (callee-saved in the platform ABI) are never touched.
 
-// func convTimeNEON(dst, src, weights, bias []float32, inC, outC, inW, outW int)
+// FMLAE(d, n, m, i): Vd.4S += Vn.4S * Vm.S[i] (FMLA by element). The Go
+// assembler has no indexed form, so it is encoded directly:
+// 0 1 0 01111 1 0 L M Rm 0001 H 0 Rn Rd, index i = H:L.
+#define FMLAE(d, n, m, i) WORD $(0x4F801000 | (((i)&1)<<21) | ((m)<<16) | (((i)>>1)<<11) | ((n)<<5) | (d))
+
+// Four bins: accumulator for bin l, channel quad q is V(16+2l+q).
+#define TAP4(wa, wb, m) \
+	FMLAE(16, wa, m, 0); FMLAE(17, wb, m, 0); \
+	FMLAE(18, wa, m, 1); FMLAE(19, wb, m, 1); \
+	FMLAE(20, wa, m, 2); FMLAE(21, wb, m, 2); \
+	FMLAE(22, wa, m, 3); FMLAE(23, wb, m, 3)
+
+// Two bins: V16..V19.
+#define TAP2(wa, wb, m) \
+	FMLAE(16, wa, m, 0); FMLAE(17, wb, m, 0); \
+	FMLAE(18, wa, m, 1); FMLAE(19, wb, m, 1)
+
+// Two bins, sixteen channels (two blocks): bin l, quad q in V(16+4l+q).
+#define TAPP(wa, wb, wc, wd, m) \
+	FMLAE(16, wa, m, 0); FMLAE(17, wb, m, 0); \
+	FMLAE(18, wc, m, 0); FMLAE(19, wd, m, 0); \
+	FMLAE(20, wa, m, 1); FMLAE(21, wb, m, 1); \
+	FMLAE(22, wc, m, 1); FMLAE(23, wd, m, 1)
+
+// One bin: V16, V17.
+#define TAP1(wa, wb, m) \
+	FMLAE(16, wa, m, 0); FMLAE(17, wb, m, 0)
+
+// Store the eight channels of one bin (accumulators a, b) down a column of
+// the [oc][bin] output, starting at R23 and stepping one row (R9 bytes).
+#define STORECOL(a, b) \
+	VST1.P	a.S[0], (R23)(R9); \
+	VST1.P	a.S[1], (R23)(R9); \
+	VST1.P	a.S[2], (R23)(R9); \
+	VST1.P	a.S[3], (R23)(R9); \
+	VST1.P	b.S[0], (R23)(R9); \
+	VST1.P	b.S[1], (R23)(R9); \
+	VST1.P	b.S[2], (R23)(R9); \
+	VST1.P	b.S[3], (R23)(R9)
+
+// Transpose four bin accumulators (lanes = channels) into four channel rows
+// (lanes = bins) in V0..V3 and store them, advancing R23 by four rows.
+#define STORE4x4(a0, a1, a2, a3) \
+	VTRN1	a1.S4, a0.S4, V28.S4; \
+	VTRN2	a1.S4, a0.S4, V29.S4; \
+	VTRN1	a3.S4, a2.S4, V30.S4; \
+	VTRN2	a3.S4, a2.S4, V31.S4; \
+	VTRN1	V30.D2, V28.D2, V0.D2; \
+	VTRN1	V31.D2, V29.D2, V1.D2; \
+	VTRN2	V30.D2, V28.D2, V2.D2; \
+	VTRN2	V31.D2, V29.D2, V3.D2; \
+	VST1.P	[V0.S4], (R23)(R9); \
+	VST1.P	[V1.S4], (R23)(R9); \
+	VST1.P	[V2.S4], (R23)(R9); \
+	VST1.P	[V3.S4], (R23)(R9)
+
+// Tile prologue: input pointers for taps 0, 1, 2 at the tile's first bin,
+// weight pointer at the block start, input-channel counter.
+#define TILESTART \
+	MOVD	R13, R15; \
+	ADD	R8, R13, R19; \
+	ADD	R8, R19, R20; \
+	MOVD	R2, R21; \
+	MOVD	R4, R22
+
+// func convPackedNEON(dst, src, packed, bias []float32, inC, blocks, w, icStride, tStride int)
 //
-// kh=3, kw=1, no padding. weight layout is [oc][ic][ky].
-TEXT ·convTimeNEON(SB), NOSPLIT, $0-128
+// dst is [blocks*8][w]; input (ic, tap, x) is src[ic*icStride + tap*tStride + x];
+// packed is [blocks][inC][3][8]; bias has blocks*8 entries. inC, blocks and w
+// must be positive; the Go wrapper checks every bound.
+TEXT ·convPackedNEON(SB), NOSPLIT, $0-136
 	MOVD	dst_base+0(FP), R0
 	MOVD	src_base+24(FP), R1
-	MOVD	weights_base+48(FP), R2
+	MOVD	packed_base+48(FP), R2
 	MOVD	bias_base+72(FP), R3
 	MOVD	inC+96(FP), R4
-	MOVD	outC+104(FP), R5
-	MOVD	inW+112(FP), R6
-	MOVD	outW+120(FP), R7
-	CBZ	R5, doneT
+	MOVD	blocks+104(FP), R5
+	MOVD	w+112(FP), R6
+	MOVD	icStride+120(FP), R7
+	MOVD	tStride+128(FP), R8
 
-	LSL	$2, R6			// rowBytes
-	LSL	$2, R7, R25		// outW*4
-	MUL	R4, R6, R8		// position stride = inC*rowBytes
-	LSL	$1, R8, R23		// 2*position stride
-	MOVD	$12, R21
-	MUL	R21, R4, R24		// inC*12
-	MOVD	R0, R10			// dst row
-	MOVD	R2, R11			// weight row
+	LSL	$2, R7			// icStride in bytes
+	LSL	$2, R8			// tStride in bytes
+	LSL	$2, R6, R9		// output row bytes
+	MOVD	$96, R10
+	MUL	R4, R10, R10		// packed bytes per block: inC*3*8*4
+	LSL	$3, R9, R11		// output bytes per block: 8 rows
 
-ocLoopT:
-	LSR	$2, R7, R12		// full vector groups
-	AND	$3, R7, R13		// scalar tail lanes
-	MOVD	$0, R14			// byte offset within the row
+	// Two bins (the deepest layers): a two-bin tile over one block has only
+	// four accumulators, too few independent chains for an in-order core, so
+	// process blocks in pairs: two bins x sixteen channels = eight chains.
+	CMP	$2, R6
+	BNE	blockLoop
+pairLoop:
+	CMP	$2, R5
+	BLT	pairDone
+	VLD1	(R3), [V16.S4, V17.S4, V18.S4, V19.S4]	// bin 0 = bias
+	VLD1	(R3), [V20.S4, V21.S4, V22.S4, V23.S4]	// bin 1 = bias
+	MOVD	R1, R15
+	ADD	R8, R1, R19
+	ADD	R8, R19, R20
+	MOVD	R2, R21			// first block's weights
+	ADD	R10, R2, R24		// second block's weights
+	MOVD	R4, R22
+	VLD1.P	(R15)(R7), [V28.S2]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+	VLD1.P	32(R24), [V2.S4, V3.S4]
+pairIC:
+	VLD1.P	(R19)(R7), [V29.S2]
+	VLD1.P	32(R21), [V4.S4, V5.S4]
+	VLD1.P	32(R24), [V6.S4, V7.S4]
+	TAPP(0, 1, 2, 3, 28)
+	VLD1.P	(R20)(R7), [V30.S2]
+	VLD1.P	32(R21), [V24.S4, V25.S4]
+	VLD1.P	32(R24), [V26.S4, V27.S4]
+	TAPP(4, 5, 6, 7, 29)
+	SUBS	$1, R22
+	BEQ	pairLast
+	VLD1.P	(R15)(R7), [V28.S2]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+	VLD1.P	32(R24), [V2.S4, V3.S4]
+	TAPP(24, 25, 26, 27, 30)
+	B	pairIC
+pairLast:
+	TAPP(24, 25, 26, 27, 30)
+	MOVD	R0, R23
+	STORECOL(V16, V17)
+	STORECOL(V18, V19)
+	ADD	$4, R0, R23
+	STORECOL(V20, V21)
+	STORECOL(V22, V23)
+	ADD	R11, R0
+	ADD	R11, R0
+	ADD	R10, R2
+	ADD	R10, R2
+	ADD	$64, R3
+	SUB	$2, R5
+	B	pairLoop
+pairDone:
+	CBZ	R5, done
 
-gLoopT:
-	CBZ	R12, tailT
-	ADD	R1, R14, R19		// source lane group for ky=0, ic=0
-	MOVD	R11, R20
-	MOVD	R4, R15
-	MOVWU	(R3), R21
-	VMOV	R21, V4.S[0]
-	VDUP	V4.S[0], V0.S4		// accumulator = bias
+blockLoop:
+	VLD1	(R3), [V26.S4, V27.S4]	// the block's eight biases
+	MOVD	R0, R12			// output column of the current tile
+	MOVD	R1, R13			// input column of the current tile
+	MOVD	R6, R14			// bins left
 
-icLoopT:
-	FMOVS	(R20), F4
-	VDUP	V4.S[0], V1.S4
-	VLD1	(R19), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	FMOVS	4(R20), F4
-	VDUP	V4.S[0], V1.S4
-	ADD	R19, R8, R22
-	VLD1	(R22), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	FMOVS	8(R20), F4
-	VDUP	V4.S[0], V1.S4
-	ADD	R19, R23, R22
-	VLD1	(R22), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R15
-	CBNZ	R15, icLoopT
+x4Loop:
+	CMP	$4, R14
+	BLT	x2Tile
+	VMOV	V26.B16, V16.B16
+	VMOV	V27.B16, V17.B16
+	VMOV	V26.B16, V18.B16
+	VMOV	V27.B16, V19.B16
+	VMOV	V26.B16, V20.B16
+	VMOV	V27.B16, V21.B16
+	VMOV	V26.B16, V22.B16
+	VMOV	V27.B16, V23.B16
+	TILESTART
+	VLD1.P	(R15)(R7), [V6.S4]	// tap 0 of the first input channel
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+x4IC:
+	VLD1.P	(R19)(R7), [V7.S4]
+	VLD1.P	32(R21), [V2.S4, V3.S4]
+	TAP4(0, 1, 6)
+	VLD1.P	(R20)(R7), [V24.S4]
+	VLD1.P	32(R21), [V4.S4, V5.S4]
+	TAP4(2, 3, 7)
+	SUBS	$1, R22
+	BEQ	x4Last
+	VLD1.P	(R15)(R7), [V6.S4]	// tap 0 of the next input channel
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+	TAP4(4, 5, 24)
+	B	x4IC
+x4Last:
+	TAP4(4, 5, 24)
+	MOVD	R12, R23
+	STORE4x4(V16, V18, V20, V22)	// channels 0-3
+	STORE4x4(V17, V19, V21, V23)	// channels 4-7
+	ADD	$16, R12
+	ADD	$16, R13
+	SUB	$4, R14
+	B	x4Loop
 
-	ADD	R10, R14, R22
-	VST1.P	[V0.S4], 16(R22)
-	ADD	$16, R14, R14
-	SUB	$1, R12
-	B	gLoopT
+x2Tile:
+	CMP	$2, R14
+	BLT	x1Tile
+	VMOV	V26.B16, V16.B16
+	VMOV	V27.B16, V17.B16
+	VMOV	V26.B16, V18.B16
+	VMOV	V27.B16, V19.B16
+	TILESTART
+	VLD1.P	(R15)(R7), [V6.S2]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+x2IC:
+	VLD1.P	(R19)(R7), [V7.S2]
+	VLD1.P	32(R21), [V2.S4, V3.S4]
+	TAP2(0, 1, 6)
+	VLD1.P	(R20)(R7), [V24.S2]
+	VLD1.P	32(R21), [V4.S4, V5.S4]
+	TAP2(2, 3, 7)
+	SUBS	$1, R22
+	BEQ	x2Last
+	VLD1.P	(R15)(R7), [V6.S2]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+	TAP2(4, 5, 24)
+	B	x2IC
+x2Last:
+	TAP2(4, 5, 24)
+	MOVD	R12, R23
+	STORECOL(V16, V17)
+	ADD	$4, R12, R23
+	STORECOL(V18, V19)
+	ADD	$8, R12
+	ADD	$8, R13
+	SUB	$2, R14
 
-tailT:
-	CBZ	R13, nextOcT
-tailLoopT:
-	FMOVS	(R3), F0		// accumulator = bias
-	ADD	R1, R14, R19
-	MOVD	R11, R20
-	MOVD	R4, R15
-tailICT:
-	FMOVS	(R20), F1
-	FMOVS	(R19), F2
-	FMADDS	F2, F0, F1, F0
-	ADD	R19, R8, R22
-	FMOVS	4(R20), F1
-	FMOVS	(R22), F2
-	FMADDS	F2, F0, F1, F0
-	ADD	R19, R23, R22
-	FMOVS	8(R20), F1
-	FMOVS	(R22), F2
-	FMADDS	F2, F0, F1, F0
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R15
-	CBNZ	R15, tailICT
-	ADD	R10, R14, R22
-	FMOVS	F0, (R22)
-	ADD	$4, R14, R14
-	SUB	$1, R13
-	CBNZ	R13, tailLoopT
+x1Tile:
+	CBZ	R14, nextBlock
+	VMOV	V26.B16, V16.B16
+	VMOV	V27.B16, V17.B16
+	TILESTART
+	VLD1.P	(R15)(R7), V6.S[0]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+x1IC:
+	VLD1.P	(R19)(R7), V7.S[0]
+	VLD1.P	32(R21), [V2.S4, V3.S4]
+	TAP1(0, 1, 6)
+	VLD1.P	(R20)(R7), V24.S[0]
+	VLD1.P	32(R21), [V4.S4, V5.S4]
+	TAP1(2, 3, 7)
+	SUBS	$1, R22
+	BEQ	x1Last
+	VLD1.P	(R15)(R7), V6.S[0]
+	VLD1.P	32(R21), [V0.S4, V1.S4]
+	TAP1(4, 5, 24)
+	B	x1IC
+x1Last:
+	TAP1(4, 5, 24)
+	MOVD	R12, R23
+	STORECOL(V16, V17)
 
-nextOcT:
-	ADD	R25, R10, R10
-	ADD	R24, R11, R11
-	ADD	$4, R3, R3
-	SUB	$1, R5
-	CBNZ	R5, ocLoopT
-doneT:
-	RET
-
-// func convFreqNEON(dst, src, weights, bias []float32, inC, outC, inW, outW, groups int)
-//
-// kh=1, kw=3, one padded bin on each side. weight layout is [oc][ic][kx].
-// groups is the number of full four-lane interior groups: the vectorised range
-// is x in [1, 1+4*groups), the scalar range is the rest. x=0 and the final lane
-// use only the taps that exist.
-TEXT ·convFreqNEON(SB), NOSPLIT, $0-136
-	MOVD	dst_base+0(FP), R0
-	MOVD	src_base+24(FP), R1
-	MOVD	weights_base+48(FP), R2
-	MOVD	bias_base+72(FP), R3
-	MOVD	inC+96(FP), R4
-	MOVD	outC+104(FP), R5
-	MOVD	inW+112(FP), R6
-	MOVD	outW+120(FP), R7
-	MOVD	groups+128(FP), R8
-	CBZ	R5, doneF
-
-	LSL	$2, R6			// rowBytes
-	LSL	$2, R7, R25		// outW*4
-	MOVD	$12, R21
-	MUL	R21, R4, R24		// inC*12
-	MOVD	R0, R10
-	MOVD	R2, R11
-
-ocLoopF:
-	// x = 0: kx=1 always, kx=2 only when outW > 1.
-	FMOVS	(R3), F0
-	MOVD	R4, R14
-	MOVD	R1, R19
-	MOVD	R11, R20
-x0LoopF:
-	FMOVS	4(R20), F1
-	FMOVS	(R19), F2
-	FMADDS	F2, F0, F1, F0
-	CMP	$1, R7
-	BEQ	x0skip2F
-	FMOVS	8(R20), F1
-	FMOVS	4(R19), F2
-	FMADDS	F2, F0, F1, F0
-x0skip2F:
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R14
-	CBNZ	R14, x0LoopF
-	FMOVS	F0, (R10)
-	CMP	$1, R7
-	BEQ	nextOcF
-
-	// Interior vectors: x starts at 1.
-	MOVD	$1, R13
-	MOVD	R8, R12
-	CBZ	R12, tailPrepF
-gLoopF:
-	SUB	$1, R13, R21
-	LSL	$2, R21
-	ADD	R1, R21, R19
-	MOVD	R11, R20
-	MOVD	R4, R14
-	MOVWU	(R3), R21
-	VMOV	R21, V4.S[0]
-	VDUP	V4.S[0], V0.S4
-icLoopF:
-	FMOVS	(R20), F4
-	VDUP	V4.S[0], V1.S4
-	VLD1	(R19), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	FMOVS	4(R20), F4
-	VDUP	V4.S[0], V1.S4
-	ADD	$4, R19, R22
-	VLD1	(R22), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	FMOVS	8(R20), F4
-	VDUP	V4.S[0], V1.S4
-	ADD	$8, R19, R22
-	VLD1	(R22), [V2.S4]
-	VFMLA	V2.S4, V1.S4, V0.S4
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R14
-	CBNZ	R14, icLoopF
-	LSL	$2, R13, R21
-	ADD	R10, R21, R22
-	VST1.P	[V0.S4], 16(R22)
-	ADD	$4, R13, R13
-	SUB	$1, R12
-	CBNZ	R12, gLoopF
-
-tailPrepF:
-	SUB	$1, R7, R23		// final x
-tailLoopF:
-	CMP	R23, R13
-	BGE	lastLaneF
-	FMOVS	(R3), F0
-	LSL	$2, R13, R21
-	ADD	R1, R21, R19
-	MOVD	R11, R20
-	MOVD	R4, R14
-tailICF:
-	FMOVS	(R20), F1
-	SUB	$4, R19, R22
-	FMOVS	(R22), F2
-	FMADDS	F2, F0, F1, F0
-	FMOVS	4(R20), F1
-	FMOVS	(R19), F2
-	FMADDS	F2, F0, F1, F0
-	FMOVS	8(R20), F1
-	FMOVS	4(R19), F2
-	FMADDS	F2, F0, F1, F0
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R14
-	CBNZ	R14, tailICF
-	LSL	$2, R13, R21
-	ADD	R10, R21, R22
-	FMOVS	F0, (R22)
-	ADD	$1, R13, R13
-	B	tailLoopF
-
-lastLaneF:
-	FMOVS	(R3), F0
-	LSL	$2, R23, R21
-	ADD	R1, R21, R19
-	MOVD	R11, R20
-	MOVD	R4, R14
-lastICF:
-	FMOVS	(R20), F1
-	SUB	$4, R19, R22
-	FMOVS	(R22), F2
-	FMADDS	F2, F0, F1, F0
-	FMOVS	4(R20), F1
-	FMOVS	(R19), F2
-	FMADDS	F2, F0, F1, F0
-	ADD	R6, R19, R19
-	ADD	$12, R20, R20
-	SUB	$1, R14
-	CBNZ	R14, lastICF
-	LSL	$2, R23, R21
-	ADD	R10, R21, R22
-	FMOVS	F0, (R22)
-
-nextOcF:
-	ADD	R25, R10, R10
-	ADD	R24, R11, R11
-	ADD	$4, R3, R3
-	SUB	$1, R5
-	CBNZ	R5, ocLoopF
-doneF:
+nextBlock:
+	ADD	R11, R0
+	ADD	R10, R2
+	ADD	$32, R3
+	SUBS	$1, R5
+	BNE	blockLoop
+done:
 	RET

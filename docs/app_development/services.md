@@ -111,9 +111,18 @@ activation carries what a turn needs).
 |---|---|---|
 | `GetSettings` | unary `SettingsSnapshot` | Current values and revision. |
 | `UpdateSettings` | unary `SettingsSnapshot` | Compare-and-swap partial update. |
-| `WatchSettings` | server stream `SettingsSnapshot` | Snapshot first, then each change. |
+| `WatchSettings` | server stream `SettingsSnapshot` | Snapshot first, then changes. Every snapshot is a whole state; a slow reader may skip intermediate revisions but always converges on the newest. |
 
 `SettingsSnapshot` = `{revision: uint64, values: UserSettings}`.
+
+A successful update is the accepted state: every reader, `WatchSettings` and the live device
+follow it at once. An update that changes anything other than `master_volume` is written to flash
+before it returns and fails without effect if the write fails. An update whose only effect is
+`master_volume` (and `AudioService.SetMasterVolume`, the keys, Bluetooth and assistant volume
+controls) is applied immediately and written behind, coalesced to at most one write per second and
+always written within about a second of the last change and on orderly shutdown; a power cut can
+lose only the volume set in that last second. Every accepted commit advances the revision, even
+one that sets the current value.
 
 `UserSettings`:
 
@@ -149,7 +158,7 @@ hostname, unknown field, more than eight wake words, a duplicate `model_id`) ret
 | RPC | Shape | Access | Purpose |
 |---|---|---|---|
 | `GetRouting` | unary `RoutingState` | any local caller | Selection and captures for one resource. |
-| `WatchRouting` | server stream `RoutingState` | any local caller | Revisions as they change. |
+| `WatchRouting` | server stream `RoutingState` | any local caller | The current state, then each new revision as it changes; a slow reader is sent the latest state, not every intermediate revision. |
 | `Capture` | request then server stream `CaptureEvent` | app identity | Acquire a temporary routing selection. |
 | `ReleaseCapture` | unary `ReleaseCaptureResponse` | app identity, own capture | Release explicitly. |
 | `ForceRelease` | unary `ForceReleaseResponse` | administrator | Release another owner's capture. |
@@ -205,7 +214,7 @@ has_valid_frame}` or `visibility{visible, reason}`.
 | `Capture` | request then server stream `CaptureAudioEvent` | app identity, indication required | Microphone PCM. |
 | `Playback` | bidi `PlaybackRequest` → `PlaybackEvent` | app identity | Speaker PCM. |
 | `GetAudioState` | unary `AudioState` | any local caller | Mixer and mute state. |
-| `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Persisted device volume position; the mixer applies the tapered gain. |
+| `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Device volume position, applied before the reply and persisted write-behind (see `SettingsService`); the mixer applies the tapered gain. |
 | `SetMicrophoneMuted` | unary `AudioState` | administrator | Persisted mute. |
 
 `AudioEndpointInfo` = `{endpoint_id, direction, supported_formats[], processing_tap}`.
@@ -317,6 +326,13 @@ client that only waits for the stream result does not hang:
 `{partition, index, sample_id, cause, detail}`, where `partition` is `word`, `room`, `speech` or
 `false_activation` and `index` is the 1-based position in the submitted selection for that
 partition (`sample_id` is empty; the trainer reports positions).
+
+The fit runs in a short-lived child process of the daemon; the stages, fractions, events and
+failure shapes are unchanged. A child that crashes or is killed by the system (for example out of
+memory), or returns output the daemon cannot verify, ends the run as an `internal` failure whose
+`detail` names what happened (`INTERNAL`); nothing is installed and the daemon keeps running. Besides
+the caller's own deadline, the daemon ends a run after 45 minutes with `DEADLINE_EXCEEDED`, and a
+daemon shutdown ends it with `CANCELLED`.
 
 Error codes: `INVALID_ARGUMENT` for an unusable or insufficient selection, `FAILED_PRECONDITION`
 for gate, policy, corpus or configuration refusals, `INTERNAL` for a trainer or artifact fault,
@@ -432,7 +448,10 @@ declared interfaces, and a Web UI provider needs `APP_READY`.
 verified_repository_id, verified_workflow, verified_commit_sha, verified_at_unix_ms,
 trusted_root_current}`. Status values are `PROVENANCE_NOT_PROVIDED`,
 `PROVENANCE_VERIFIED`, `PROVENANCE_VERIFICATION_FAILED`, `PROVENANCE_UNVERIFIED` and
-`PROVENANCE_UNSUPPORTED_RUNTIME`.
+`PROVENANCE_UNSUPPORTED_RUNTIME`; a daemon built without the Sigstore verifier (the default)
+reports declared evidence as `PROVENANCE_UNVERIFIED` (see
+[security.md](security.md#provenance-and-trust)). `GetBinaryProvenance` returns `NOT_FOUND` for
+an unknown app and `ABORTED` when package replacements keep overlapping the check; retry.
 
 ## ApplicationConfigurationService
 
@@ -545,7 +564,8 @@ Exposes the connected A2DP source's AVRCP state to apps.
 | `Command` | unary `BluetoothMediaState` | any local caller | `PLAY`, `PAUSE`, `TOGGLE`, `NEXT`, `PREVIOUS`. |
 
 `BluetoothMediaState` = `{present, playing, device_address, device_name, title, artist, album,
-duration_ms, position_ms, revision, detail, direction_known, direction_playing, observed_playing}`.
+duration_ms, position_ms, revision, detail, direction_known, direction_playing, observed_playing,
+observed_paused}`.
 For a supervised app caller `device_address` and `device_name` are empty; metadata fields remain.
 
 `playing` is the source-published AVRCP status. A source that exposes only `MediaControl1`, or
@@ -563,13 +583,32 @@ of `Command`: explicit `PLAY`, `PAUSE`, `NEXT` and `PREVIOUS` are applied as sen
 `observed_playing` answers the different question "is audio actually playing". It follows the
 resolved direction only when that direction is backed by this sink's packet receipts, the observed
 transport state, or `MediaPlayer1.Status`; for a backend that publishes only its exact state it
-follows `playing`. It is false when the only evidence is command memory (the daemon sent a command
-the source has not acted on) and whenever `present` is false. In particular, a stale cached
-`playing=true` after this daemon paused the source is not observed playback.
-A Now Playing surface uses this field: the Web UI overview and the MCP overview snapshot list the
-source only while `observed_playing` is true, so an acknowledged but unobserved Play does not
-create a row, while a `MediaControl1`-only source stays visible from receipt/transport evidence.
-Discovery and the physical key keep using the unfiltered source and `direction_playing`.
+follows `playing`. Packet receipts are evidence only while the transport this sink acquired is
+still present and `active`: after the source suspends its stream, or resumes it on a new transport
+object, the published status decides until the new transport is acquired and its packets arrive,
+so a resumed source is reported as playing again rather than as paused by a transport it left. It is false when the only evidence is command memory (the daemon sent a command
+the source has not acted on) and whenever `present` is false. A `PLAY` this daemon sent counts as
+soon as the source's own evidence (status, transport or receipts) agrees, without waiting for the
+two-second memory window. In particular, a stale cached `playing=true` after this daemon paused the
+source is not observed playback.
+
+`observed_paused` answers "is the source paused with something Play resumes". It is true when
+`present` is true, `observed_playing` is false, and the source was observed playing — its own
+AVRCP status or an active A2DP transport, never a command this daemon sent — at some point during
+its current connection, its `MediaPlayer1` still reports a `Status` other than `stopped` or
+`error`, and it still publishes track metadata (title, artist or album). The two fields are never
+both true. The observation is per connection: a disconnect clears it, so a phone that connects
+already paused while still reporting the previous session's track is neither playing nor paused
+until it plays again. A source that drops its `MediaPlayer1` while paused, reports `stopped`, or
+loses its metadata stops being `observed_paused`; there is no timeout otherwise. A simulator
+backend applies the same rule to its own exact state.
+A Now Playing surface uses these fields: the Web UI overview and the MCP overview snapshot list the
+source as playing while `observed_playing` is true and as paused (with Play) while
+`observed_paused` is true, and not at all otherwise, so an acknowledged but unobserved Play does
+not turn a row into playing, a merely connected phone adds no row, and a `MediaControl1`-only
+source stays visible from receipt/transport evidence while it plays. Discovery and the physical
+key keep using the unfiltered source and `direction_playing`. Both fields are additive: an older
+consumer that reads only `observed_playing` keeps its previous behaviour.
 
 
 `detail` is bounded display text, not playback state and not an error: it explains why a field is
@@ -616,7 +655,11 @@ no connected source is `FAILED_PRECONDITION`.
 `WatchLogsRequest` = `{app_id}`. An app may pass its own ID or empty (which is treated as its
 own); any other ID is `PERMISSION_DENIED`, and framework records stay administrator-only.
 
-`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`.
+`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`. The stream first
+replays the retained ring, then follows live records through a 128-record buffer; a reader that
+falls further behind loses records and is told so by a `logbus` `warn` record carrying the count.
+App output is rate limited and identical consecutive records are collapsed; see
+[lifecycle.md](lifecycle.md#what-the-app-sees-as-logs).
 `DiagnosticsSnapshot` = `{routed_resources[] (RoutingState), runs[] (AppRun),
 audio_streams[] ({stream_id, app_id, endpoint_id, input, indication_active,
 opened_monotonic_ns}), monotonic_time_ns}`.

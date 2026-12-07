@@ -132,7 +132,7 @@ func (f *fakeSinkBluetooth) AcquireA2DP(context.Context) (*bluetooth.A2DPTranspo
 	return nil, bluetooth.ErrNoTransport
 }
 
-func (f *fakeSinkBluetooth) ReleaseA2DP(context.Context) error { return nil }
+func (f *fakeSinkBluetooth) ReleaseA2DP(context.Context, *bluetooth.A2DPTransport) error { return nil }
 
 func (f *fakeSinkBluetooth) SetTrusted(context.Context, string, bool) error {
 	f.log.add("trust")

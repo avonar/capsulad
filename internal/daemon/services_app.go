@@ -63,34 +63,61 @@ func (s *applicationService) ListRuntimes(ctx context.Context, _ *frameworkv1.Li
 
 func (s *applicationService) GetBinaryProvenance(ctx context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
 	// The result describes exactly one package tree. A replacement sets the old
-	// tree aside and drops the cached result, so the lookup, the verification
-	// and the cache store all happen under the package mutex: otherwise a
-	// verification that began before a swap could observe a mixed tree and
-	// cache a stale result after the invalidation, and the daemon would keep
-	// reporting the old binary for the new package.
-	s.d.pkgMu.Lock()
-	defer s.d.pkgMu.Unlock()
-	app, ok := s.d.reg.Get(req.AppId)
-	if !ok {
-		return nil, status.Error(codes.NotFound, "application is not installed")
-	}
-	if app.Manifest.Entrypoint.Runtime == manifest.RuntimeBuiltin {
-		return &frameworkv1.BinaryProvenanceResult{
-			AppId: req.AppId, Status: frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED,
-			Detail: "compiled-in system application; there is no package binary to verify",
-		}, nil
-	}
-	s.d.provMu.Lock()
-	cached, ok := s.d.prov[req.AppId]
-	s.d.provMu.Unlock()
-	if !ok {
-		cached = provenance.Verify(app.Manifest.ID, app.Dir, app.Manifest, provenance.Config{TrustedRootPath: s.d.cfg.TrustedRootPath})
+	// tree aside, drops the cached result and advances provEpoch under pkgMu.
+	// The lookup and the epoch snapshot are taken under pkgMu, but reading and
+	// hashing the executable (tens of MiB for a native app) is not: pkgMu also
+	// serialises launch, restart, install and removal. A verification that
+	// overlapped a swap may have observed a mixed tree, so its result is
+	// discarded and the verification repeats against the new tree.
+	for attempt := 0; attempt < provenanceAttempts; attempt++ {
+		s.d.pkgMu.Lock()
+		app, ok := s.d.reg.Get(req.AppId)
+		if !ok {
+			s.d.pkgMu.Unlock()
+			return nil, status.Error(codes.NotFound, "application is not installed")
+		}
+		if app.Manifest.Entrypoint.Runtime == manifest.RuntimeBuiltin {
+			s.d.pkgMu.Unlock()
+			return &frameworkv1.BinaryProvenanceResult{
+				AppId: req.AppId, Status: frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED,
+				Detail: "compiled-in system application; there is no package binary to verify",
+			}, nil
+		}
 		s.d.provMu.Lock()
-		s.d.prov[req.AppId] = cached
+		cached, ok := s.d.prov[req.AppId]
+		epoch := s.d.provEpoch
 		s.d.provMu.Unlock()
+		s.d.pkgMu.Unlock()
+		if ok {
+			return provenanceProto(cached), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
+		res := verifyProvenance(app.Manifest.ID, app.Dir, app.Manifest, provenance.Config{TrustedRootPath: s.d.cfg.TrustedRootPath})
+
+		s.d.provMu.Lock()
+		current := s.d.provEpoch == epoch
+		if current {
+			s.d.prov[req.AppId] = res
+		}
+		s.d.provMu.Unlock()
+		if current {
+			return provenanceProto(res), nil
+		}
 	}
-	return provenanceProto(cached), nil
+	return nil, status.Error(codes.Aborted, "the package changed while its provenance was being checked; retry")
 }
+
+// provenanceAttempts bounds how often GetBinaryProvenance re-verifies when
+// package swaps keep overlapping it; a caller that loses every race gets
+// Aborted rather than a result for a tree that no longer exists.
+const provenanceAttempts = 3
+
+// verifyProvenance is provenance.Verify; tests replace it to observe or
+// interleave with the unlocked verification.
+var verifyProvenance = provenance.Verify
 
 func (s *applicationService) Launch(ctx context.Context, req *frameworkv1.LaunchRequest) (*frameworkv1.LaunchResult, error) {
 	if err := s.d.requireAdministrativeCaller(ctx, "launching an application is a local administrator operation"); err != nil {

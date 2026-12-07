@@ -190,6 +190,39 @@ func (a *StockRingAnimation) frame(pixels int, elapsed float64) ([]backend.RGB, 
 	return out, true
 }
 
+// frameWait is the time from elapsed to the next frame boundary of a timed
+// table; the boundary after the last frame is the loop's wrap to frame 0.
+func (a *StockRingAnimation) frameWait(elapsed float64) float64 {
+	position := math.Mod(elapsed, a.period)
+	i := sort.Search(len(a.times), func(i int) bool { return a.times[i] > position })
+	next := a.period
+	if i < len(a.times) {
+		next = a.times[i]
+	}
+	return next - position
+}
+
+// nextChange reports the seconds from elapsed until render can return a
+// different frame, mirroring render's selection exactly: a timed table
+// changes at its next frame boundary, an intro hands over at its end, and a
+// level-indexed palette changes only when its level argument does, which is
+// a content update rather than the passage of time.
+func (a *StockRingAnimation) nextChange(elapsed float64) (float64, bool) {
+	if a == nil || elapsed < 0 {
+		return 0, false
+	}
+	if a.intro != nil {
+		if elapsed < a.intro.period {
+			return math.Min(a.intro.frameWait(elapsed), a.intro.period-elapsed), true
+		}
+		elapsed -= a.intro.period
+	}
+	if a.levelIndexed {
+		return 0, false
+	}
+	return a.frameWait(elapsed), true
+}
+
 // render resolves one frame. A level-indexed palette selects its entry from
 // level in [0,1] and otherwise ignores elapsed time, after the optional intro.
 func (a *StockRingAnimation) render(pixels int, elapsed, level float64) ([]backend.RGB, bool) {
