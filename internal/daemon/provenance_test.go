@@ -462,7 +462,7 @@ func TestBinaryProvenanceReplacementCannotReuseEvidence(t *testing.T) {
 	}
 }
 
-func TestBinaryProvenanceNotConfigured(t *testing.T) {
+func TestBinaryProvenanceWithoutVerifierIsVisibleToCacheOnlyRead(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
@@ -470,8 +470,18 @@ func TestBinaryProvenanceNotConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "not configured") {
-		t.Fatalf("not configured = %v (%s)", res.GetStatus(), res.GetDetail())
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "unavailable") {
+		t.Fatalf("explicit check = %v (%s)", res.GetStatus(), res.GetDetail())
+	}
+	// The Web UI follows the explicit command with a cache-only snapshot. That
+	// read must show the same reason instead of the "not checked yet"
+	// placeholder, or the button appears to do nothing.
+	cached, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || cached.GetDetail() != res.GetDetail() {
+		t.Fatalf("cache-only read = %v (%s), want %q", cached.GetStatus(), cached.GetDetail(), res.GetDetail())
 	}
 }
 

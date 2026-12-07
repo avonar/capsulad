@@ -937,7 +937,7 @@ export interface Result {
   apiKey?: ApiKeyCreated;
   revoked?: Empty;
   wifi?: WifiResult;
-  provenanceChecked?: Empty;
+  provenanceChecked?: ProvenanceView;
 }
 export declare const Result: {
   readonly type: string;

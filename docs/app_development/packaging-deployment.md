@@ -187,8 +187,8 @@ live is never attempted.
 - Built-in system apps have no package directory and cannot be installed, replaced or removed.
 
 Installation verifies the archive's integrity (format, limits and, for the official catalog, its
-published checksum) and, when an online verifier is configured, makes one bounded provenance
-check on the exact staged artifact before the atomic swap. The check runs while the package is
+published checksum) and makes one bounded provenance check on the exact staged artifact before the
+atomic swap. The check runs while the package is
 still in its staging tree, never modifies that tree or the previous installation, and never
 changes app settings, launch, sandboxing or service access. An unavailable verifier or internal
 timeout yields unverified. Cancelling before commit leaves the previous installation untouched.
@@ -202,9 +202,9 @@ is never reused for a later package.
 
 A native executable package requires an explicit confirmation when the exact staged artifact has
 no actually readable attached `[github_attestation]` bundle and no successful externally verified
-official evidence. With no verifier configured, no official evidence can be obtained, so a native
-package with no readable attached bundle takes this path. The warning, shown in the Web UI and
-CLI, is:
+official evidence. When the verifier is unreachable, no official evidence can be obtained, so a
+native package with no readable attached bundle takes this path. The warning, shown in the Web UI
+and CLI, is:
 
 > This application is a binary executable without GitHub build attestations. Its source code and
 > build process cannot be independently verified, which may pose a risk to your privacy.
@@ -303,9 +303,9 @@ binaries and boot files are restored and the previous stack is restarted; a back
 be restored keeps the staging tree, which is named in the error. These transaction backups are
 not durable; retain the device backup separately.
 
-`capsulad-cli deploy` applies the install provenance policy without adding a per-app prompt. When
-a verifier is configured, it checks each bundled package before stopping the daemon and writes the
-outcome to the durable receipt after that package's individual commit. An unavailable check does
+`capsulad-cli deploy` applies the install provenance policy without adding a per-app prompt. It
+checks each bundled package against the built-in verifier before stopping the daemon and writes
+the outcome to the durable receipt after that package's individual commit. An unavailable check does
 not block the deployment or add a confirmation step. The installer passes the CLI's explicit
 non-interactive `-allow-unattested` for artifacts it selected from its SHA-pinned release bundle,
 and developer scripts that intentionally install unreviewed native builds do the same. These
@@ -331,7 +331,6 @@ under the operator's environment.
 | `/data/capsulad/apps/<app-id>` | Installed package. |
 | `/data/capsulad/app-settings/<app-id>/settings.json` | App settings and revision. |
 | `/data/capsulad/assets` | Shared asset store. |
-| `/data/capsulad/security/provenance-verifier` | Optional one-line online verifier origin. |
 | `/data/capsulad/security/provenance-installs/<app-id>.json` | Durable per-app install provenance receipt, bound to installed bytes; directory `0700`, files `0600`. |
 | `/data/capsulad/lib` | Native runtime (`libcapsulad`, `capsulad-native.json`, script hosts). |
 | `/data/capsulad/run/hal.sock` | Framework Unix socket (host path). |

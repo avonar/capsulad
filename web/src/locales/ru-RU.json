@@ -636,6 +636,8 @@
     "settingsFrameTitle": "Настройки {name}",
     "verifyProvenance": "Проверить происхождение сборки",
     "verifyingProvenance": "Проверка происхождения сборки…",
+    "provenanceCheckResult": "Происхождение сборки: {status}",
+    "provenanceCheckIncomplete": "Проверка происхождения сборки завершена, но результат не удалось отобразить",
     "verifyProvenanceFailed": "Не удалось проверить происхождение сборки"
   },
   "install": {

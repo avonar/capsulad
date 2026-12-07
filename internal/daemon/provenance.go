@@ -49,6 +49,10 @@ type provCacheEntry struct {
 	done     chan struct{}
 	result   *frameworkv1.BinaryProvenanceResult
 	previous *frameworkv1.BinaryProvenanceResult
+	// committed reports that result is the verdict this check produced for
+	// the installed identity, not a previous answer restored after an
+	// abandoned check. Explicit waiters announce only a committed result.
+	committed bool
 }
 
 // runningExecutablePath returns the path to open for the running core image.
@@ -97,6 +101,16 @@ func cloneProvenance(r *frameworkv1.BinaryProvenanceResult) *frameworkv1.BinaryP
 		VerifiedAtUnixMs:     r.GetVerifiedAtUnixMs(),
 		TrustedRootCurrent:   r.GetTrustedRootCurrent(),
 	}
+}
+
+// joinedResult returns the verdict a caller that waited on ent may announce,
+// or nil when that check committed none. A previous answer restored after an
+// abandoned check is not this check's verdict. The caller holds provMu.
+func joinedResult(ent *provCacheEntry) *frameworkv1.BinaryProvenanceResult {
+	if ent == nil || !ent.committed {
+		return nil
+	}
+	return cloneProvenance(ent.result)
 }
 
 // binaryProvenance answers one GetBinaryProvenance call. refresh=true always
@@ -160,7 +174,16 @@ func (d *Daemon) binaryProvenance(ctx context.Context, appID string, refresh boo
 			d.pkgMu.Unlock()
 			select {
 			case <-ch:
-				return d.binaryProvenance(ctx, appID, false)
+				// Return the outcome of the check this caller actually joined,
+				// never a later cache entry: a replacement install can publish
+				// its own receipt while this caller is blocked here.
+				d.provMu.Lock()
+				res := joinedResult(ent)
+				d.provMu.Unlock()
+				if res != nil {
+					return res, nil
+				}
+				return nil, status.Error(codes.Aborted, "the provenance check you waited for did not produce a verdict; check again")
 			case <-ctx.Done():
 				return nil, status.FromContextError(ctx.Err()).Err()
 			}
@@ -172,9 +195,24 @@ func (d *Daemon) binaryProvenance(ctx context.Context, appID string, refresh boo
 		return unverifiedProvenance(appID, "provenance has not been checked yet; select Verify in app details or run an explicit check"), nil
 	}
 	if d.prov == nil {
+		if err := ctx.Err(); err != nil {
+			d.provMu.Unlock()
+			d.pkgMu.Unlock()
+			return nil, status.FromContextError(err).Err()
+		}
+		// This build has no online verifier. Commit the defensive verdict so the
+		// cache-only refresh that follows an explicit check shows the reason
+		// instead of the "not checked yet" placeholder.
+		res := unverifiedProvenance(appID, "online provenance verification is unavailable in this build")
+		fresh := &provCacheEntry{app: app, done: make(chan struct{}), result: res}
+		close(fresh.done)
+		d.provCache[appID] = fresh
 		d.provMu.Unlock()
 		d.pkgMu.Unlock()
-		return unverifiedProvenance(appID, "provenance verification is not configured; set -provenance-verifier or CAPSULAD_PROVENANCE_VERIFIER"), nil
+		if (previous == nil || !provenanceEqual(previous, res)) && d.uiChanges != nil {
+			d.uiChanges.Publish(uichanges.Apps)
+		}
+		return cloneProvenance(res), nil
 	}
 	ent = &provCacheEntry{app: app, done: make(chan struct{}), previous: previous}
 	d.provCache[appID] = ent
@@ -224,6 +262,7 @@ func (d *Daemon) binaryProvenance(ctx context.Context, appID string, refresh boo
 		default:
 			ent.result = res
 			ent.previous = nil
+			ent.committed = true
 			published = true
 			// Persist in the same critical section that publishes the new
 			// completed verdict. Two explicit refreshes cannot then write
@@ -243,13 +282,13 @@ func (d *Daemon) binaryProvenance(ctx context.Context, appID string, refresh boo
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	if replaced {
-		return unverifiedProvenance(appID, "the application was replaced while its provenance was being checked; check again"), nil
+		return nil, status.Error(codes.Aborted, "the application was replaced while its provenance was being checked; check again")
 	}
 	if res == nil {
-		return unverifiedProvenance(appID, "the provenance check did not complete"), nil
+		return nil, status.Error(codes.Aborted, "the provenance check did not complete; check again")
 	}
 	if !published {
-		return unverifiedProvenance(appID, "the provenance result was superseded by a newer check; check again"), nil
+		return nil, status.Error(codes.Aborted, "the provenance result was superseded by a newer check; check again")
 	}
 	// Tell other open app-detail sessions when an explicit check changed the
 	// cached answer, including a verified result becoming unverified.

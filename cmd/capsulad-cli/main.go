@@ -144,7 +144,7 @@ Commands:
   app start ID [NAME=VALUE ...]  launch or deliver an invocation
   app stop RUN_ID                request graceful stop
   app runs [ID]                  list supervised runs
-  app provenance ID              check build provenance (requires a configured verifier)
+  app provenance ID              check build provenance (uses the built-in online verifier)
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings

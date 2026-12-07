@@ -96,47 +96,14 @@ func ValidateInstallConfirmation(o InstallOutcome, confirmedSHA string, allow bo
 	return nil
 }
 
-// ReadVerifierFile reads the optional persistent verifier origin from
-// <data-dir>/security/provenance-verifier. Empty means disabled.
-func ReadVerifierFile(dataDir string) (string, error) {
-	f, err := os.Open(filepath.Join(dataDir, "security", "provenance-verifier"))
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil {
-		return "", err
-	}
-	if len(b) > 4096 {
-		return "", errors.New("file exceeds 4096 bytes")
-	}
-	s := strings.TrimSpace(string(b))
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return "", errors.New("file must contain a single origin line")
-	}
-	return s, nil
-}
+// DefaultOrigin is the online build-provenance verifier used by the daemon and
+// the CLI. Verification is not configurable: there is no flag, environment
+// variable or data-dir file that changes or disables this origin.
+const DefaultOrigin = "https://capsulad-provenance.vercel.app"
 
-// ResolveVerifier builds the verifier client with the daemon and CLI shared
-// precedence: an explicit flag/environment value (including empty) wins;
-// otherwise the persistent file is used. A nil client means disabled.
-func ResolveVerifier(dataDir, explicitOrigin string, explicit bool) (*Client, error) {
-	origin := explicitOrigin
-	if !explicit && origin == "" {
-		var err error
-		origin, err = ReadVerifierFile(dataDir)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if strings.TrimSpace(origin) == "" {
-		return nil, nil
-	}
-	return NewClient(origin)
+// NewDefaultClient builds the verifier client for DefaultOrigin.
+func NewDefaultClient() (*Client, error) {
+	return NewClient(DefaultOrigin)
 }
 
 // CheckInstall evaluates a staged artifact.Package with the shared policy.

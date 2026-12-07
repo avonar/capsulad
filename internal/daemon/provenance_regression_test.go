@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,6 +39,25 @@ func TestProvenanceCacheOnlyDoesNotWaitForActiveCheck(t *testing.T) {
 	}
 }
 
+func TestJoinedProvenanceResultUsesOnlyThisChecksVerdict(t *testing.T) {
+	verdict := &frameworkv1.BinaryProvenanceResult{AppId: "test.probe", Status: frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED}
+	committed := joinedResult(&provCacheEntry{result: verdict, committed: true})
+	if committed == nil || committed.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
+		t.Fatalf("committed joined result = %v", committed)
+	}
+	// A previous answer restored after an abandoned check, or a replacement's
+	// receipt in a newer cache entry, is not the verdict of the check joined.
+	if got := joinedResult(&provCacheEntry{result: verdict, previous: verdict}); got != nil {
+		t.Fatalf("uncommitted joined result = %v, want none", got)
+	}
+	if got := joinedResult(&provCacheEntry{committed: true}); got != nil {
+		t.Fatalf("committed entry without a result = %v, want none", got)
+	}
+	if got := joinedResult(nil); got != nil {
+		t.Fatalf("nil entry = %v, want none", got)
+	}
+}
+
 func TestProvenanceReplacementDuringCheckDiscardsResult(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var blockOnce sync.Once
@@ -48,8 +66,15 @@ func TestProvenanceReplacementDuringCheckDiscardsResult(t *testing.T) {
 		writeVerified(w, r, "m4l3vich/capsulad", ".github/workflows/release-apps.yml")
 	})
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
-	results := make(chan *frameworkv1.BinaryProvenanceResult, 1)
-	go func() { r, _ := d.binaryProvenance(context.Background(), "test.probe", true); results <- r }()
+	type outcome struct {
+		res *frameworkv1.BinaryProvenanceResult
+		err error
+	}
+	results := make(chan outcome, 1)
+	go func() {
+		r, err := d.binaryProvenance(context.Background(), "test.probe", true)
+		results <- outcome{r, err}
+	}()
 	<-started
 	dir := packageDirForTest(t, "test.probe", "2.0.0", "replacement")
 	if _, err := installPackageDirForTest(t, d, context.Background(), dir); err != nil {
@@ -57,8 +82,9 @@ func TestProvenanceReplacementDuringCheckDiscardsResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(release)
-	if r := <-results; r.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED {
-		t.Fatalf("stale result %v", r)
+	got := <-results
+	if got.res != nil || status.Code(got.err) != codes.Aborted {
+		t.Fatalf("replacement outcome = %+v, %v; want Aborted with no result", got.res, got.err)
 	}
 }
 
@@ -110,27 +136,6 @@ workflow = ".github/workflows/release.yml@refs/tags/v1"
 				t.Fatalf("workflow=%q", r.GetVerifiedWorkflow())
 			}
 		})
-	}
-}
-
-func TestProvenanceVerifierStartupFile(t *testing.T) {
-	dir := t.TempDir()
-	security := filepath.Join(dir, "security")
-	if err := os.MkdirAll(security, 0700); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(security, "provenance-verifier")
-	for _, tc := range []struct {
-		body, want string
-		bad        bool
-	}{{"https://example.com\n", "https://example.com", false}, {"https://one\nhttps://two\n", "", true}, {strings.Repeat("x", 4097), "", true}} {
-		if err := os.WriteFile(p, []byte(tc.body), 0600); err != nil {
-			t.Fatal(err)
-		}
-		got, err := provenance.ReadVerifierFile(dir)
-		if (err != nil) != tc.bad || got != tc.want {
-			t.Fatal(fmt.Sprintf("got %q err %v", got, err))
-		}
 	}
 }
 

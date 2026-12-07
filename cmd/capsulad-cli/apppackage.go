@@ -486,7 +486,7 @@ func installOfflineAttempt(src, dataDir, socket, nativeLibDir, confirmed string,
 	if run := liveRun(dataDir, socket, m.ID); run != "" {
 		return nil, fmt.Errorf("app %s is running (run %s); stop it before replacing the package", m.ID, run)
 	}
-	out, err := checkInstallProvenance(resolveDataDir(dataDir), pkg)
+	out, err := checkInstallProvenance(pkg)
 	if err != nil {
 		return nil, err
 	}
@@ -548,19 +548,19 @@ func installOfflineAttempt(src, dataDir, socket, nativeLibDir, confirmed string,
 	return nil, nil
 }
 
-// provenanceVerifierForTest is set only by in-process CLI tests. Production
-// configuration has no way to supply it.
-var provenanceVerifierForTest func(dataDir, origin string, explicit bool) (*provenance.Client, error)
+// provenanceClientForTest is set only by in-process CLI tests. Production
+// always uses the fixed online verifier origin.
+var provenanceClientForTest func() (*provenance.Client, error)
 
-func checkInstallProvenance(dataDir string, pkg *artifact.Package) (provenance.InstallOutcome, error) {
-	// Match the daemon's configuration precedence: CAPSULAD_PROVENANCE_VERIFIER
-	// (including an explicit empty value) wins over the durable startup file.
-	origin, explicit := os.LookupEnv("CAPSULAD_PROVENANCE_VERIFIER")
-	resolve := provenance.ResolveVerifier
-	if provenanceVerifierForTest != nil {
-		resolve = provenanceVerifierForTest
+func defaultProvenanceClient() (*provenance.Client, error) {
+	if provenanceClientForTest != nil {
+		return provenanceClientForTest()
 	}
-	client, configErr := resolve(dataDir, origin, explicit)
+	return provenance.NewDefaultClient()
+}
+
+func checkInstallProvenance(pkg *artifact.Package) (provenance.InstallOutcome, error) {
+	client, configErr := defaultProvenanceClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := provenance.CheckInstall(ctx, client, pkg)

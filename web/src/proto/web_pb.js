@@ -523,7 +523,7 @@ export const SCHEMA = Object.freeze({
     { no: 12, name: "apiKey", kind: "message", type: "capsulad.web.v1.ApiKeyCreated" },
     { no: 13, name: "revoked", kind: "message", type: "capsulad.web.v1.Empty" },
     { no: 14, name: "wifi", kind: "message", type: "capsulad.web.v1.WifiResult" },
-    { no: 15, name: "provenanceChecked", kind: "message", type: "capsulad.web.v1.Empty" },
+    { no: 15, name: "provenanceChecked", kind: "message", type: "capsulad.web.v1.ProvenanceView" },
   ] },
   "capsulad.web.v1.RevokeApiKey": { name: "capsulad.web.v1.RevokeApiKey", fields: [
     { no: 1, name: "name", kind: "string" },

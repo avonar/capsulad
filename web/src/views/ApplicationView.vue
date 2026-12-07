@@ -176,14 +176,29 @@ async function verifyProvenance() {
   provenanceAbort = controller
   provenanceVerifying.value = true
   try {
-    await socket.request(
+    const result = await socket.request(
       { verifyProvenance: { appId } },
       { timeout: 25000, signal: controller.signal }
     )
     if (generation !== provenanceGeneration || props.appId !== appId) return
-    // Re-read through the revision-aware snapshot path. The command stored the
-    // result for the current installed identity; a replacement since the
-    // command is reflected as unchecked instead of splicing stale evidence.
+    // The acknowledgement carries this explicit check's verdict. Announce it
+    // and end the pending state now: the independent badge refresh below may
+    // stall, and canceling it must not hide an already-committed verdict.
+    const verdict = result?.provenanceChecked
+    provenanceVerifying.value = false
+    if (provenanceAbort === controller) provenanceAbort = null
+    if (!verdict) {
+      notify.warning(t('application.provenanceCheckIncomplete'))
+    } else {
+      const message = t('application.provenanceCheckResult', { status: provenanceLabel(verdict.status) })
+      const key = status(verdict.status)
+      if (key === 'verified') notify.success(message)
+      else if (key === 'verification failed') notify.error(message)
+      else notify.warning(message)
+    }
+    // Re-read through the revision-aware snapshot path so the badge follows
+    // the installed identity. A failure here is surfaced by the refresh
+    // watcher and cannot suppress the verdict announced above.
     await refresh()
   } catch (err) {
     if (controller.signal.aborted || generation !== provenanceGeneration) return

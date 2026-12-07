@@ -130,16 +130,11 @@ type Config struct {
 	// inject a fake; nil selects the Avahi-backed (or explicitly unsupported)
 	// manager for Platform.
 	DiscoveryServices discovery.ServiceManager
-	// ProvenanceVerifier is the HTTPS origin of the optional online
-	// build-provenance verifier. Empty disables verification: no host is
-	// trusted by default. An invalid value disables verification with a
-	// logged warning rather than changing any lifecycle behavior.
+	// ProvenanceVerifier is the online build-provenance verifier origin. The
+	// composition root sets it to provenance.DefaultOrigin; it stays internal
+	// so tests can leave it empty or point at a fixture server. Empty means no
+	// online verifier in this build.
 	ProvenanceVerifier string
-	// ProvenanceVerifierExplicit records that the composition root supplied
-	// the origin through a flag or environment variable. It makes an explicit
-	// empty value disable verification instead of falling back to the
-	// <data-dir>/security/provenance-verifier startup file.
-	ProvenanceVerifierExplicit bool
 }
 
 func DefaultConfig() Config {
@@ -526,11 +521,13 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		provCache:        map[string]*provCacheEntry{},
 		provTimeout:      provenanceRequestTimeout,
 	}
-	verifier, verifierErr := provenance.ResolveVerifier(cfg.DataDir, cfg.ProvenanceVerifier, cfg.ProvenanceVerifierExplicit)
-	if verifierErr != nil {
-		logs.Warnf("provenance", "", "verifier disabled: %v", verifierErr)
-	} else if verifier != nil {
-		d.prov = verifier
+	if cfg.ProvenanceVerifier != "" {
+		verifier, err := provenance.NewClient(cfg.ProvenanceVerifier)
+		if err != nil {
+			logs.Warnf("provenance", "", "verifier disabled: %v", err)
+		} else {
+			d.prov = verifier
+		}
 	}
 	if path, err := runningExecutablePath(); err == nil {
 		d.coreExecutable = path

@@ -80,7 +80,6 @@ func TestUnattestedConsent(t *testing.T) {
 }
 
 func TestOfflineConsentAndReceipt(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	archive := nativeCLIPackage(t, "test.cli.consent")
 	data := t.TempDir()
 	socket := shortSocketPath(t)
@@ -248,7 +247,6 @@ func TestConfirmationRequiredRejectsOtherErrors(t *testing.T) {
 }
 
 func TestAttachedEvidenceSkipsMissingPrompt(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	dir := filepath.Join(t.TempDir(), "pkg")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -293,7 +291,6 @@ repository = "example/app"
 }
 
 func TestEmptyDeclaredEvidenceStillPrompts(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	for _, bundle := range []string{
 		`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{},"messageSignature":{}}`,
 		`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":null,"dsseEnvelope":null}`,
@@ -355,7 +352,6 @@ func TestProvenanceTimeoutWithoutDigestAborts(t *testing.T) {
 }
 
 func TestDeclaredButMissingEvidenceStillPrompts(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	dir := filepath.Join(t.TempDir(), "pkg")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -419,12 +415,11 @@ func TestOfflineVerifiedPackageInstallsWithoutPrompt(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", srv.URL)
-	previous := provenanceVerifierForTest
-	provenanceVerifierForTest = func(string, string, bool) (*provenance.Client, error) {
+	previous := provenanceClientForTest
+	provenanceClientForTest = func() (*provenance.Client, error) {
 		return provenance.NewClientWithResponseKeyForTest(srv.URL, &key.PublicKey)
 	}
-	defer func() { provenanceVerifierForTest = previous }()
+	defer func() { provenanceClientForTest = previous }()
 	archive := nativeCLIPackage(t, "test.cli.verified")
 	data := t.TempDir()
 	nonterminal := false
@@ -446,7 +441,6 @@ func TestOfflineVerifiedPackageInstallsWithoutPrompt(t *testing.T) {
 }
 
 func TestAppInstallFlagParsing(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	archive := nativeCLIPackage(t, "test.cli.flags")
 	data := t.TempDir()
 	socket := shortSocketPath(t)
@@ -474,7 +468,6 @@ func TestAppInstallFlagParsing(t *testing.T) {
 }
 
 func TestOfflineChangedBytesAfterConfirmationAreRefused(t *testing.T) {
-	t.Setenv("CAPSULAD_PROVENANCE_VERIFIER", "")
 	archive := nativeCLIPackage(t, "test.cli.changed")
 	data := t.TempDir()
 	_, err := installOfflineAttempt(archive, data, shortSocketPath(t), "", strings.Repeat("f", 64), false)

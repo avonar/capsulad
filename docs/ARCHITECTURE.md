@@ -46,9 +46,9 @@ that commit still authenticates. After the commit the migration is one-way: down
 requires setting a new password on the older binary.
 
 The daemon launches the wakeword fitter only on request. Binary provenance is evidence, not
-isolation: the optional online verifier checks official first-party archive digests, the core
+isolation: the built-in online verifier checks official first-party archive digests, the core
 executable behind built-in Clock/Ring, or a third-party native package's declared bundle. An
-unreachable verifier leaves an app unverified. A configured verifier checks staged installs;
+unreachable verifier leaves an app unverified. The verifier checks staged installs;
 durable evidence is bound to the exact installation, and an unattested native package requires
 explicit confirmation. Neither evidence nor confirmation establishes runtime safety. See
 [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).

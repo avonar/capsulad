@@ -43,10 +43,9 @@ installed copy. See [manifest.md](manifest.md#validation-summary).
 
 - **Not provided** means no matching evidence was found, including an older first-party release
   or core that predates attestation. It is not an error and does not imply tampering.
-- **Unverified** means the check could not complete: no verifier is configured, the origin is
-  not a valid HTTPS URL, the verifier is unreachable or timed out, the response was invalid, or a
-  first-party archive could not be read. Check `-provenance-verifier` /
-  `CAPSULAD_PROVENANCE_VERIFIER`; an unreachable verifier is not a negative verdict.
+- **Unverified** means the check could not complete: the built-in verifier is unreachable or
+  timed out, the response was invalid, or a first-party archive could not be read. An unreachable
+  verifier is not a negative verdict.
 - **Verification failed** means the package's evidence did not hold: an attestation did not match
   the digest, repository, workflow or trusted root; `subject` is not the native entrypoint; or the
   declared bundle is missing, unreadable or not Sigstore-shaped. For a third-party package,

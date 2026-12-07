@@ -420,14 +420,14 @@ Semantics an app author can rely on:
 - The daemon serialises install/remove against `Launch`, so a process is never started from a
   package tree that is being replaced or removed.
 
-When an online verifier is configured, the daemon also makes one bounded provenance check on the
+The daemon also makes one bounded provenance check on the
 exact staged artifact before the swap. The check does not modify the staged tree, the previous
 installation or app settings; a verifier timeout, outage or unauthenticated response yields
 unverified. Cancellation before commit leaves the previous installation untouched. A native
 executable package whose staged artifact has no actually readable attached `[github_attestation]`
 bundle and no successful externally verified official evidence is refused before the swap unless
 the client acknowledges
-the exact staged digest. The evaluation also runs without a configured verifier; it then has no
+the exact staged digest. The evaluation also runs without a verifier client; it then has no
 external official evidence, so a native package with no readable attached bundle takes this path.
 The refusal is:
 
@@ -487,9 +487,12 @@ actual Git ref, otherwise it contains the workflow path alone.
 `GetBinaryProvenanceRequest` = `{app_id, refresh}`. All Web `TOPIC_APPLICATION` snapshots and
 watcher rebuilds are cache-only and never contact the verifier. App Details exposes a **Verify
 build provenance** button that sends the allowlisted `verify_provenance` WebSocket command and
-shows a cancellable pending state. Success returns `provenance_checked`, then the client always
-refreshes a cache-only snapshot rather than treating the acknowledgement as the status; watcher
-rebuilds carry ordered revisions so a stale rebuild cannot replace a newer snapshot.
+shows a cancellable pending state. Success returns the `provenance_checked` view, which the client
+announces directly, then refreshes a cache-only snapshot so the badge follows the installed
+identity; watcher rebuilds carry ordered revisions so a stale rebuild cannot replace a newer
+snapshot. If the installed identity changes or a newer check supersedes it before commit, the RPC
+returns `Aborted` and caches no verdict. A caller that joins an in-flight check gets that check's
+committed verdict, or `Aborted` if it committed none.
 `capsulad-cli app provenance ID` is the other explicit check. `refresh=true` always requests a
 fresh bounded check, with a singleflight shared by concurrent callers; `refresh=false` never waits
 on an in-flight verifier. A supervised app calling this RPC is served from cache even when it sets
@@ -497,11 +500,9 @@ on an in-flight verifier. A supervised app calling this RPC is served from cache
 check described above. A cached result is bound to the app's installed identity, so replacing the
 package does not reuse the previous app's evidence.
 
-The verifier origin comes from the explicit flag, then `CAPSULAD_PROVENANCE_VERIFIER`, then the
-single-line `<data-dir>/security/provenance-verifier` file; an explicitly empty flag or environment
-value disables verification and ignores the file. Only an HTTPS origin is accepted (plain HTTP
-only for a loopback test verifier); an invalid value warns and disables verification. No stock
-boot hook is changed.
+The verifier origin is fixed at `https://capsulad-provenance.vercel.app` and compiled into the
+daemon and the CLI; there is no flag, environment variable or data-directory file that changes or
+disables it.
 
 One check has a 12 s internal budget for local hashing plus the HTTP lookup, with at most two
 checks globally and one in flight per app. The explicit Web command uses a 20 s timeout and the
@@ -511,7 +512,7 @@ timeout while the caller remains reports `PROVENANCE_UNVERIFIED`, not a failed a
 Cache-only snapshots return the latest cached result and never retry it; an explicit check always
 re-evaluates. The daemon reads at most 768 KiB of bundle and hashes at most 256 MiB of executable.
 
-The status is computed on an explicit check through the opt-in online verifier configured above.
+The status is computed on an explicit check through the built-in online verifier above.
 Official first-party packages are checked by their canonical archive digest, built-in Clock and
 Ring by the core executable's attestation, and a third-party native package by the declared
 `[github_attestation]` bundle. `verified_repository` and `verified_repository_id` identify the
@@ -521,7 +522,7 @@ A `verified` response reports `PROVENANCE_VERIFIED`; a
 `not_found` response reports `PROVENANCE_NOT_PROVIDED`; `PROVENANCE_VERIFICATION_FAILED` means an
 attestation was found and rejected, the declared subject is not the native entrypoint, or a
 declared bundle is missing, unreadable or not Sigstore-shaped. An unavailable verifier, a timeout,
-an invalid response, no configured verifier or an unreadable first-party archive reports
+an invalid response or an unreadable first-party archive reports
 `PROVENANCE_UNVERIFIED`. Neither status is an error, and neither changes install, launch or
 service access. See [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md).
 

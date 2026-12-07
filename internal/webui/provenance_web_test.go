@@ -44,8 +44,12 @@ func TestVerifyProvenanceCommandRequestsRefresh(t *testing.T) {
 		}},
 	}})
 	res := conn.waitResult(t, 61)
-	if res.GetProvenanceChecked() == nil {
-		t.Fatalf("verify result = %+v, want provenance_checked", res)
+	checked := res.GetProvenanceChecked()
+	if checked == nil {
+		t.Fatalf("verify result = %+v, want a provenance view", res)
+	}
+	if checked.GetStatus() != "PROVENANCE_NOT_PROVIDED" {
+		t.Fatalf("verify status = %q, want the explicit verdict", checked.GetStatus())
 	}
 	env.back.mu.Lock()
 	defer env.back.mu.Unlock()

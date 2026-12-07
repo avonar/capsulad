@@ -84,30 +84,27 @@ feedback.
   An abrupt power loss before the write can restore the previous saved level. A volume-only write
   validates only the volume field, so a stale unrelated provider selection cannot block it.
 - **Build provenance.** App details show a status badge, detail, subject SHA-256 and, when known,
-  the verified caller/source repository, workflow and commit. Verification is opt-in through
-  the daemon's `-provenance-verifier` setting, `CAPSULAD_PROVENANCE_VERIFIER`, or a single
-  HTTPS-origin line in `<data-dir>/security/provenance-verifier`; the flag wins over the
-  environment, which wins over the file, and an explicitly empty flag or environment disables it.
-  Only an HTTPS origin is accepted (plain HTTP only for a loopback test verifier), an invalid value
-  warns and disables it, and no host is trusted by default.
+  the verified caller/source repository, workflow and commit. Verification always uses the fixed
+  HTTPS origin `https://capsulad-provenance.vercel.app`, compiled into the daemon and CLI; there is
+  no flag, environment variable or data-directory setting that changes or disables it.
   All `TOPIC_APPLICATION` snapshots and watchers show the cached result and never wait for the
   verifier. App Details provides a **Verify build provenance** button that requests one bounded
-  fresh check, shows a cancellable pending state, and returns `provenance_checked` on success; the
-  client then refreshes a cache-only snapshot and watcher revisions keep a stale rebuild from
-  replacing a newer view. `capsulad-cli app provenance` is the CLI equivalent. App launch and other
+  fresh check, shows a cancellable pending state, and returns the `provenance_checked` view on
+  success; the client announces that view, then refreshes a cache-only snapshot and watcher
+  revisions keep a stale rebuild from replacing a newer view. A check whose installed identity is
+  replaced or superseded before commit returns an error and caches no verdict. `capsulad-cli app provenance` is the CLI equivalent. App launch and other
   lifecycle actions never wait for it; only the bounded install-time check described below does.
   The check covers the canonical archive digest for an official first-party package, the core
   executable's attestation for built-in Clock and Ring, or the declared bundle for a third-party
   native package. A verified attestation shows **Verified**; no matching evidence (including an
   older release without attestation) shows **Not provided**; a rejected attestation or malformed
-  declared evidence shows **Verification failed**; an unconfigured or unreachable verifier shows
-  **Unverified**. Stored verified evidence is downgraded if its verifier is disabled or its origin
-  changes. These statuses never block launch or service access.
+  declared evidence shows **Verification failed**; an unreachable verifier shows **Unverified**.
+  Stored verified evidence is downgraded if its verifier origin or signing policy changes. These
+  statuses never block launch or service access.
   Verified provenance is evidence of build origin and integrity under the configured trust policy,
   not a promise that the software is safe. See [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
-- **Install provenance check and confirmation.** When an online verifier is configured, installing
-  or replacing a package runs one bounded check against the exact staged artifact before the
-  atomic swap. The check never modifies the staged tree, the previous installation or app
+- **Install provenance check and confirmation.** Installing or replacing a package runs one
+  bounded check against the exact staged artifact before the atomic swap. The check never modifies the staged tree, the previous installation or app
   settings; a verifier timeout, outage or unauthenticated response yields unverified.
   Cancelling before commit leaves the previous installation untouched. A successful install
   records the outcome durably against the exact installed bytes, outside the package directory.
@@ -118,8 +115,8 @@ feedback.
   requires explicit consent. No result changes launch, sandboxing, routing or service access.
   A native executable package whose exact staged artifact has no actually readable attached
   `[github_attestation]` bundle and no successful externally verified official evidence requires
-  an explicit confirmation in the Web UI and in the CLI; with no verifier configured, no external
-  official evidence can be obtained, so such a native package takes this path. The warning is
+  an explicit confirmation in the Web UI and in the CLI; when the verifier is unreachable, no
+  external official evidence can be obtained, so such a native package takes this path. The warning is
   exactly:
 
   > This application is a binary executable without GitHub build attestations. Its source code

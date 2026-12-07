@@ -37,7 +37,14 @@ func receiptResult(r provenance.Receipt) *frameworkv1.BinaryProvenanceResult {
 	case provenance.InstallVerificationFailed:
 		st = frameworkv1.ProvenanceStatus_PROVENANCE_VERIFICATION_FAILED
 	}
-	return &frameworkv1.BinaryProvenanceResult{AppId: r.AppID, Status: st, Detail: r.Detail, SubjectSha256Hex: r.SubjectSHA256, VerifiedRepository: r.VerifiedRepository, VerifiedRepositoryId: r.VerifiedRepositoryID, VerifiedWorkflow: r.VerifiedWorkflow, VerifiedCommitSha: r.VerifiedCommitSHA, VerifiedAtUnixMs: uint64(r.VerifiedAtUnixMS), TrustedRootCurrent: r.TrustedRootCurrent}
+	detail := r.Detail
+	if r.Status == provenance.InstallNotConfigured {
+		// Receipts written before the verifier became built in carry the old
+		// "not configured" wording; it no longer describes anything the user
+		// can change.
+		detail = "this installation was not checked online; select Verify to check now"
+	}
+	return &frameworkv1.BinaryProvenanceResult{AppId: r.AppID, Status: st, Detail: detail, SubjectSha256Hex: r.SubjectSHA256, VerifiedRepository: r.VerifiedRepository, VerifiedRepositoryId: r.VerifiedRepositoryID, VerifiedWorkflow: r.VerifiedWorkflow, VerifiedCommitSha: r.VerifiedCommitSHA, VerifiedAtUnixMs: uint64(r.VerifiedAtUnixMS), TrustedRootCurrent: r.TrustedRootCurrent}
 }
 func (d *Daemon) recordInstallProvenance(app *registry.App, out provenance.InstallOutcome) {
 	r := out.InstallReceipt(app.ID(), app.Manifest.Version)
@@ -102,7 +109,7 @@ func (d *Daemon) restoreInstallProvenance() {
 			continue
 		}
 		if r.Status == provenance.InstallVerified &&
-			(r.VerifierFingerprint == "" || r.VerifierFingerprint != d.prov.Fingerprint() ||
+			(d.prov == nil || r.VerifierFingerprint == "" || r.VerifierFingerprint != d.prov.Fingerprint() ||
 				r.SignerFingerprint == "" || r.SignerFingerprint != d.prov.SignerFingerprint()) {
 			r.Status = provenance.InstallUnavailable
 			r.Detail = "the saved verification used a different verifier or signing policy"

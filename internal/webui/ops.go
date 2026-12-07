@@ -335,13 +335,13 @@ func (s *Server) opVerifyProvenance(c opSink, reqID uint64, req *webv1.VerifyPro
 	// the browser request timeout.
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	_, err := frameworkv1.NewApplicationServiceClient(s.Conn).GetBinaryProvenance(ctx,
+	res, err := frameworkv1.NewApplicationServiceClient(s.Conn).GetBinaryProvenance(ctx,
 		&frameworkv1.GetBinaryProvenanceRequest{AppId: appID, Refresh: true})
 	if err != nil {
 		c.sendError(reqID, classifyError(err), rpcMessage(err))
 		return
 	}
-	c.sendResult(reqID, &webv1.Result{Value: &webv1.Result_ProvenanceChecked{ProvenanceChecked: &webv1.Empty{}}})
+	c.sendResult(reqID, &webv1.Result{Value: &webv1.Result_ProvenanceChecked{ProvenanceChecked: provenanceView(res)}})
 }
 
 func (s *Server) opLaunch(c opSink, reqID uint64, launch *webv1.LaunchApp) {

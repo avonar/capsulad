@@ -411,24 +411,3 @@ func TestReceiptStoresDoNotDropEachOthersWrites(t *testing.T) {
 		t.Fatal("app B's receipt missing")
 	}
 }
-
-func TestResolveVerifierReadsPersistentOrigin(t *testing.T) {
-	dir := t.TempDir()
-	if c, err := ResolveVerifier(dir, "", false); err != nil || c != nil {
-		t.Fatalf("missing config = %v err=%v", c, err)
-	}
-	sec := filepath.Join(dir, "security")
-	if err := os.MkdirAll(sec, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sec, "provenance-verifier"), []byte("https://verify.example\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := ResolveVerifier(dir, "", false)
-	if err != nil || c == nil || c.Fingerprint() == "" {
-		t.Fatalf("persistent config = %v err=%v", c, err)
-	}
-	if c2, err := ResolveVerifier(dir, "", true); err != nil || c2 != nil {
-		t.Fatalf("explicit disabled = %v err=%v", c2, err)
-	}
-}

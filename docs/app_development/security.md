@@ -355,16 +355,14 @@ workflow = ".github/workflows/release.yml"
 The manifest only **declares** evidence; it is not a permission and never changes what an app may
 do. On an explicit App Details check or `capsulad-cli app provenance ID`,
 `ApplicationService.GetBinaryProvenance` computes the subject digest locally and asks the
-configured online verifier to validate the attached bundle against the digest, `repository` and,
+built-in online verifier to validate the attached bundle against the digest, `repository` and,
 when set, the exact `workflow`. Snapshot and watcher rebuilds are cache-only. The executable and
-package contents are never uploaded. The verifier is opt-in through the explicit flag, then
-`CAPSULAD_PROVENANCE_VERIFIER`, then the single-line
-`<data-dir>/security/provenance-verifier` file; an explicitly empty flag or environment value
-disables it and ignores the file. Only an HTTPS origin is accepted (plain HTTP only for a loopback
-test verifier), an invalid value warns and disables verification, and an unset value contacts no
-host. No stock boot hook is changed. Official first-party packages need no declaration: their
-canonical archive digest is checked against evidence published by the official release workflow.
-Built-in Clock and Ring are checked against the core executable's attestation.
+package contents are never uploaded. The verifier origin is fixed at
+`https://capsulad-provenance.vercel.app` and compiled into the daemon and CLI; there is no flag,
+environment variable or data-directory file that changes or disables it. Official first-party
+packages need no declaration: their canonical archive digest is checked against evidence published
+by the official release workflow. Built-in Clock and Ring are checked against the core executable's
+attestation.
 
 The daemon accepts an online verdict only if it is signed by the pinned verifier key and bound
 to the current request. Unsigned or unauthenticated responses are treated as unavailable;
@@ -377,8 +375,8 @@ Third-party builds may use a reusable signer workflow in another repository whil
 caller repository and commit are verified separately; first-party kinds prohibit an external
 signer and pin the official repository, owner IDs, workflow and release-tag pattern.
 
-When a verifier is configured, install and replace make one bounded check of the exact staged
-artifact before the atomic swap. The check is evidence collection, not a trust gate: it does not
+Install and replace make one bounded check of the exact staged artifact against the built-in
+verifier before the atomic swap. The check is evidence collection, not a trust gate: it does not
 modify the staged tree or the previous installation. A verifier timeout or outage yields
 unverified; cancellation before commit leaves the previous installation untouched. No result
 changes launch, sandboxing, routing or service access. A successful install records the outcome
@@ -389,7 +387,7 @@ transferred to different bytes.
 
 A native executable package whose exact staged artifact has no actually readable attached
 `[github_attestation]` bundle and no successful externally verified official evidence requires an
-explicit operator confirmation in the Web UI and CLI. With no verifier configured, no external
+explicit operator confirmation in the Web UI and CLI. When the verifier is unreachable, no external
 official evidence can be obtained, so a native package with no readable attached bundle takes this
 path:
 

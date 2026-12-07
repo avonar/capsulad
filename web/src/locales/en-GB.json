@@ -636,6 +636,8 @@
     "settingsFrameTitle": "{name} settings",
     "verifyProvenance": "Verify build provenance",
     "verifyingProvenance": "Checking build provenance…",
+    "provenanceCheckResult": "Build provenance: {status}",
+    "provenanceCheckIncomplete": "Build provenance check completed, but the result could not be displayed",
     "verifyProvenanceFailed": "Build provenance check failed"
   },
   "install": {

@@ -240,11 +240,10 @@ Optional provenance declaration for a third-party native binary.
 | `repository` | string | — | Required. Expected repository identity, for example `org/repo`. |
 | `workflow` | string | `""` | Optional exact workflow declaration: `.github/workflows/<name>.yml`, optionally suffixed `@refs/heads/<branch>` or `@refs/tags/<tag>`. |
 
-The manifest only *declares* evidence; it never grants a permission. During installation, when
-an online verifier is configured, and on an explicit App Details check or
-`capsulad-cli app provenance`, the daemon computes the SHA-256 of `subject` locally and asks the
-configured online verifier to validate `bundle` against that digest, `repository` and,
-when set, `workflow`. The executable and package bytes are never sent. Workflow paths and refs are
+The manifest only *declares* evidence; it never grants a permission. During installation and on
+an explicit App Details check or `capsulad-cli app provenance`, the daemon computes the SHA-256 of
+`subject` locally and asks the built-in online verifier to validate `bundle` against that digest,
+`repository` and, when set, `workflow`. The executable and package bytes are never sent. Workflow paths and refs are
 matched exactly and case-sensitively; `repository` is case-insensitive. The declaration names the
 caller/source workflow; a build that uses a reusable workflow in another repository is acceptable
 because the verifier separately binds the signed caller repository and commit. The verifier

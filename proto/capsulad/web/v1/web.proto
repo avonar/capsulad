@@ -1001,7 +1001,7 @@ message Result {
     ApiKeyCreated api_key = 12;
     Empty revoked = 13;
     WifiResult wifi = 14;
-    Empty provenance_checked = 15;
+    ProvenanceView provenance_checked = 15;
   }
 }
 

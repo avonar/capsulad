@@ -1070,7 +1070,7 @@ func (d *deployment) apply() error {
 	}
 	provenanceByApp := make(map[string]provenanceResult, len(d.packages))
 	for _, pkg := range d.packages {
-		out, err := checkInstallProvenance(d.dataDir, pkg)
+		out, err := checkInstallProvenance(pkg)
 		provenanceByApp[pkg.Manifest.ID] = provenanceResult{out, err}
 	}
 	if (d.preAccept != nil || d.legacy != nil) && d.libSrc != "" {

@@ -1,6 +1,6 @@
 # Online provenance verification
 
-This page documents the optional online verifier used by `capsulad` to check build provenance
+This page documents the built-in online verifier used by `capsulad` to check build provenance
 against evidence published by this repository's GitHub release workflows. It covers the service
 layout, its HTTP protocol, how an administrator uses a verification result, and how anyone can
 audit the result independently.
@@ -266,44 +266,32 @@ evidence, not remote-execution proof.
 
 ## Using the verifier from `capsulad`
 
-The verifier is opt-in. Configuration precedence is explicit flag, then environment, then the
-durable data-directory file:
-
-```sh
-capsulad -data-dir /data/capsdemo -provenance-verifier https://capsulad-provenance.vercel.app
-# or
-CAPSULAD_PROVENANCE_VERIFIER=https://capsulad-provenance.vercel.app capsulad -data-dir /data/capsdemo
-# or one HTTPS origin line in the data directory
-printf '%s\n' https://capsulad-provenance.vercel.app \
-  > /data/capsdemo/security/provenance-verifier
-```
-
-The durable file is `<data-dir>/security/provenance-verifier`; it is the only persistent opt-in and
-no stock boot hook is changed. A stopped-daemon CLI install or deployment resolves the
-environment variable and then the durable file; it cannot see the daemon's command-line flag.
-With no flag, environment or file, no verifier is contacted and stored verified evidence is
-downgraded to unverified. An explicitly empty flag or environment value disables verification and
-ignores the file. The resulting value must be an HTTPS origin.
-Plain HTTP is accepted only for a loopback host, so a local test verifier can be used offline; it
-is never accepted for a remote origin. An invalid value — including plain `http` to a non-loopback
-host, a missing host, credentials in the URL, or an unparsable URL — logs a warning and disables
-verification; it never blocks startup, install, launch or any other lifecycle operation. There is
-no built-in or implied hostname: an unset configuration trusts no host.
+Verification is built in and always uses the fixed HTTPS origin
+`https://capsulad-provenance.vercel.app`. There is no flag, environment variable or data-directory
+file that changes or disables it: the origin is compiled into the daemon and the CLI, and a
+stopped-daemon CLI install or deployment uses the same origin without extra configuration.
 
 Every `capsulad` check requires a valid signature from the public key pinned in the binary
-and a matching per-request nonce, even for a loopback verifier. A missing, invalid, or replayed
-signature is treated as verifier unavailability, never as a verdict. The configured origin
-selects where requests go; it does not select or override the trusted key.
+and a matching per-request nonce. A missing, invalid, or replayed signature is treated as verifier
+unavailability, never as a verdict. The fixed origin selects where requests go; it does not select
+or override the trusted key. The client constructor still accepts plain HTTP only for a loopback
+test verifier; the production origin is never plain HTTP.
 
 All Web `TOPIC_APPLICATION` snapshots and their watcher rebuilds are cache-only: they read the
 identity-bound result and never contact the verifier. App Details exposes a **Verify build
 provenance** button that sends the allowlisted `verify_provenance` WebSocket command, shows a
 cancellable pending state, and requests one bounded fresh check. A successful check returns the
-`provenance_checked` result, after which the client always refreshes a cache-only snapshot; it
-does not treat the acknowledgement as the new status. Watcher rebuilds carry ordered revisions, so
-a stale rebuild cannot replace a newer snapshot in the browser. `capsulad-cli app provenance ID`
-is the other explicit check. `refresh=true` always requests a fresh bounded check, with a
-singleflight shared by concurrent callers; `refresh=false` never waits on an in-flight verifier. A
+`provenance_checked` view, which the client announces directly, and then refreshes a cache-only
+snapshot so the badge follows the installed identity. An explicit check always commits its verdict
+to the identity-bound cache, including an unavailable or defensive no-verifier verdict, so the
+snapshot shows the result instead of the previous placeholder. If the installed identity is
+replaced or a newer check supersedes it before commit, the RPC returns `Aborted` and commits no
+verdict; the caller checks again. A caller that joins an in-flight check gets that check's
+committed verdict, or `Aborted` if it committed none. Watcher rebuilds carry ordered revisions, so
+a stale rebuild cannot replace a newer snapshot in the browser.
+`capsulad-cli app provenance ID` is the other explicit check. `refresh=true` always requests a
+fresh bounded check, with a singleflight shared by concurrent callers; `refresh=false` never waits
+on an in-flight verifier. A
 supervised app calling `GetBinaryProvenance` is served from cache even if it sets `refresh`. App
 launch and other lifecycle actions never wait for the public verifier; the bounded install-time
 check described below is the one exception.
@@ -316,7 +304,7 @@ The status vocabulary is unchanged, and the mapping from the verifier response i
 | `not_found` | `PROVENANCE_NOT_PROVIDED` |
 | `verification_failed` | `PROVENANCE_VERIFICATION_FAILED` |
 | `unavailable`, timeout, invalid response | `PROVENANCE_UNVERIFIED` |
-| no verifier configured | `PROVENANCE_UNVERIFIED` |
+| verifier unavailable in this build | `PROVENANCE_UNVERIFIED` |
 | first-party subject or archive unreadable | `PROVENANCE_UNVERIFIED` |
 | declared third-party subject or bundle unreadable | `PROVENANCE_VERIFICATION_FAILED` |
 
@@ -344,19 +332,19 @@ refuse to launch an app based on provenance.
 
 ## Installation checks and confirmation
 
-When a verifier is configured, the daemon makes one provenance check during
+When a verifier is available, the daemon makes one provenance check during
 `ApplicationService.InstallApplication`, while the package is still in its staging tree and before
 the atomic swap. The staged tree has already been unpacked and validated; the daemon computes the
 same canonical artifact identity that a later app-details check uses and performs one bounded
-check against the configured verifier. It sends only the digest and, for a native package with a
+check against the built-in verifier. It sends only the digest and, for a native package with a
 declaration, the declared repository, workflow and bundle; package and executable bytes are never
 uploaded. The check does not modify the staged tree, the manifest, the previous installation or app
 settings. A verifier timeout or outage yields unverified, not a negative verdict. Cancellation
 before commit leaves the installed package unchanged. Provenance is not a launch or safety gate.
 Installation remains an integrity and format gate; evidence itself never decides installation,
-though a native artifact without readable evidence requires explicit operator consent. With no
-verifier configured, no install-time network request is made; the local evidence decision still
-runs and can require confirmation.
+though a native artifact without readable evidence requires explicit operator consent. If no
+verifier client is available in this build, no install-time network request is made; the local
+evidence decision still runs and can require confirmation.
 
 A native package with a readable `[github_attestation]` declaration is checked against the bundle
 it ships. A package without one is checked as an official first-party archive by its canonical
@@ -374,9 +362,9 @@ origin, credentials or package paths. A receipt write failure does not undo the 
 the install remains valid, and after restart the missing receipt is shown as unverified. After
 restart the app ID, version and canonical digest are checked locally in the background against the
 installed tree before display; startup does not contact the verifier.
-Stored verified evidence is bound to the configured verifier origin and the pinned response
-signing policy. Disabling the verifier, changing its origin or signing key, or upgrading from
-unsigned receipts downgrades the saved verdict to unverified. Run a fresh check to replace it.
+Stored verified evidence is bound to the verifier origin and the pinned response signing policy.
+Changing that origin or signing key, or upgrading from unsigned receipts, downgrades the saved
+verdict to unverified. Run a fresh check to replace it.
 Deploy the signed API before rolling out clients that require it. A signing-key rotation must
 be coordinated with a client release that pins the replacement key.
 The record survives a daemon restart and a device reboot and is never reused for different bytes:
@@ -410,7 +398,7 @@ missing-evidence path; its attached evidence is evaluated instead. Only a bounde
 read Sigstore-shaped bundle counts as attached: a declaration alone or a missing or malformed
 bundle does not suppress the warning. An attached bundle that does not verify is recorded as
 verification failed; it does not itself block installation and does not trigger the
-missing-evidence warning. With no verifier configured, no external official evidence can be
+missing-evidence warning. When the verifier is unreachable, no external official evidence can be
 obtained.
 
 The confirmation is explicit in both operator interfaces. The Web UI and CLI show the warning and
@@ -687,7 +675,7 @@ are the deployment's own record.
 - GitHub and Sigstore availability, rate limits and trusted-root rotation can make a check
   `unavailable`. The device treats that as unverified, never as verified and never as a hard
   failure.
-- The service is optional. `capsulad` operates offline; provenance checks are skipped when the
-  online verifier is not configured.
+- The service can be unreachable. `capsulad` operates offline; a check that cannot reach the
+  fixed verifier reports `PROVENANCE_UNVERIFIED` and never blocks launch or service access.
 - The verifier holds no app permissions and cannot grant any. Verification does not change
   sandboxing, routing or service access.

@@ -39,7 +39,7 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `internal/websecurity` | self-signed TLS, PBKDF2-SHA256 password (legacy Argon2id verification), API keys, sessions |
 | `internal/webui`, `web` | HTTPS server, MCP frontend, embedded SPA and its protobuf WebSocket |
 | `provenance` | isolated Node 22.22.2+ online attestation verifier, its tests and Vercel deployment config |
-| `internal/provenance` | origin-bound client, install-time policy and durable per-app receipts for the optional online verifier |
+| `internal/provenance` | origin-bound client, install-time policy and durable per-app receipts for the built-in online verifier |
 | `internal/sounds` | embedded framework UI cues and their CC BY-SA `COPYING` |
 | `sdk/native` | Rust shared engine behind the C ABI: UDS gRPC, HTTP/TLS, remote gRPC, primitives, header and C example |
 | `sdk/go`, `sdk/rust`, `sdk/cpp` | bindings and examples over the shared library |
@@ -92,12 +92,13 @@ script, not in Make.
 Core bundles install `lib/capsulad-waketrain`; the daemon starts it only for training. When running
 from a build directory with a separate data directory, pass `-wakeword-trainer "$PWD/build/lib/capsulad-waketrain"`.
 
-Build provenance verification uses the optional online verifier in `provenance/`. The Web UI and
+Build provenance verification uses the built-in online verifier in `provenance/` at the fixed
+origin `https://capsulad-provenance.vercel.app`. The Web UI and
 `capsulad-cli app provenance` report a status and detail for installed apps: official first-party
 archives are checked by their canonical digest, built-in Clock/Ring by the core executable's
 attestation, and a native package by the bundle declared in its `[github_attestation]` table. The
-verifier is not a launch or safety gate. With a verifier configured, installs check the staged
-package before commit and retain the result for that exact installation across restart. Native
+verifier is not a launch or safety gate. Installs check the staged package before commit and
+retain the result for that exact installation across restart. Native
 packages without an actually readable attached bundle or successfully verified official evidence
 also require explicit confirmation; direct non-interactive CLI installs require `-allow-unattested`. See
 [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md) for the service setup, install protocol and audit.
@@ -416,7 +417,7 @@ requirement, stages the package under `<data-dir>/apps`, and renames it into pla
 existing installation becomes an atomic `update`; a live run must be stopped first. Built-in
 system apps have no package and cannot be installed, removed or shadowed.
 
-With an online verifier configured, a live or offline install checks the exact staged tree before
+A live or offline install checks the exact staged tree before
 commit and records the outcome in `<data-dir>/security/provenance-installs/<app-id>.json` after a
 successful swap. The receipt is bound to the installed digest and is ignored after replacement or
 removal. A native package without an actually readable attached GitHub bundle and without
@@ -875,15 +876,12 @@ simulator accepts no injected input.
 
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
-`-single-app <app-id>`, `-provenance-verifier <url>`, `-dev-admin`, `-mem-limit-mb` (default
+`-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default
 80 MiB soft heap), `-output-trace`, `-wakeword-trace`, `-watchdog`.
 
-`-provenance-verifier` accepts the HTTPS origin of the optional online verifier. Precedence is the
-flag, then `CAPSULAD_PROVENANCE_VERIFIER`, then one line in
-`<data-dir>/security/provenance-verifier`; an explicitly empty flag or environment value disables
-verification and ignores the file. Plain HTTP is accepted only for a loopback test verifier. An
-invalid value logs a warning and disables verification without affecting any lifecycle behavior.
-The durable file does not add a stock boot-hook change.
+Build provenance verification always uses the fixed HTTPS origin
+`https://capsulad-provenance.vercel.app`; there is no flag, environment variable or data-directory
+file that changes or disables it. The daemon and the CLI compile in the same origin.
 
 `-single-app <app-id>` is a launch policy for a dedicated speaker deployment: the daemon
 starts that application at boot — even when its manifest does not set `start_on_boot` or

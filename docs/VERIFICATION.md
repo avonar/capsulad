@@ -51,8 +51,8 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 
 ## Online provenance verifier
 
-This row is deliberately narrow. It records upstream and source evidence for the optional
-verifier, not a deployed-service result.
+This row is deliberately narrow. It records upstream and source evidence for the built-in
+verifier at its fixed origin, not a deployed-service result.
 
 ### Response authentication
 
@@ -70,7 +70,7 @@ verifier, not a deployed-service result.
   warning. Cancel left no installed package, receipt or staging tree. **Install anyway** installed
   it and wrote a digest-bound receipt. A native upload receiving a verified fixture response
   installed without a warning. App Details still showed Verified and the signer metadata after
-  restarting the daemon with the same configured verifier origin but no verifier listening.
+  restarting the daemon with the fixture verifier stopped.
 - **Fixture limit.** The loopback verifier checked a signed private GitHub fixture with pinned
   roots, but the harness substituted the new executable's digest into the verified response.
   The run proves the install, receipt, restart and UI behavior, not that GitHub attested the
@@ -118,6 +118,17 @@ verifier, not a deployed-service result.
   Cancelling an in-flight refresh preserved the previous **Verified** result and produced no late
   update. The fixture, process and browser tab were cleaned up. This is UI and fixture behavior; it
   is not signing proof, a real attestation result, Vercel execution or device behavior.
+- **Fixed origin and explicit-check visibility (host).** `provenance.DefaultOrigin` is
+  `https://capsulad-provenance.vercel.app`; the daemon and CLI compile it in with no flag,
+  environment variable or data-directory override. A daemon regression proves that an explicit
+  check without an online verifier commits an unverified verdict which a following cache-only
+  read for the same installed identity returns, rather than the "not checked yet" placeholder.
+  The Web command returns that verdict in `provenance_checked`, so the result announcement does
+  not depend on the snapshot refresh; the snapshot remains authoritative for the badge. A
+  replacement or superseded check returns `Aborted` and caches no verdict. These are host
+  results; no physical-device run was performed for this change. On 2026-12-07 the fixed origin
+  answered a signed `not_found` response for an all-zero digest, and that signature verified
+  against the pinned `response-signing.pub.pem`.
 - **Reported deployment-tooling evidence.** The deployment implementation reports deterministic
   archive comparisons, actionlint and pin checks, and a positive live smoke through the actual
   packaged Node handler. A real packaged verifier also passed build → `cmp` → extract smoke on the

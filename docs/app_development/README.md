@@ -252,7 +252,7 @@ The full walkthrough, including manifest fields, deployment bundles and rollback
 | [standard-contracts.md](standard-contracts.md) | `capsulad.contracts.clock.v1.ClockService`, `capsulad.contracts.ring.v1.RingService`, `capsulad.contracts.media.v1.MediaPlayerService`. |
 | [packaging-deployment.md](packaging-deployment.md) | Artifact format, the optional root `README.md` guide, packaging, install/update/remove, deployment bundles, simulator, versioning, rollback. |
 | [security.md](security.md) | Sandbox modes, filesystem view, sockets, what an app must never attempt, provenance, trust boundaries. |
-| [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md) | The optional online attestation verifier: install-time checks and confirmation, service setup, HTTP protocol, independent audit, deployment evidence and its limits. |
+| [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md) | The built-in online attestation verifier: install-time checks and confirmation, service setup, HTTP protocol, independent audit, deployment evidence and its limits. |
 | [troubleshooting.md](troubleshooting.md) | Symptom, cause and fix for the failures an app author actually hits. |
 
 ## Naming and conventions
