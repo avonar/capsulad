@@ -633,18 +633,36 @@
     "roleAssistant": "голосовой помощник",
     "defaultRole": "по умолчанию: {role}",
     "runsInBackground": "работает в фоне",
-    "settingsFrameTitle": "Настройки {name}"
+    "settingsFrameTitle": "Настройки {name}",
+    "verifyProvenance": "Проверить происхождение сборки",
+    "verifyingProvenance": "Проверка происхождения сборки…",
+    "verifyProvenanceFailed": "Не удалось проверить происхождение сборки"
   },
   "install": {
     "title": "Установить приложение",
     "catalogTitle": "Официальные приложения",
-    "catalogNames": { "airplay": "Приёмник AirPlay 2", "cadence": "Клиент Cadence", "dumbassistant": "Простой ассистент", "homeassistant": "Интеграция Home Assistant", "marusia": "Маруся", "opencapsula": "OpenCapsula", "pa": "Громкоговоритель", "radio": "Интернет-радио", "simon": "Повтори за Саймоном", "soundboard": "Звуковая панель" },
+    "catalogNames": {
+      "airplay": "Приёмник AirPlay 2",
+      "cadence": "Клиент Cadence",
+      "dumbassistant": "Простой ассистент",
+      "homeassistant": "Интеграция Home Assistant",
+      "marusia": "Маруся",
+      "opencapsula": "OpenCapsula",
+      "pa": "Громкоговоритель",
+      "radio": "Интернет-радио",
+      "simon": "Повтори за Саймоном",
+      "soundboard": "Звуковая панель"
+    },
     "catalogLoading": "Загрузка официальных приложений…",
     "catalogFailed": "Не удалось загрузить официальные приложения.",
     "catalogEmpty": "Нет совместимых официальных приложений.",
     "catalogVersion": "Версия {version}",
     "installedVersion": "Установлена {version}",
-    "catalogState": { "available": "Совместимо", "installed": "Установлено", "update": "Доступно обновление" },
+    "catalogState": {
+      "available": "Совместимо",
+      "installed": "Установлено",
+      "update": "Доступно обновление"
+    },
     "update": "Обновить",
     "stopFirst": "Приложение запущено. Остановите его на главной странице перед обновлением.",
     "selectedProvider": "Приложение выбрано как поставщик. При необходимости снимите выбор перед остановкой; настройки сохранятся.",
@@ -678,6 +696,11 @@
     "cancelInstall": "Отменить установку",
     "cancelled": "Установка отменена.",
     "failed": "Установка не удалась.",
+    "provenanceTitle": "Установка без подтверждения сборки",
+    "provenanceWarning": "Это приложение — исполняемый файл без подтверждений сборки GitHub. Его исходный код и процесс сборки невозможно независимо проверить, что может создавать риск для вашей конфиденциальности.",
+    "provenanceQuestion": "Вы уверены, что хотите установить {application_name}?",
+    "installAnyway": "Всё равно установить",
+    "thisApplication": "это приложение",
     "uploadProgress": "Ход загрузки"
   },
   "wakeword": {

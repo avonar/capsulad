@@ -59,8 +59,8 @@ ARCHIVE=$(ls "$ROOT"/build/apps/org.capsulad.pa-*.tar.gz | tail -n 1)
 rm -rf "$DATA"
 mkdir -p "$DATA"
 "$CLI" -data-dir "$DATA" auth init -password pa-e2e-pass -hostname localhost -ip 127.0.0.1 >/dev/null
-cli app install "$ARCHIVE" >/dev/null
-cli app install "$ROOT/apps/pa/tests/caller" >/dev/null
+cli app install "$ARCHIVE" -allow-unattested >/dev/null
+cli app install "$ROOT/apps/pa/tests/caller" -allow-unattested >/dev/null
 
 "$DAEMON" -platform simulator -data-dir "$DATA" -native-lib-dir "$LIB" \
   -dev-admin "$DATA/dev.sock" -log-file "$LOG" >"$OUT/daemon.out" 2>&1 &

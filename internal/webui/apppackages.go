@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -44,6 +45,35 @@ const packageUploadChunk = 64 << 10
 // request through the response controller, so no other route is affected.
 const packageUploadReadBudget = 10 * time.Minute
 
+// The daemon refuses a native package that carries no GitHub build evidence
+// with one typed FailedPrecondition. The browser turns that into a confirmed
+// retry: the same archive, with the digest the daemon validated, so a changed
+// file or URL cannot inherit an earlier consent.
+const (
+	provenanceConfirmationHeader = "X-Capsulad-Confirmed-Unattested-Sha256"
+	provenanceConfirmationCode   = "native_provenance_confirmation_required"
+	provenanceReason             = "NATIVE_PROVENANCE_CONFIRMATION_REQUIRED"
+	provenanceMetadataAppName    = "app_name"
+	provenanceMetadataDigest     = "artifact_sha256"
+)
+
+// packageProvenanceChallenge extracts the daemon's confirmation challenge.
+// Any other FailedPrecondition (a running app, a changed package) has no
+// ErrorInfo reason, so the browser does not confuse an ordinary conflict with
+// a consent prompt.
+func packageProvenanceChallenge(err error) (appName, digest string, ok bool) {
+	st, _ := status.FromError(err)
+	for _, detail := range st.Details() {
+		info, isInfo := detail.(*errdetails.ErrorInfo)
+		if !isInfo || info.GetReason() != provenanceReason {
+			continue
+		}
+		metadata := info.GetMetadata()
+		return metadata[provenanceMetadataAppName], metadata[provenanceMetadataDigest], true
+	}
+	return "", "", false
+}
+
 // installApp installs or atomically replaces one application package.
 func (s *Server) installApp(w http.ResponseWriter, r *http.Request) {
 	// The install can outlast the server's write timeout, so give this response
@@ -59,7 +89,8 @@ func (s *Server) installApp(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(packageUploadReadBudget))
 	body := http.MaxBytesReader(w, r.Body, artifact.MaxArchiveBytes)
 
-	res, err := s.installArchive(r.Context(), body, "")
+	confirmed := strings.TrimSpace(r.Header.Get(provenanceConfirmationHeader))
+	res, err := s.installArchive(r.Context(), body, "", confirmed)
 	if err != nil {
 		s.writePackageError(w, err)
 		return
@@ -100,7 +131,8 @@ func (s *Server) installAppFromURL(w http.ResponseWriter, r *http.Request) {
 	// this response the same budget as reading the request.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(packageUploadReadBudget))
 	var body struct {
-		URL string `json:"url"`
+		URL                       string `json:"url"`
+		ConfirmedUnattestedSHA256 string `json:"confirmed_unattested_sha256"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
 	decoder.DisallowUnknownFields()
@@ -155,7 +187,8 @@ func (s *Server) installAppFromURL(w http.ResponseWriter, r *http.Request) {
 	// instead of a silent truncation.
 	limit := artifact.MaxArchiveBytes + 1
 	bodyReader := &boundedPackageBody{r: io.LimitReader(resp.Body, limit), limit: limit}
-	res, err := s.installArchive(ctx, bodyReader, packageDownloadName(resp.Request.URL))
+	res, err := s.installArchive(ctx, bodyReader, packageDownloadName(resp.Request.URL),
+		strings.TrimSpace(body.ConfirmedUnattestedSHA256))
 	if err != nil {
 		switch {
 		case errors.Is(err, errPackageDownloadTooLarge):
@@ -260,7 +293,13 @@ func (s *Server) writePackageDownloadError(w http.ResponseWriter, err error) {
 // share it, so the open frame, chunking and truncation handling live once: a
 // short read abandons the stream instead of letting the daemon treat a
 // truncated archive as a package.
-func (s *Server) installArchive(ctx context.Context, body io.Reader, filename string) (*frameworkv1.InstallApplicationResult, error) {
+//
+// confirmedSHA is the digest the administrator accepted for a package the
+// daemon already validated as unattested; empty means no consent. The daemon
+// compares it with the digest of the bytes it just staged, so a changed file,
+// a changed URL response or a changed catalog offer cannot reuse an earlier
+// approval.
+func (s *Server) installArchive(ctx context.Context, body io.Reader, filename, confirmedSHA string) (*frameworkv1.InstallApplicationResult, error) {
 	stream, err := frameworkv1.NewApplicationServiceClient(s.Conn).InstallApplication(ctx)
 	if err != nil {
 		return nil, err
@@ -268,7 +307,10 @@ func (s *Server) installArchive(ctx context.Context, body io.Reader, filename st
 	// The stream's first message is the open frame; it names the archive for
 	// diagnostics only. The daemon never installs from a client-named location.
 	if err := stream.Send(&frameworkv1.InstallApplicationRequest{
-		Chunk: &frameworkv1.InstallApplicationRequest_Open{Open: &frameworkv1.InstallApplicationOpen{FileName: filename}},
+		Chunk: &frameworkv1.InstallApplicationRequest_Open{Open: &frameworkv1.InstallApplicationOpen{
+			FileName:                  filename,
+			ConfirmedUnattestedSha256: confirmedSHA,
+		}},
 	}); err != nil {
 		return nil, installSendError(stream, err)
 	}
@@ -386,6 +428,19 @@ func classifyPackageFailure(err error) (packageFailureClass, string) {
 // is logged and reported generically, so no host path or package layout ever
 // reaches the browser.
 func (s *Server) writePackageError(w http.ResponseWriter, err error) {
+	if appName, digest, challenge := packageProvenanceChallenge(err); challenge {
+		message := status.Convert(err).Message()
+		if message == "" {
+			message = "this package is a native binary without GitHub build attestations"
+		}
+		writeJSONValue(w, http.StatusConflict, map[string]any{
+			"error":           message,
+			"code":            provenanceConfirmationCode,
+			"app_name":        appName,
+			"artifact_sha256": digest,
+		})
+		return
+	}
 	class, message := classifyPackageFailure(err)
 	switch class {
 	case packageFailureInvalid:

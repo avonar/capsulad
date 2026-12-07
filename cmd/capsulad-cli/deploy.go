@@ -29,6 +29,7 @@ import (
 	"capsulad/internal/backend/rockchip"
 	"capsulad/internal/ids"
 	"capsulad/internal/logbus"
+	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/sandbox"
 )
@@ -1043,6 +1044,18 @@ func (d *deployment) apply() error {
 	if err := d.checkDataSpace(); err != nil {
 		return err
 	}
+	// Check provenance before the daemon is stopped. A verifier timeout must
+	// not extend the window in which the device has no running core, and the
+	// result is informational: it never changes the deployment outcome.
+	type provenanceResult struct {
+		outcome provenance.InstallOutcome
+		err     error
+	}
+	provenanceByApp := make(map[string]provenanceResult, len(d.packages))
+	for _, pkg := range d.packages {
+		out, err := checkInstallProvenance(d.dataDir, pkg)
+		provenanceByApp[pkg.Manifest.ID] = provenanceResult{out, err}
+	}
 	if (d.preAccept != nil || d.legacy != nil) && d.libSrc != "" {
 		var err error
 		d.runtimeBackup, err = backupUpdateRuntime(d.previousDataDir(), d.staging)
@@ -1142,7 +1155,13 @@ func (d *deployment) apply() error {
 	if err != nil {
 		return fail(err)
 	}
+	receipts, receiptErr := provenance.OpenReceiptStore(d.dataDir)
+	if receiptErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not open provenance receipts: %v\n", receiptErr)
+	}
 	for _, pkg := range d.packages {
+		provenanceOutcome := provenanceByApp[pkg.Manifest.ID]
+		outcome, provenanceErr := provenanceOutcome.outcome, provenanceOutcome.err
 		installed := false
 		if _, err := os.Stat(d.appPath(pkg.Manifest.ID)); err == nil {
 			installed = true
@@ -1150,6 +1169,14 @@ func (d *deployment) apply() error {
 		app, err := reg.InstallPackage(pkg)
 		if err != nil {
 			return fail(fmt.Errorf("install app %s: %w", pkg.Manifest.ID, err))
+		}
+		switch {
+		case provenanceErr != nil:
+			fmt.Fprintf(os.Stderr, "warning: could not check provenance for %s: %v\n", app.ID(), provenanceErr)
+		case receipts != nil:
+			if err := receipts.Put(outcome.InstallReceipt(app.ID(), app.Manifest.Version)); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not save provenance for %s: %v\n", app.ID(), err)
+			}
 		}
 		verb := "installed"
 		if installed {

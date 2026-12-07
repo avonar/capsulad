@@ -41,9 +41,12 @@ func AppListArgs(cli, dataDir string) []string {
 	return DeviceCLI(cli, dataDir, "app", "list")
 }
 
-// AppInstallArgs installs a pushed package.
+// AppInstallArgs installs a pushed package. The installer is non-interactive
+// and only pushes artifacts selected from its SHA-pinned release bundle, so it
+// carries the explicit opt-in that a native package without GitHub build
+// evidence would otherwise require from an operator at the terminal.
 func AppInstallArgs(cli, dataDir, remotePath string) []string {
-	return DeviceCLI(cli, dataDir, "app", "install", remotePath)
+	return DeviceCLI(cli, dataDir, "app", "install", remotePath, "-allow-unattested")
 }
 
 // AppRunsArgs inspects a single app's runs.

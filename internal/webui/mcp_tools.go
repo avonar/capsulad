@@ -478,12 +478,18 @@ var mcpToolCatalogue = []mcpTool{
 		}),
 	readTool("install_app", websecurity.ScopeOperator,
 		"Install or atomically replace one application package from one base64 body. The daemon refuses a "+
-			"running application and a compiled-in system app. This one-call form carries the archive in a "+
-			"single POST (bounded by the MCP request limit); for an archive larger than that use "+
-			"begin_upload kind=app, which streams into the same sink with the full package limit.",
+			"running application and a compiled-in system app. A native package without GitHub build evidence "+
+			"is refused with a confirmation_required result carrying app_name and artifact_sha256; call again "+
+			"with confirmed_unattested_sha256 set to that exact digest to accept the privacy and origin risk "+
+			"for those bytes. The digest binds the retry: changed bytes or a changed source are refused. This "+
+			"one-call form carries the archive in a single POST (bounded by the MCP request limit); for an "+
+			"archive larger than that use begin_upload kind=app, which streams into the same sink with the "+
+			"full package limit.",
 		objectSchema(map[string]any{
 			"content_base64": strProp("the package archive, base64-encoded"),
 			"filename":       strProp("archive name, diagnostics only; the daemon never installs from a client-named path"),
+			"confirmed_unattested_sha256": strProp("explicit consent: the artifact_sha256 from a previous " +
+				"confirmation_required refusal for exactly these bytes; omit otherwise"),
 		}, "content_base64"), mcpInstallApp),
 	readTool("remove_app", websecurity.ScopeOperator,
 		"Remove one installed application package. Its settings are deliberately retained.",
@@ -502,11 +508,16 @@ var mcpToolCatalogue = []mcpTool{
 			"kind=app accepts filename (diagnostics only). Chunks are written into the same sink the Web UI "+
 			"uses (the asset store's streaming writer or the package InstallApplication stream), so the full "+
 			"32 MiB asset limit and package archive limit apply without buffering the file in daemon memory. "+
-			"Follow with upload_chunk calls, then complete_upload, or abort_upload to discard.",
+			"Follow with upload_chunk calls, then complete_upload, or abort_upload to discard. A native app "+
+			"package without GitHub build evidence is refused when the stream completes; that staged upload "+
+			"cannot be reused, so begin a new kind=app upload and pass the refusal's artifact_sha256 as "+
+			"confirmed_unattested_sha256 to accept the privacy and origin risk for exactly those bytes.",
 		objectSchema(map[string]any{
 			"kind":     strEnumProp("what is being uploaded", "asset", "app"),
 			"path":     strProp("store-relative asset path; required for kind=asset"),
 			"filename": strProp("archive name for kind=app, diagnostics only"),
+			"confirmed_unattested_sha256": strProp("kind=app only: the artifact_sha256 from a previous " +
+				"confirmation_required refusal; omit on the first attempt"),
 		}, "kind"), mcpBeginUpload),
 	readTool("upload_chunk", websecurity.ScopeOperator,
 		"Append one base64 chunk to a staged upload, in order. A chunk may carry at most 1 MiB decoded; "+
@@ -645,8 +656,9 @@ func mcpCreateAPIKey(_ context.Context, s *Server, _ *mcpSession, args json.RawM
 
 func mcpInstallApp(ctx context.Context, s *Server, _ *mcpSession, args json.RawMessage) (*mcpToolResult, *mcpError) {
 	var in struct {
-		ContentBase64 string `json:"content_base64"`
-		Filename      string `json:"filename"`
+		ContentBase64             string `json:"content_base64"`
+		Filename                  string `json:"filename"`
+		ConfirmedUnattestedSHA256 string `json:"confirmed_unattested_sha256"`
 	}
 	if err := strictJSON(args, &in); err != nil {
 		return nil, mcpInvalidParams(err)
@@ -655,7 +667,8 @@ func mcpInstallApp(ctx context.Context, s *Server, _ *mcpSession, args json.RawM
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return s.mcpUploadSink(ctx, "app", "", strings.TrimSpace(in.Filename), bytes.NewReader(archive))
+	return s.mcpUploadSink(ctx, "app", "", strings.TrimSpace(in.Filename), bytes.NewReader(archive),
+		strings.TrimSpace(in.ConfirmedUnattestedSHA256))
 }
 
 func mcpRemoveApp(ctx context.Context, s *Server, _ *mcpSession, args json.RawMessage) (*mcpToolResult, *mcpError) {
@@ -698,7 +711,7 @@ func mcpUploadAsset(ctx context.Context, s *Server, _ *mcpSession, args json.Raw
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return s.mcpUploadSink(ctx, "asset", target, "", bytes.NewReader(body))
+	return s.mcpUploadSink(ctx, "asset", target, "", bytes.NewReader(body), "")
 }
 
 func mcpDeleteAsset(_ context.Context, s *Server, _ *mcpSession, args json.RawMessage) (*mcpToolResult, *mcpError) {
@@ -726,9 +739,10 @@ func mcpDeleteAsset(_ context.Context, s *Server, _ *mcpSession, args json.RawMe
 
 func mcpBeginUpload(_ context.Context, s *Server, sess *mcpSession, args json.RawMessage) (*mcpToolResult, *mcpError) {
 	var in struct {
-		Kind     string `json:"kind"`
-		Path     string `json:"path"`
-		Filename string `json:"filename"`
+		Kind                      string `json:"kind"`
+		Path                      string `json:"path"`
+		Filename                  string `json:"filename"`
+		ConfirmedUnattestedSHA256 string `json:"confirmed_unattested_sha256"`
 	}
 	if err := strictJSON(args, &in); err != nil {
 		return nil, mcpInvalidParams(err)
@@ -744,7 +758,11 @@ func mcpBeginUpload(_ context.Context, s *Server, sess *mcpSession, args json.Ra
 	default:
 		return nil, &mcpError{Code: mcpCodeInvalidParams, Message: `kind must be "asset" or "app"`}
 	}
-	upload, rpcErr := s.startMCPUpload(sess, kind, path, strings.TrimSpace(in.Filename))
+	confirmed := ""
+	if kind == "app" {
+		confirmed = strings.TrimSpace(in.ConfirmedUnattestedSHA256)
+	}
+	upload, rpcErr := s.startMCPUpload(sess, kind, path, strings.TrimSpace(in.Filename), confirmed)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -999,7 +1017,7 @@ func mcpTrainingOutcome(p *webv1.Progress) (status, stage string) {
 // the asset store's streaming writer, or the package InstallApplication stream.
 // The one-call tools and the staged chunk tools both end here, so the size
 // limits, error mapping and result shape cannot diverge.
-func (s *Server) mcpUploadSink(ctx context.Context, kind, path, filename string, body io.Reader) (*mcpToolResult, *mcpError) {
+func (s *Server) mcpUploadSink(ctx context.Context, kind, path, filename string, body io.Reader, confirmedSHA string) (*mcpToolResult, *mcpError) {
 	switch kind {
 	case "asset":
 		if s.Assets == nil {
@@ -1018,7 +1036,7 @@ func (s *Server) mcpUploadSink(ctx context.Context, kind, path, filename string,
 		}
 		return mcpJSONResult(raw)
 	case "app":
-		res, err := s.installArchive(ctx, body, filename)
+		res, err := s.installArchive(ctx, body, filename, confirmedSHA)
 		if err != nil {
 			if result, ok := mcpUploadCauseResult(err); ok {
 				return result, nil
@@ -1118,6 +1136,9 @@ func mcpRPCCallError(err error) *mcpError {
 // mcpRPCPackageError maps a package refusal onto a failed tool call, keeping
 // the daemon's actionable explanation for a client-visible refusal.
 func mcpRPCPackageError(err error) (*mcpToolResult, *mcpError) {
+	if appName, digest, challenge := packageProvenanceChallenge(err); challenge {
+		return mcpProvenanceChallenge(appName, digest, status.Convert(err).Message())
+	}
 	class, message := classifyPackageFailure(err)
 	switch class {
 	case packageFailureInvalid, packageFailureTooLarge:
@@ -1133,6 +1154,41 @@ func mcpRPCPackageError(err error) (*mcpToolResult, *mcpError) {
 	default:
 		return mcpToolFailure(errInternal, message)
 	}
+}
+
+// mcpProvenanceChallenge renders the daemon's consent refusal with the exact
+// facts a caller needs for a deliberate retry. The digest is what binds the
+// consent, so it is returned as data rather than left to be parsed from prose.
+func mcpProvenanceChallenge(appName, digest, message string) (*mcpToolResult, *mcpError) {
+	if message == "" {
+		message = "this native package has no GitHub build attestations"
+	}
+	if digest != "" {
+		message += "; to accept the privacy and origin risk for exactly these bytes, retry install_app " +
+			"with confirmed_unattested_sha256=" + digest
+	}
+	payload := map[string]any{
+		"error": map[string]any{
+			"code":            errConflict.String(),
+			"message":         message,
+			"app_name":        appName,
+			"artifact_sha256": digest,
+		},
+		"code":                  provenanceConfirmationCode,
+		"confirmation_required": true,
+		"app_name":              appName,
+		"artifact_sha256":       digest,
+		"retry_argument":        "confirmed_unattested_sha256",
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return mcpToolFailure(errInternal, message)
+	}
+	return &mcpToolResult{
+		Content:           []mcpContent{{Type: "text", Text: string(raw)}},
+		IsError:           true,
+		StructuredContent: payload,
+	}, nil
 }
 
 // mcpAssetError maps an asset-store refusal onto a failed tool call.

@@ -96,9 +96,24 @@ func main() {
 	fs.BoolVar(&cfg.WakewordTrace, "wakeword-trace", false, "log the wakeword detector score twice a second")
 	fs.BoolVar(&cfg.OutputTrace, "output-trace", os.Getenv("CAPSULAD_OUTPUT_TRACE") == "1", "sample rendered LED/display writes up to four times a second per resource")
 	fs.StringVar(&cfg.Watchdog, "watchdog", "auto", fmt.Sprintf("hardware watchdog owner: auto (arm %s when present), off, or an explicit device path", rk.Watchdog.Path))
+	var provenanceFlag string
+	provenanceFlagSet := false
+	fs.Func("provenance-verifier", "HTTPS origin of the optional build-provenance verifier; empty disables online verification", func(v string) error {
+		provenanceFlag, provenanceFlagSet = v, true
+		return nil
+	})
 	showVersion := fs.Bool("version", false, "print version and exit")
 	health := fs.Bool("health", false, "check a running daemon and exit 0 when it serves the framework API")
 	fs.Parse(os.Args[1:])
+	// Flag first, then environment; an explicit empty value disables
+	// verification instead of falling back to the data-dir startup file.
+	envVerifier, envVerifierSet := os.LookupEnv("CAPSULAD_PROVENANCE_VERIFIER")
+	switch {
+	case provenanceFlagSet:
+		cfg.ProvenanceVerifier, cfg.ProvenanceVerifierExplicit = provenanceFlag, true
+	case envVerifierSet:
+		cfg.ProvenanceVerifier, cfg.ProvenanceVerifierExplicit = envVerifier, true
+	}
 	if *showVersion {
 		fmt.Printf("capsulad %s (sdk %s)\n", version.Version, version.SDKVersion)
 		return

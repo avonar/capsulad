@@ -177,10 +177,10 @@ same descriptors through a positive allowlist, including nested fields and oneof
 | `clock_command` | assistant, operator | Stopwatch, timers, alarms and active-alert dismissal through `Command.clock` (`app_id` must be `capsulad.clock`). |
 | `create_api_key` | operator | `websecurity.Store.CreateAPIKeyWithScopes`; returns the secret once. |
 | `revoke_api_key` | operator | `Command.revoke_api_key`. |
-| `install_app` | operator | the same `InstallApplication` stream as `POST /api/apps` (one-call form, archive in a single POST). |
+| `install_app` | operator | the same `InstallApplication` stream as `POST /api/apps` (one-call form, archive in a single POST), including unattested-native consent via `confirmed_unattested_sha256`. |
 | `remove_app` | operator | the same `UninstallApplication` call as `DELETE /api/apps/{appID}`. |
 | `upload_asset` | operator | `POST /api/assets` (one-call form, `path` + base64 body). |
-| `begin_upload` | operator | starts a staged `asset` or `app` upload and returns `upload_id`/`max_bytes`. |
+| `begin_upload` | operator | starts a staged `asset` or `app` upload and returns `upload_id`/`max_bytes`; `kind=app` accepts `confirmed_unattested_sha256`. |
 | `upload_chunk` | operator | appends one decoded-≤1 MiB chunk into the same sink (`assets.Write` / `InstallApplication`). |
 | `complete_upload` | operator | ends the body and returns the asset entry or install result. |
 | `abort_upload` | operator | discards the staged upload (idempotent). |
@@ -275,6 +275,17 @@ For an `assistant` key:
     files; use the staged form for anything larger. No path truncates silently: an
     oversized request is a `413`, an oversized staged upload is an error before the
     extra bytes reach the sink.
+  - **Unattested native consent.** A native package with no actually readable attached GitHub
+    build evidence is refused with a failed tool call whose structured content has
+    `code: "native_provenance_confirmation_required"`, `confirmation_required: true`, `app_name`,
+    `artifact_sha256` and `retry_argument: "confirmed_unattested_sha256"`. The message repeats the
+    exact digest. Retry `install_app`, or a new `begin_upload` with `kind=app`, passing that digest
+    as `confirmed_unattested_sha256`; the digest must match the bytes being installed. A staged
+    upload that reaches the refusal cannot be reused: start a new `kind=app` upload with the
+    confirmation and stream the package again. Script packages and packages with an actually
+    readable attached bundle do not take this missing-evidence refusal. The same rule and warning
+    apply in the Web UI and CLI; see
+    [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation).
 - **Downloads**: the certificate is returned as PEM text. Asset *contents* are not
   downloadable, matching the Web UI, which lists id, sandbox path, media type, SHA-256
   and size but does not serve asset bytes. Package archives are never downloadable. An

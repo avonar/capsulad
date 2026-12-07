@@ -342,7 +342,7 @@ Those are device-level services, not another app's private configuration. See
 
 ## Provenance and trust
 
-A native package may declare GitHub build provenance:
+A third-party native package may declare GitHub build provenance:
 
 ```toml
 [github_attestation]
@@ -352,13 +352,70 @@ repository = "example/myapp"
 workflow = ".github/workflows/release.yml"
 ```
 
-The manifest only **declares** evidence. `ApplicationService.GetBinaryProvenance` and
-`capsulad-cli app provenance ID` report `PROVENANCE_UNVERIFIED` for every installed app.
-The daemon does not evaluate the declaration or report verification metadata; an unknown app ID
-returns `NOT_FOUND`. This status is not a rejection of the evidence and does not change whether an
-app may be installed, launched, or granted access. Script packages cannot carry provenance evidence
-in this contract.
-A replacement provenance verification mechanism is in development.
+The manifest only **declares** evidence; it is not a permission and never changes what an app may
+do. On an explicit App Details check or `capsulad-cli app provenance ID`,
+`ApplicationService.GetBinaryProvenance` computes the subject digest locally and asks the
+configured online verifier to validate the attached bundle against the digest, `repository` and,
+when set, the exact `workflow`. Snapshot and watcher rebuilds are cache-only. The executable and
+package contents are never uploaded. The verifier is opt-in through the explicit flag, then
+`CAPSULAD_PROVENANCE_VERIFIER`, then the single-line
+`<data-dir>/security/provenance-verifier` file; an explicitly empty flag or environment value
+disables it and ignores the file. Only an HTTPS origin is accepted (plain HTTP only for a loopback
+test verifier), an invalid value warns and disables verification, and an unset value contacts no
+host. No stock boot hook is changed. Official first-party packages need no declaration: their
+canonical archive digest is checked against evidence published by the official release workflow.
+Built-in Clock and Ring are checked against the core executable's attestation.
+
+The verifier verifies public-repository evidence against the Sigstore public-good root and
+private-repository evidence against GitHub's pinned private TUF root with an RFC 3161 timestamp.
+For private evidence it uses no GitHub credentials and does not read the private repository.
+Third-party builds may use a reusable signer workflow in another repository while the signed
+caller repository and commit are verified separately; first-party kinds prohibit an external
+signer and pin the official repository, owner IDs, workflow and release-tag pattern.
+
+When a verifier is configured, install and replace make one bounded check of the exact staged
+artifact before the atomic swap. The check is evidence collection, not a trust gate: it does not
+modify the staged tree or the previous installation. A verifier timeout or outage yields
+unverified; cancellation before commit leaves the previous installation untouched. No result
+changes launch, sandboxing, routing or service access. A successful install records the outcome
+outside the package directory, bound to the exact installed canonical digest. The record survives
+a daemon restart and a device reboot; replacement with different bytes, including the same ID and
+version, invalidates it, and uninstallation removes it, so evidence cannot be retained for or
+transferred to different bytes.
+
+A native executable package whose exact staged artifact has no actually readable attached
+`[github_attestation]` bundle and no successful externally verified official evidence requires an
+explicit operator confirmation in the Web UI and CLI. With no verifier configured, no external
+official evidence can be obtained, so a native package with no readable attached bundle takes this
+path:
+
+> This application is a binary executable without GitHub build attestations. Its source code and
+> build process cannot be independently verified, which may pose a risk to your privacy.
+>
+> Are you sure you want to install {application_name}?
+
+`{application_name}` is the manifest display name. Cancel or **No** is the safe default; a
+dismissed dialog, declined prompt, end of input or non-interactive caller without the explicit
+override installs nothing. A script package never receives this missing-evidence warning, and a
+package with an actually readable attached bundle is evaluated against it instead. The confirmation is
+bound to the exact staged digest and cannot be reused for different bytes. The wire contract is
+`InstallApplicationOpen.confirmed_unattested_sha256`, gRPC `FAILED_PRECONDITION` with
+`google.rpc.ErrorInfo` reason `NATIVE_PROVENANCE_CONFIRMATION_REQUIRED` and metadata `app_name`
+and `artifact_sha256`, the Web `409` code `native_provenance_confirmation_required`, and the CLI
+`app install -allow-unattested` non-interactive override. Automated release installers that
+consume SHA-pinned first-party artifacts use their existing repository trust path and do not
+prompt.
+
+A `verified` response reports verified; `not_found` reports not provided; a rejected attestation,
+a subject that is not the native entrypoint, or a missing/unreadable/non-Sigstore bundle reports
+verification failed; an unavailable verifier, a timeout, an invalid response or an unreadable
+first-party archive reports unverified. A verified result is evidence of build origin and
+integrity under the configured trust policy, not proof that the code is safe, that its source was
+audited, or that it behaves safely at runtime. No status is a launch or service-access gate.
+Script packages cannot declare evidence, but they are still covered by the first-party archive
+check.
+See [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md) for the protocol, privacy limits and
+independent audit steps.
 
 ## Native SDK ABI requirement
 

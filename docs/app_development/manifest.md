@@ -231,18 +231,47 @@ It is not a manifest field: the name is fixed, and an existing package without i
 
 ## `[github_attestation]`
 
-Optional provenance declaration for a native binary.
+Optional provenance declaration for a third-party native binary.
 
 | Field | Type | Default | Constraint |
 |---|---|---|---|
 | `subject` | string | — | Required. Relative path to the native executable inside the package. |
-| `bundle` | string | — | Required. Relative path to the Sigstore bundle file inside the package. |
+| `bundle` | string | — | Required. Relative path to the Sigstore bundle file inside the package, in JSON or JSONL form. |
 | `repository` | string | — | Required. Expected repository identity, for example `org/repo`. |
-| `workflow` | string | `""` | Optional expected workflow identity. |
+| `workflow` | string | `""` | Optional exact workflow declaration: `.github/workflows/<name>.yml`, optionally suffixed `@refs/heads/<branch>` or `@refs/tags/<tag>`. |
 
-The manifest only *declares* evidence. The daemon does not evaluate it:
-`ApplicationService.GetBinaryProvenance` reports `PROVENANCE_UNVERIFIED` for installed apps.
-Declaring an attestation never changes what an app may do.
+The manifest only *declares* evidence; it never grants a permission. During installation, when
+an online verifier is configured, and on an explicit App Details check or
+`capsulad-cli app provenance`, the daemon computes the SHA-256 of `subject` locally and asks the
+configured online verifier to validate `bundle` against that digest, `repository` and,
+when set, `workflow`. The executable and package bytes are never sent. Workflow paths and refs are
+matched exactly and case-sensitively; `repository` is case-insensitive. The declaration names the
+caller/source workflow; a build that uses a reusable workflow in another repository is acceptable
+because the verifier separately binds the signed caller repository and commit. The verifier
+returns the actual verified Git ref separately from the workflow path; the daemon renders
+`workflow@workflow_ref` into `verified_workflow` and checks a declaration that includes an
+`@refs/...` suffix against that combined identity.
+
+A `verified` result sets `PROVENANCE_VERIFIED`; a `not_found` result sets
+`PROVENANCE_NOT_PROVIDED`; a rejected attestation sets `PROVENANCE_VERIFICATION_FAILED`; an
+unreachable verifier leaves the app `PROVENANCE_UNVERIFIED`. A declaration also commits the
+package to its evidence: `subject` must be the native entrypoint the launcher runs, and a missing,
+unreadable or non-Sigstore bundle is verification failed. These statuses never grant access or
+block launch. A native package with no actually attached evidence and no successful externally
+verified official evidence additionally requires explicit confirmation before installation; a
+valid attached bundle does not take that missing-evidence path.
+
+The install-time check runs on the staged package before the atomic swap. Its outcome is stored
+durably per app for the exact installed package, not just its ID or version; replacement and
+removal invalidate old evidence. A malformed or unreadable declaration does not count as attached
+evidence. See
+[installation checks](../ONLINE_PROVENANCE.md#installation-checks-and-confirmation).
+
+Official first-party packages do not need this table: their canonical archive digest is checked
+against evidence published by the official release workflow. A script package cannot declare
+this evidence, but it is still covered by the first-party archive check. See
+[ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md) for the verifier protocol and the limits of a
+verified result.
 
 ## Paths
 

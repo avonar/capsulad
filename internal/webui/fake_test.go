@@ -27,10 +27,15 @@ import (
 // surface over a real gRPC client connection. It implements only the
 // services the Web UI allowlist touches.
 type fakeBackend struct {
-	mu              sync.Mutex
-	settings        *frameworkv1.SettingsSnapshot
-	apps            []*frameworkv1.InstalledApplication
-	runs            []*frameworkv1.AppRun
+	mu                 sync.Mutex
+	settings           *frameworkv1.SettingsSnapshot
+	apps               []*frameworkv1.InstalledApplication
+	runs               []*frameworkv1.AppRun
+	provenanceRequests []*frameworkv1.GetBinaryProvenanceRequest
+	// appsGate delays exactly one ListApplications call, so a test can hold a
+	// watcher rebuild while a newer snapshot completes.
+	appsGate        chan struct{}
+	appsEntered     chan struct{}
 	resources       []*frameworkv1.ResourceInfo
 	logs            []*frameworkv1.LogRecord
 	trainingCancel  chan struct{}
@@ -43,7 +48,7 @@ type fakeBackend struct {
 	// watchRunsErr fails the run watch, so a test can prove a refused live
 	// stream stays an inline error instead of closing the browser socket.
 	watchRunsErr error
-	launchCalls []*frameworkv1.LaunchRequest
+	launchCalls  []*frameworkv1.LaunchRequest
 	// stopCalls records the run IDs the browser asked to stop, so a test can
 	// prove a foreign or built-in run ID is rejected before it reaches the
 	// daemon.
@@ -78,8 +83,8 @@ type fakeBackend struct {
 	// entry uses the default one-playing-player fixture. mediaErr makes
 	// ListPlayers fail so the now-playing projection's error omission is
 	// observable.
-	mediaPlayers map[string][]*mediav1.PlayerStatus
-	mediaErr     map[string]error
+	mediaPlayers       map[string][]*mediav1.PlayerStatus
+	mediaErr           map[string]error
 	mediaCommandDetail string
 	mediaCommandErr    error
 	// mediaWake broadcasts a provider player-set change to every WatchPlayers
@@ -90,9 +95,11 @@ type fakeBackend struct {
 	// InstallApplication, so a route test can prove the browser's body reached
 	// the daemon unchanged. installErr/uninstallErr model a refusal.
 	installedArchive []byte
-	installErr       error
-	uninstallCalls   []string
-	uninstallErr     error
+	// installConfirmedSHA is the consent digest the open frame carried.
+	installConfirmedSHA string
+	installErr          error
+	uninstallCalls      []string
+	uninstallErr        error
 
 	// paCalls records the routed Play calls the PA Speaker HTTP route made.
 	// paCode/paDetail choose the app's terminal status, paResult overrides the
@@ -339,8 +346,20 @@ type fakeApps struct {
 
 func (f *fakeApps) ListApplications(context.Context, *frameworkv1.ListApplicationsRequest) (*frameworkv1.ListApplicationsResponse, error) {
 	f.b.mu.Lock()
-	defer f.b.mu.Unlock()
-	return &frameworkv1.ListApplicationsResponse{Applications: f.b.apps}, nil
+	gate, entered := f.b.appsGate, f.b.appsEntered
+	f.b.appsGate = nil
+	apps := append([]*frameworkv1.InstalledApplication(nil), f.b.apps...)
+	f.b.mu.Unlock()
+	if gate != nil {
+		if entered != nil {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+		}
+		<-gate
+	}
+	return &frameworkv1.ListApplicationsResponse{Applications: apps}, nil
 }
 func (f *fakeApps) ListRuns(_ context.Context, req *frameworkv1.ListRunsRequest) (*frameworkv1.ListRunsResponse, error) {
 	f.b.mu.Lock()
@@ -376,8 +395,11 @@ func (f *fakeApps) WatchRuns(req *frameworkv1.WatchRunsRequest, stream grpc.Serv
 	<-stream.Context().Done()
 	return nil
 }
-func (f *fakeApps) GetBinaryProvenance(context.Context, *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
-	return &frameworkv1.BinaryProvenanceResult{Status: frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED}, nil
+func (f *fakeApps) GetBinaryProvenance(_ context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	f.b.provenanceRequests = append(f.b.provenanceRequests, req)
+	return &frameworkv1.BinaryProvenanceResult{AppId: req.GetAppId(), Status: frameworkv1.ProvenanceStatus_PROVENANCE_NOT_PROVIDED}, nil
 }
 func (f *fakeApps) InstallApplication(stream grpc.ClientStreamingServer[frameworkv1.InstallApplicationRequest, frameworkv1.InstallApplicationResult]) error {
 	f.b.mu.Lock()
@@ -387,6 +409,7 @@ func (f *fakeApps) InstallApplication(stream grpc.ClientStreamingServer[framewor
 		return refusal
 	}
 	var archive []byte
+	var confirmed string
 	opened := false
 	closed := false
 	for !closed {
@@ -400,6 +423,7 @@ func (f *fakeApps) InstallApplication(stream grpc.ClientStreamingServer[framewor
 			switch chunk := msg.GetChunk().(type) {
 			case *frameworkv1.InstallApplicationRequest_Open:
 				opened = true
+				confirmed = chunk.Open.GetConfirmedUnattestedSha256()
 			case *frameworkv1.InstallApplicationRequest_Content:
 				archive = append(archive, chunk.Content...)
 			}
@@ -410,6 +434,7 @@ func (f *fakeApps) InstallApplication(stream grpc.ClientStreamingServer[framewor
 	}
 	f.b.mu.Lock()
 	f.b.installedArchive = archive
+	f.b.installConfirmedSHA = confirmed
 	f.b.mu.Unlock()
 	return stream.SendAndClose(&frameworkv1.InstallApplicationResult{
 		Application: &frameworkv1.InstalledApplication{
@@ -776,8 +801,8 @@ func (f *fakeBus) response(start *frameworkv1.RoutedCallStart, request []byte) (
 			return proto.Marshal(&clockv1.ClockState{
 				LocalTimeRfc3339: "2026-11-13T12:00:00Z", Timezone: "UTC",
 				Stopwatch: &clockv1.StopwatchState{Status: status, ElapsedMs: elapsed},
-				Timers: []*clockv1.Timer{{TimerId: "timer-1", DurationMs: 60000, RemainingMs: 30000}},
-				Alarms: []*clockv1.Alarm{{AlarmId: "0 7 * * *", Schedule: "0 7 * * *", Enabled: true}},
+				Timers:    []*clockv1.Timer{{TimerId: "timer-1", DurationMs: 60000, RemainingMs: 30000}},
+				Alarms:    []*clockv1.Alarm{{AlarmId: "0 7 * * *", Schedule: "0 7 * * *", Enabled: true}},
 				Revision:  3, AlarmsSetting: "0 7 * * *",
 			})
 		case "StopwatchStart":
