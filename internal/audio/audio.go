@@ -134,6 +134,12 @@ type Options struct {
 	// nil hook denies app captures: silence is never an implicit microphone
 	// indication.
 	IndicationCue func(appID string) error
+	// IndicationWaitMS bounds how long capture admission waits for a
+	// just-opened presentation to reach the physical output. The Fat ring
+	// proof is only ready after the output loop writes the first frame, so an
+	// immediate check rejects a valid indication that is one tick old. Zero
+	// keeps the immediate check for callers that do not need the grace.
+	IndicationWaitMS int
 	// DefaultAssistantEligible checks the configured assistant and absence of
 	// an overriding role capture together. A nil hook denies guarded capture.
 	DefaultAssistantEligible func(appID string) bool
@@ -1221,6 +1227,26 @@ func (m *Manager) defaultAssistantEligible(appID string) bool {
 	return m.opts.DefaultAssistantEligible != nil && m.opts.DefaultAssistantEligible(appID)
 }
 
+// waitIndicationActive gives a freshly opened presentation a bounded window to
+// reach the physical output. The visible check still runs before the cue; the
+// wait only covers the output loop's next write of a frame that is already
+// selected.
+func (m *Manager) waitIndicationActive(appID string) bool {
+	if m.opts.IndicationWaitMS <= 0 {
+		return m.opts.IndicationActive(appID)
+	}
+	deadline := time.Now().Add(time.Duration(m.opts.IndicationWaitMS) * time.Millisecond)
+	for {
+		if m.opts.IndicationActive(appID) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversationID string, defaultAssistant bool) (*capture, error) {
 	endpoint := CaptureEndpoint
 	processed := true
@@ -1260,7 +1286,7 @@ func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversat
 		if m.opts.IndicationActive == nil || m.opts.IndicationCue == nil {
 			return nil, fmt.Errorf("microphone capture requires visible and audible indication")
 		}
-		if !m.opts.IndicationActive(appID) {
+		if !m.waitIndicationActive(appID) {
 			return nil, fmt.Errorf("microphone capture requires a selected visible ring or segment indication")
 		}
 		if err := m.opts.IndicationCue(appID); err != nil {
@@ -1268,7 +1294,7 @@ func (m *Manager) startCapture(appID, runID, endpointID, activationID, conversat
 		}
 		// The cue takes time to drain; the presentation must still be visible
 		// when capture actually starts.
-		if !m.opts.IndicationActive(appID) {
+		if !m.waitIndicationActive(appID) {
 			return nil, fmt.Errorf("microphone capture requires a selected visible ring or segment indication")
 		}
 	}

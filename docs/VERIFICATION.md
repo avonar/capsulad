@@ -277,6 +277,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Live package install, replace and remove through the daemon, and the browser Apps page, are
   exercised on the simulator/host, including the running-app refusal and the stopped-daemon
   on-disk fallback. Device installation is recorded above with its own proof level.
+- Settings validation and package staging are host-covered at internal state: a stale display,
+  ring or assistant selection does not block a volume or other field-scoped write, stale
+  selections are cleared at boot and after an uninstall, extracted files and directory entries
+  are synced before an install reports success, and capture admission waits for a freshly opened
+  ring indication to reach the output. Actual power-loss durability on the device is not exercised.
 - The frontend node tests, Vite production build, embedded daemon build, Linux arm64 crossbuild,
   Web UI race tests and wakeword history/cancellation tests pass. A native browser through a
   loopback HTTP→TLS proxy exercised the 390 px and 849 px surfaces (login, live settings with

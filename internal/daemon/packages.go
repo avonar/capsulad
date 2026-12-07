@@ -258,6 +258,7 @@ func (d *Daemon) UninstallPackage(appID string) error {
 	}
 	d.logs.Infof("daemon", appID, "removed package")
 	d.publishUI(uichanges.Apps)
+	d.reconcileStaleSelections()
 	return nil
 }
 

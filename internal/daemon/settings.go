@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
@@ -14,6 +15,77 @@ import (
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
 )
+
+// reconcileStaleSelections clears provider selections that name packages which
+// are not installed, and entries for resources this device no longer has. The
+// settings document stays authoritative otherwise: only a reference that cannot
+// resolve is removed, and each removal is logged so an operator can see why the
+// selection changed. Wake-word bindings are reported but not rewritten, because
+// an empty AppID there means "use the selected assistant", not "disabled".
+func (d *Daemon) reconcileStaleSelections() {
+	// Single-app mode ignores provider selections by deployment policy; leaving
+	// them untouched keeps a later normal boot from losing the administrator's
+	// previous choices.
+	if d.cfg.SingleApp != "" {
+		return
+	}
+	snap := d.user.Get()
+	v := snap.Values
+	patch := v
+	var fields []string
+
+	if v.DefaultAssistantAppID != "" {
+		if _, ok := d.reg.Get(v.DefaultAssistantAppID); !ok {
+			d.logs.Warnf("daemon", "", "clearing default assistant %q: application is not installed", v.DefaultAssistantAppID)
+			patch.DefaultAssistantAppID = ""
+			fields = append(fields, "default_assistant_app_id")
+		}
+	}
+	if len(v.DefaultAppByResource) > 0 {
+		keys := make([]string, 0, len(v.DefaultAppByResource))
+		for resourceID := range v.DefaultAppByResource {
+			keys = append(keys, resourceID)
+		}
+		sort.Strings(keys)
+		next := make(map[string]string, len(v.DefaultAppByResource))
+		cleared := false
+		for _, resourceID := range keys {
+			appID := v.DefaultAppByResource[resourceID]
+			if _, ok := d.resources[resourceID]; !ok {
+				d.logs.Warnf("daemon", "", "dropping default application %q for unknown resource %s", appID, resourceID)
+				cleared = true
+				continue
+			}
+			next[resourceID] = appID
+			if appID == "" {
+				continue
+			}
+			if _, ok := d.reg.Get(appID); !ok {
+				d.logs.Warnf("daemon", "", "clearing default application %q for %s: application is not installed", appID, resourceID)
+				next[resourceID] = ""
+				cleared = true
+			}
+		}
+		if cleared {
+			patch.DefaultAppByResource = next
+			fields = append(fields, "default_app_by_resource")
+		}
+	}
+	for _, entry := range v.Wakewords {
+		if entry.AppID == "" {
+			continue
+		}
+		if _, ok := d.reg.Get(entry.AppID); !ok {
+			d.logs.Warnf("daemon", "", "wake word %q is bound to application %q, which is not installed", entry.ModelID, entry.AppID)
+		}
+	}
+	if len(fields) == 0 {
+		return
+	}
+	if _, err := d.user.Update(snap.Revision, patch, fields); err != nil {
+		d.logs.Warnf("daemon", "", "could not reconcile stale provider selections: %v", err)
+	}
+}
 
 // seedDefaults selects an installed provider on first run without overriding
 // an explicit user choice. The compiled-in clock and ring apps are in the same

@@ -127,7 +127,7 @@ type UserSnapshot struct {
 type UserStore struct {
 	path     string
 	logs     *logbus.Bus
-	validate func(UserSettings) error
+	validate func(UserSettings, []string) error
 
 	// diskMu serializes file replacements. A deferred flush snapshots under
 	// mu, then drops it before I/O so live changes do not wait for the flush.
@@ -142,8 +142,13 @@ type UserStore struct {
 	nextID      int
 }
 
-// OpenUser loads or initializes the device settings store.
-func OpenUser(path string, logs *logbus.Bus, validate func(UserSettings) error) (*UserStore, error) {
+// OpenUser loads or initializes the device settings store. validate receives
+// the candidate document and the top-level fields the write changes; a nil or
+// empty field list means a whole-document replacement and every field must be
+// checked. The store itself only enforces shape; reference validation belongs
+// to the caller and must not make an unrelated field write depend on an
+// installed application.
+func OpenUser(path string, logs *logbus.Bus, validate func(UserSettings, []string) error) (*UserStore, error) {
 	s := &UserStore{path: path, logs: logs, validate: validate, values: DefaultUserSettings(), rev: 1, subs: map[int]chan UserSnapshot{}}
 	if path == "" {
 		return s, nil
@@ -317,7 +322,7 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 			}
 		}
 	}
-	snap, err := s.commitLocked(next)
+	snap, err := s.commitLocked(next, fields)
 	if err == nil && (len(fields) == 0 || containsUserField(fields, "master_volume")) {
 		s.volumeRev++
 	}
@@ -366,7 +371,7 @@ const volumeFlushInterval = 1500 * time.Millisecond
 func (s *UserStore) setMasterVolumeLocked(v float64) (UserSnapshot, error) {
 	next := s.values // only the scalar changes; committed maps are immutable
 	next.MasterVolume = v
-	if err := s.checkUser(next); err != nil {
+	if err := s.checkUser(next, []string{"master_volume"}); err != nil {
 		return UserSnapshot{}, err
 	}
 	// Even an identical explicit setting invalidates an older gesture or
@@ -435,9 +440,9 @@ func (s *UserStore) stopVolumeTimerLocked() {
 }
 
 // commitLocked validates, persists and publishes next. The caller holds s.mu.
-func (s *UserStore) commitLocked(next UserSettings) (UserSnapshot, error) {
+func (s *UserStore) commitLocked(next UserSettings, fields []string) (UserSnapshot, error) {
 	next = normalize(next)
-	if err := s.checkUser(next); err != nil {
+	if err := s.checkUser(next, fields); err != nil {
 		return UserSnapshot{}, err
 	}
 	if err := s.persistLocked(next, s.rev+1); err != nil {
@@ -448,12 +453,12 @@ func (s *UserStore) commitLocked(next UserSettings) (UserSnapshot, error) {
 	return s.publishLocked(next), nil
 }
 
-func (s *UserStore) checkUser(next UserSettings) error {
+func (s *UserStore) checkUser(next UserSettings, fields []string) error {
 	if err := validateUser(next); err != nil {
 		return err
 	}
 	if s.validate != nil {
-		return s.validate(next)
+		return s.validate(next, fields)
 	}
 	return nil
 }

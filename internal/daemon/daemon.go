@@ -654,6 +654,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	// supervised packages. They are constructed here, after those exist, and
 	// started by Run before external boot applications.
 	d.builtins = newBuiltins(d)
+	// Built-ins share the registry, so stale provider reconciliation must run
+	// after they are registered or a selected built-in would look uninstalled.
+	d.reconcileStaleSelections()
 	d.appCfg.SetValidator(d.validateAppSettings)
 	d.registerAssistantSettingsValidator()
 
@@ -666,6 +669,10 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		StockVolumeCurve: cfg.Profile.Audio.StockVolumeCurve,
 		IndicationActive: d.indicationActive,
 		IndicationCue:    d.audibleMicIndication,
+		// The Fat ring proof becomes ready only after the output loop writes
+		// the first frame of a just-opened presentation (16.6 ms cadence).
+		// Give admission a few ticks to observe it before denying the app.
+		IndicationWaitMS: 500,
 		DefaultAssistantEligible: func(appID string) bool {
 			return d.router.IsUncapturedDefault("role.voice_assistant", appID)
 		},
@@ -1373,23 +1380,26 @@ func (d *Daemon) manifestSchema(appID string) (*settings.ManifestSchema, bool) {
 	return schema, true
 }
 
-func (d *Daemon) validateUserSettings(v settings.UserSettings) error {
-	for resourceID, appID := range v.DefaultAppByResource {
-		info, ok := d.resources[resourceID]
-		if !ok {
-			return fmt.Errorf("unknown resource %s", resourceID)
-		}
-		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
-			return fmt.Errorf("resource %s does not accept a default application", resourceID)
-		}
-		if appID == "" {
-			continue
-		}
-		if _, ok := d.reg.Get(appID); !ok {
-			return fmt.Errorf("application %s is not installed", appID)
+func (d *Daemon) validateUserSettings(v settings.UserSettings, changed []string) error {
+	whole := len(changed) == 0
+	if whole || ownsUpdateField(changed, "default_app_by_resource") {
+		for resourceID, appID := range v.DefaultAppByResource {
+			info, ok := d.resources[resourceID]
+			if !ok {
+				return fmt.Errorf("unknown resource %s", resourceID)
+			}
+			if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+				return fmt.Errorf("resource %s does not accept a default application", resourceID)
+			}
+			if appID == "" {
+				continue
+			}
+			if _, ok := d.reg.Get(appID); !ok {
+				return fmt.Errorf("application %s is not installed", appID)
+			}
 		}
 	}
-	if v.DefaultAssistantAppID != "" {
+	if (whole || ownsUpdateField(changed, "default_assistant_app_id")) && v.DefaultAssistantAppID != "" {
 		if _, ok := d.reg.Get(v.DefaultAssistantAppID); !ok {
 			return fmt.Errorf("assistant application %s is not installed", v.DefaultAssistantAppID)
 		}

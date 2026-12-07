@@ -81,7 +81,8 @@ feedback.
   wakeword inference keep their existing timing and privacy gates.
 - **Volume save.** The accepted level and its feedback change immediately. Volume-only changes
   share one disk write per 1.5-second window, and an orderly shutdown saves a pending level.
-  An abrupt power loss before the write can restore the previous saved level.
+  An abrupt power loss before the write can restore the previous saved level. A volume-only write
+  validates only the volume field, so a stale unrelated provider selection cannot block it.
 - **Build provenance.** App details report **Unverified** for installed apps. The daemon does not
   run a verifier, and the status does not block installation or launch.
 - **Provider stop and recovery.** A killed, crashed or framework-disconnected selected default
@@ -92,7 +93,9 @@ feedback.
   uninstalling it or shutting the daemon down is the durable off switch: selected-origin and forced
   recovery relaunches re-check selection before starting, regardless of `restart_on_failure`; a
   never-selected manifest restart keeps its ordinary contract. A manual or wakeword activation after
-  recovery routes to the fresh ready run.
+  recovery routes to the fresh ready run. A stored display, ring or assistant selection whose
+  application package is not installed is cleared with a log entry at boot and after an uninstall;
+  unrelated settings stay writable even before that reconciliation.
 - **App boot preference.** Administrators may persistently override an external non-background
   application's manifest boot default. The change affects the next daemon start, not the current
   run. Selected providers still start independently; background and built-in apps always start.

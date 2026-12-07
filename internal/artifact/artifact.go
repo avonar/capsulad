@@ -154,6 +154,10 @@ func OpenReader(parent string, r io.Reader, limits Limits) (*Package, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	if err := SyncTree(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("package stream: sync: %w", err)
+	}
 	m, err := manifest.Load(dir, filepath.Join(dir, ManifestFile))
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -174,7 +178,10 @@ func Extract(src, dst string, limits Limits) error {
 		return err
 	}
 	if info.IsDir() {
-		return copyTree(src, dst, limits)
+		if err := copyTree(src, dst, limits); err != nil {
+			return err
+		}
+		return SyncTree(dst)
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("artifact %s: expected a directory or a .tar.gz archive", src)
@@ -189,7 +196,10 @@ func Extract(src, dst string, limits Limits) error {
 		return fmt.Errorf("artifact %s: expected a gzip-compressed tar (.tar.gz): %w", src, err)
 	}
 	defer gz.Close()
-	return extractTar(tar.NewReader(gz), dst, limits)
+	if err := extractTar(tar.NewReader(gz), dst, limits); err != nil {
+		return err
+	}
+	return SyncTree(dst)
 }
 
 type budget struct {
@@ -352,7 +362,13 @@ func writeStream(target string, r io.Reader, mode os.FileMode, size, max int64) 
 	case n < size:
 		err = io.ErrUnexpectedEOF
 	default:
-		err = f.Chmod(mode)
+		if err = f.Chmod(mode); err == nil {
+			// The package is installed by renaming the staged tree into the
+			// apps root. Sync each file so a power loss before the directory
+			// entries are flushed cannot leave a reported-successful install
+			// with missing or truncated content.
+			err = f.Sync()
+		}
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -368,6 +384,44 @@ func fileMode(mode fs.FileMode) os.FileMode {
 		return 0o755
 	}
 	return 0o444
+}
+
+// SyncDir flushes one directory's entries to the backing store.
+func SyncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// SyncTree flushes a staged package's directory entries bottom-up. Regular
+// files are synced as they are written, so this completes the durability of
+// the hierarchy before the caller renames it into the apps root.
+func SyncTree(root string) error {
+	var dirs []string
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := SyncDir(dirs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // entryName validates one archive entry and returns its cleaned relative path.

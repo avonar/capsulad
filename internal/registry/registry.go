@@ -365,12 +365,36 @@ func (r *Registry) InstallPackage(pkg *artifact.Package) (*App, error) {
 	// mounts the package read-only and traverses it as an unprivileged user, so
 	// the directory has to be traversable for the app to start at all. The
 	// package's own file modes are the artifact policy and are left alone.
-	if err := os.Chmod(target, 0o755); err != nil {
+	rollback := func() {
 		_ = os.RemoveAll(target)
 		if previous != "" {
 			_ = os.Rename(filepath.Join(previous, "pkg"), target)
 		}
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		rollback()
 		return nil, fmt.Errorf("make installed %s traversable: %w", m.ID, err)
+	}
+	// A reported-successful install must survive a power loss. The staged
+	// contents were synced before the rename; flush the new directory entry and
+	// the target inode before returning to the caller.
+	if err := artifact.SyncDir(target); err != nil {
+		rollback()
+		return nil, fmt.Errorf("sync installed %s: %w", m.ID, err)
+	}
+	if err := artifact.SyncDir(r.root); err != nil {
+		rollback()
+		return nil, fmt.Errorf("sync apps root after installing %s: %w", m.ID, err)
+	}
+	if previous != "" {
+		// The new installation is already durable. Removing the retired tree is
+		// best effort: a failed sync of that removal may leave a dot-prefixed
+		// directory that Rescan ignores rather than losing the install.
+		if err := os.RemoveAll(previous); err != nil {
+			r.logs.Warnf("registry", m.ID, "remove previous package: %v", err)
+		} else if err := artifact.SyncDir(r.root); err != nil {
+			r.logs.Warnf("registry", m.ID, "sync apps root after removing previous package: %v", err)
+		}
 	}
 	if err := r.Rescan(); err != nil {
 		return nil, err
