@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -131,16 +132,22 @@ func TestDumbAssistantSpeechEndedReply(t *testing.T) {
 		})
 		waitAssistantListening(t, d, attempt)
 
-		stopSpeech := startSpeechInjector(t, d)
+		stopSpeech, delivered := startSpeechInjectorConsumed(t, d)
+		t.Cleanup(stopSpeech)
 		waitFor(t, 2*time.Second, "teal input-level ring", func() bool {
 			return ringShowsTeal(d, 30)
 		})
 		waitFor(t, 2*time.Second, "speech detected", func() bool {
 			return strings.Count(logText(d), "speech detected") >= attempt
 		})
-		// Let voiced time exceed minSpeech (140 ms) before the injector stops;
-		// otherwise the short burst is rejected and no end-of-speech follows.
-		time.Sleep(300 * time.Millisecond)
+		// Give the classifier enough delivered sample time to confirm the
+		// utterance. A wall-clock sleep raced the injector under host load and
+		// could stop before minSpeech, making the tail a rejected noise
+		// hypothesis instead of an end of speech.
+		detected := delivered()
+		waitFor(t, 5*time.Second, "confirmation frames delivered", func() bool {
+			return delivered() >= detected+speechConfirmFrames
+		})
 		stopSpeech()
 
 		waitSpeechEnd(t, d, attempt)
@@ -266,7 +273,7 @@ func TestDumbAssistantColoredRoomNoiseProducesNoReply(t *testing.T) {
 		t.Fatalf("fresh app already reports %d dropped frames before any capture", drops)
 	}
 	// The fan/AC room runs before the activation so the pre-roll carries it.
-	stopRoom := startPCMInjectorConsumed(t, d, roomNoisePCMFrames(16000, 16000*6))
+	stopRoom, _ := startPCMInjectorConsumed(t, d, roomNoisePCMFrames(16000, 16000*6))
 	defer stopRoom()
 	time.Sleep(1100 * time.Millisecond)
 	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
@@ -324,9 +331,13 @@ func TestDumbAssistantColoredRoomNoiseProducesNoReply(t *testing.T) {
 	if playbackOpen(d, appID) {
 		t.Fatal("colored room noise produced reply playback")
 	}
-	if owner := d.router.Current("light.ring.main").SelectedAppID; owner == appID {
-		t.Fatal("ring ownership was not released after the noise-only turn")
-	}
+	// The capture, playback and presentation streams close independently: the
+	// capture closing does not mean the ring presentation has been released
+	// yet. Wait for the router to reach nonownership instead of sampling the
+	// instant the input stream disappears.
+	waitFor(t, 3*time.Second, "ring released after the noise-only turn", func() bool {
+		return d.router.Current("light.ring.main").SelectedAppID != appID
+	})
 	if _, ok := d.sup.ReadyRun(appID); !ok {
 		t.Fatal("the assistant is no longer ready after the noise-only turn")
 	}
@@ -354,7 +365,7 @@ func TestDumbAssistantRoomSpliceDoesNotReply(t *testing.T) {
 	})
 	waitAssistantListening(t, d, 1)
 
-	stopRoom := startPCMInjectorStalled(t, d, roomNoisePCMFrames(16000, 16000*6), 50, 250*time.Millisecond)
+	stopRoom, _ := startPCMInjectorStalled(t, d, roomNoisePCMFrames(16000, 16000*6), 50, 250*time.Millisecond)
 	defer stopRoom()
 
 	deadline := time.Now().Add(30 * time.Second)
@@ -705,13 +716,15 @@ func TestDumbAssistantZeroDelayTransitionsDuringReply(t *testing.T) {
 		return inputOpen(d, appID)
 	})
 	waitAssistantListening(t, d, 1)
-	stopSpeech := startSpeechInjector(t, d)
-	defer stopSpeech()
+	stopSpeech, delivered := startSpeechInjectorConsumed(t, d)
+	t.Cleanup(stopSpeech)
 	waitFor(t, 2*time.Second, "speech detected", func() bool {
 		return strings.Contains(logText(d), "speech detected")
 	})
-	// Let voiced time exceed minSpeech (140 ms) before the injector stops.
-	time.Sleep(300 * time.Millisecond)
+	detected := delivered()
+	waitFor(t, 5*time.Second, "confirmation frames delivered", func() bool {
+		return delivered() >= detected+speechConfirmFrames
+	})
 	stopSpeech()
 	waitSpeechEnd(t, d, 1)
 	speechEnded := time.Now()
@@ -1180,16 +1193,19 @@ func startPCMInjector(t *testing.T, d *Daemon, pcm []byte) func() {
 
 // startPCMInjectorConsumed streams pcm under a bounded consumption-driven lead;
 // the no-reply journeys use it because it cannot splice silence into the room
-// under host load.
-func startPCMInjectorConsumed(t *testing.T, d *Daemon, pcm []byte) func() {
+// under host load. The second result reports how many 20 ms frames have been
+// injected so a caller can synchronize on delivered sample time instead of a
+// wall-clock sleep.
+func startPCMInjectorConsumed(t *testing.T, d *Daemon, pcm []byte) (func(), func() int) {
 	return startPCMInjectorStalled(t, d, pcm, 0, 0)
 }
 
-// startPCMInjectorStalled is startPCMInjector with one deliberate producer
-// stall after stallAfterChunks frames. The simulator answers the resulting
-// empty queue with silent reads, which reproduces the only splice a loaded host
-// can create; acoustic tests use it to prove that splice cannot become a reply.
-func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChunks int, stallFor time.Duration) func() {
+// startPCMInjectorStalled is startPCMInjectorConsumed with one deliberate
+// producer stall after stallAfterChunks frames. The simulator answers the
+// resulting empty queue with silent reads, which reproduces the only splice a
+// loaded host can create; acoustic tests use it to prove that splice cannot
+// become a reply.
+func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChunks int, stallFor time.Duration) (func(), func() int) {
 	t.Helper()
 	sim, ok := d.dev.(*backend.Simulator)
 	if !ok {
@@ -1201,11 +1217,12 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 	frames, unsubscribe := d.audio.SubscribeFrames(256)
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	var injected atomic.Int64
 	go func() {
 		defer close(done)
 		defer unsubscribe()
 		pos := 0
-		injected, consumed := 0, 0
+		consumed := 0
 		emit := func() {
 			end := pos + micFrameBytes
 			var chunk []byte
@@ -1217,10 +1234,10 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 				pos = end - len(pcm)
 			}
 			sim.InjectPCM(chunk)
-			injected++
+			injected.Add(1)
 		}
 		prime := min(injectorLead, len(pcm)/micFrameBytes)
-		for i := 0; i < prime; i++ {
+		for range prime {
 			emit()
 		}
 		// Both a bounded lead and a rate limit: emit at most one 20 ms frame per
@@ -1240,26 +1257,39 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 				continue
 			case <-ticker.C:
 			}
-			if stallFor > 0 && !stalled && injected >= stallAfterChunks {
+			if stallFor > 0 && !stalled && int(injected.Load()) >= stallAfterChunks {
 				stalled = true
 				time.Sleep(stallFor)
 			}
-			if injected-consumed < injectorLead {
+			if int(injected.Load())-consumed < injectorLead {
 				emit()
 			}
 		}
 	}()
 	var once sync.Once
-	return func() {
+	stopped := func() {
 		once.Do(func() { close(stop) })
 		<-done
 	}
+	return stopped, func() int { return int(injected.Load()) }
 }
 
 // startSpeechInjector streams the speech fixture until the returned stop
 // function is called.
 func startSpeechInjector(t *testing.T, d *Daemon) func() {
 	return startPCMInjector(t, d, speechPCMFrames(16000, 16000*2))
+}
+
+// speechConfirmFrames is the delivered sample time, in 20 ms frames, granted
+// after the assistant logs detection. It covers minSpeech (140 ms) and
+// speechModulationHold (40 ms) with margin without a wall-clock sleep.
+const speechConfirmFrames = 12
+
+// startSpeechInjectorConsumed streams the looping speech fixture under the
+// consumption-driven lead and reports injected 20 ms frames, so acoustic turns
+// can stop on delivered sample time instead of host scheduling.
+func startSpeechInjectorConsumed(t *testing.T, d *Daemon) (func(), func() int) {
+	return startPCMInjectorStalled(t, d, speechPCMFrames(16000, 16000*2), 0, 0)
 }
 
 // toneWAV wraps tone PCM in a PCM 16-bit mono WAV so tests can install a real

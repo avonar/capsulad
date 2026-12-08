@@ -10,8 +10,6 @@ function reset() {
   notify.clear()
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
 test('notify defaults to an info toast with a stable id and default timeout', () => {
   reset()
   const toast = notify('Saved')
@@ -70,32 +68,37 @@ test('dismissToast removes the toast and reports whether it existed', async () =
   assert.equal(dismissToast(toast.id), false)
 })
 
-test('a toast auto-dismisses after its timeout and clears its timer', async () => {
+test('a toast auto-dismisses after its timeout and clears its timer', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'], now: 0 })
   reset()
   notify.info('Short lived', { timeout: 20 })
   assert.equal(toasts.length, 1)
-  await sleep(60)
+  t.mock.timers.tick(19)
+  assert.equal(toasts.length, 1)
+  t.mock.timers.tick(1)
   assert.equal(toasts.length, 0)
 })
 
-test('timeout 0 keeps the toast until dismissed', async () => {
+test('timeout 0 keeps the toast until dismissed', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'], now: 0 })
   reset()
   notify.error('Still broken', { timeout: 0 })
-  await sleep(60)
+  t.mock.timers.tick(60_000)
   assert.equal(toasts.length, 1)
   dismissToast(toasts[0].id)
   assert.equal(toasts.length, 0)
 })
 
-test('re-firing a duplicate resets its dismissal timer', async () => {
+test('re-firing a duplicate resets its dismissal timer', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'], now: 0 })
   reset()
   notify.info('Retrying', { timeout: 60 })
-  await sleep(30)
+  t.mock.timers.tick(30)
   notify.info('Retrying', { timeout: 60 })
-  await sleep(40)
-  // The first timer would have fired by now; the reset keeps it visible.
+  t.mock.timers.tick(40)
+  // The first timer was due at 60ms; the reset moved it to 90ms.
   assert.equal(toasts.length, 1)
-  await sleep(60)
+  t.mock.timers.tick(20)
   assert.equal(toasts.length, 0)
 })
 
@@ -109,12 +112,13 @@ test('the stack keeps at most MAX_TOASTS toasts, evicting the oldest', () => {
   assert.equal(toasts[toasts.length - 1].message, `Message ${MAX_TOASTS + 1}`)
 })
 
-test('clear drops every toast and pending timer', async () => {
+test('clear drops every toast and pending timer', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'], now: 0 })
   reset()
   notify.info('One', { timeout: 20 })
   notify.error('Two', { timeout: 20 })
   notify.clear()
   assert.equal(toasts.length, 0)
-  await sleep(50)
+  t.mock.timers.tick(50)
   assert.equal(toasts.length, 0)
 })

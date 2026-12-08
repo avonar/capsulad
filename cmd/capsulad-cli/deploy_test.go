@@ -1410,12 +1410,27 @@ esac
 exit 0
 `
 
+// warmBootHook executes a just-written hook once in its no-op mode. On macOS
+// a new script can take hundreds of milliseconds to exec for the first time
+// while the system scans it, which would consume a short test deadline before
+// the hook runs.
+func warmBootHook(t *testing.T, hook string) {
+	t.Helper()
+	cmd := exec.Command(hook, "warm")
+	cmd.Env = bootServiceEnv(t.TempDir())
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("warm up hook: %v", err)
+	}
+}
+
 func TestBootServiceDoesNotWaitForBackgroundOutput(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "child-survived")
-	writeTestFile(t, dir, "hook", "#!/bin/sh\n(sleep 0.5; echo child-output || exit 1; echo survived > "+marker+") &\nexit 1\n", 0o755)
+	hook := filepath.Join(dir, "hook")
+	writeTestFile(t, dir, "hook", "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\n(sleep 0.5; echo child-output || exit 1; echo survived > "+marker+") &\nexit 1\n", 0o755)
+	warmBootHook(t, hook)
 	start := time.Now()
-	err := runBootService(filepath.Join(dir, "hook"), "restart", dir, time.Second)
+	err := runBootService(hook, "restart", dir, time.Second)
 	if err == nil {
 		t.Fatalf("restart error = %v", err)
 	}
@@ -1436,7 +1451,9 @@ func TestBootServiceDoesNotWaitForBackgroundOutput(t *testing.T) {
 
 func TestBootServiceWritesDiagnosticsToInstallerStderr(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFile(t, dir, "hook", "#!/bin/sh\necho hook-failed >&2\nexit 1\n", 0o755)
+	hook := filepath.Join(dir, "hook")
+	writeTestFile(t, dir, "hook", "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho hook-failed >&2\nexit 1\n", 0o755)
+	warmBootHook(t, hook)
 	output, err := os.CreateTemp(dir, "stderr")
 	if err != nil {
 		t.Fatal(err)
@@ -1445,7 +1462,7 @@ func TestBootServiceWritesDiagnosticsToInstallerStderr(t *testing.T) {
 	old := os.Stderr
 	os.Stderr = output
 	defer func() { os.Stderr = old }()
-	if err := runBootService(filepath.Join(dir, "hook"), "restart", dir, time.Second); err == nil {
+	if err := runBootService(hook, "restart", dir, time.Second); err == nil {
 		t.Fatal("failed hook reported success")
 	}
 	got, err := os.ReadFile(output.Name())
@@ -1457,8 +1474,10 @@ func TestBootServiceWritesDiagnosticsToInstallerStderr(t *testing.T) {
 func TestBootServiceTimeoutAndRecentFailureLog(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "boot.log", "stale failure\n", 0o644)
-	writeTestFile(t, dir, "hook", "#!/bin/sh\necho actual-failure >> \"$CAPSULAD_DATA_DIR/boot.log\"\nexec sleep 5\n", 0o755)
-	err := runBootService(filepath.Join(dir, "hook"), "restart", dir, 100*time.Millisecond)
+	hook := filepath.Join(dir, "hook")
+	writeTestFile(t, dir, "hook", "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho actual-failure >> \"$CAPSULAD_DATA_DIR/boot.log\"\nexec sleep 5\n", 0o755)
+	warmBootHook(t, hook)
+	err := runBootService(hook, "restart", dir, 500*time.Millisecond)
 	if !errors.Is(err, errBootServiceTimeout) || !strings.Contains(err.Error(), "actual-failure") || strings.Contains(err.Error(), "stale failure") {
 		t.Fatalf("restart error = %v", err)
 	}

@@ -22,6 +22,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 OUT=${OUT:-"$ROOT/build/pa-e2e"}
+APP_OUT=${APP_OUT:-"$ROOT/build/apps"}
 DATA=${DATA:-"$OUT/data"}
 LOG="$DATA/pa-e2e.log"
 LIB=${CAPSULAD_NATIVE_LIB_DIR:-"$ROOT/build/lib"}
@@ -30,6 +31,7 @@ DAEMON=${CAPSULAD_DAEMON:-"$ROOT/build/bin/capsulad"}
 APP=org.capsulad.pa
 CALLER=org.capsulad.pa.test-caller
 DAEMON_PID=""
+TAIL_PID=""
 CALLER_RUN=""
 
 say() { printf '%s\n' "$*" >&2; }
@@ -40,9 +42,10 @@ cleanup() {
   if [ -x "$CLI" ] && [ -n "$CALLER_RUN" ]; then
     cli app stop "$CALLER_RUN" >/dev/null 2>&1 || true
   fi
-  kill "${DAEMON_PID:-0}" >/dev/null 2>&1 || true
+  [ -z "$TAIL_PID" ] || kill "$TAIL_PID" >/dev/null 2>&1 || true
+  [ -z "$DAEMON_PID" ] || kill "$DAEMON_PID" >/dev/null 2>&1 || true
   sleep 1
-  pkill -f "$LIB/capsulad-micropython" >/dev/null 2>&1 || true
+  pkill -f "$DATA/apps/" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -52,8 +55,8 @@ trap cleanup EXIT INT TERM
 ls "$LIB"/libcapsulad* >/dev/null 2>&1 || die "missing libcapsulad in $LIB; run 'make native'"
 
 say "packaging the app"
-sh "$ROOT/apps/pa/build.sh" >/dev/null
-ARCHIVE=$(ls "$ROOT"/build/apps/org.capsulad.pa-*.tar.gz | tail -n 1)
+OUT="$APP_OUT" sh "$ROOT/apps/pa/build.sh" >/dev/null
+ARCHIVE=$(ls -t "$APP_OUT"/org.capsulad.pa-*.tar.gz 2>/dev/null | head -n 1)
 [ -f "$ARCHIVE" ] || die "build.sh wrote no archive"
 
 rm -rf "$DATA"
@@ -63,15 +66,28 @@ cli app install "$ARCHIVE" -allow-unattested >/dev/null
 cli app install "$ROOT/apps/pa/tests/caller" -allow-unattested >/dev/null
 
 "$DAEMON" -platform simulator -data-dir "$DATA" -native-lib-dir "$LIB" \
-  -dev-admin "$DATA/dev.sock" -log-file "$LOG" >"$OUT/daemon.out" 2>&1 &
+  -dev-admin "$DATA/dev.sock" >"$OUT/daemon.out" 2>&1 &
 DAEMON_PID=$!
 
 tries=0
 while ! "$DAEMON" -data-dir "$DATA" -health >/dev/null 2>&1; do
   tries=$((tries + 1))
-  [ "$tries" -lt 150 ] || die "daemon did not become healthy (log: $LOG)"
+  [ "$tries" -lt 150 ] || die "daemon did not become healthy (log: $OUT/daemon.out)"
   sleep 0.1
 done
+# Wait for the boot-time ready state through the run API first. The log
+# follower takes a snapshot and then subscribes; a record appended between
+# those two steps can be missed, so the ready record must already exist.
+tries=0
+while ! cli app runs "$APP" 2>/dev/null | grep -q "APP_READY"; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 300 ] || die "PA speaker did not become APP_READY (log: $OUT/daemon.out)"
+  sleep 0.1
+done
+# The daemon file keeps only ERROR records; the app's INFO markers stay in the
+# in-memory ring, so follow WatchLogs through the CLI into a test log instead.
+cli logs -n 1000000 -timeout 1h >"$LOG" 2>&1 &
+TAIL_PID=$!
 
 wait_log() {
   marker=$1
@@ -79,7 +95,7 @@ wait_log() {
   tries=0
   while ! grep -q "$marker" "$LOG" 2>/dev/null; do
     tries=$((tries + 1))
-    [ "$tries" -lt "$limit" ] || die "timed out waiting for: $marker (log: $LOG)"
+    [ "$tries" -lt "$limit" ] || die "timed out waiting for: $marker (logs: $LOG, $OUT/daemon.out)"
     sleep 0.1
   done
 }

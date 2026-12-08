@@ -484,11 +484,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   loopback HTTP→TLS proxy exercised the 390 px and 849 px surfaces (login, live settings with
   unsaved-edit preservation, timezone search, app settings document, API keys, password change,
   certificate download, diagnostics pause/resume).
-- The shipped app packages have their own host suites via `make test-apps`: the Simon contract
-  suite drives the real `main.js` in a fake QuickJS host, the PA suite exercises the real
-  `main.py` WAV parser and protobuf helpers under CPython, and the Internet Radio and Home
-  Assistant bridge suites are nested Go modules. App-package installation and runs on the unit are
-  recorded separately above with their own proof level.
+- The shipped app packages have their own host suites. `make test-apps` runs the Simon contract
+  suite (the real `main.js` in a fake QuickJS host), the Soundboard suite, the PA suite (the real
+  `main.py` WAV parser and protobuf helpers under CPython) and the interpreter host checks.
+  The Internet Radio, Home Assistant and Hardware Test suites are nested Go modules run by
+  `make test` (or `make test-radio`, `make test-homeassistant`, `make test-hardwaretest`).
+  App-package installation and runs on the unit are recorded separately above with their own
+  proof level.
 - The Simon contract suite now covers the full `1000 ms` first and subsequent turn pauses, ignored
   gameplay input during those pauses, and the normal-exit `good` then `bye` announcement with
   `500 ms` slots and clean teardown under preemption. Host-only deterministic proof:

@@ -68,7 +68,12 @@ static int refused(const char *root, const char *relative) {
 }
 
 int main(void) {
-  char template[] = "/tmp/capsulad-files-XXXXXX";
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') {
+    tmp = "/tmp";
+  }
+  char template[TEST_PATH_BYTES];
+  snprintf(template, sizeof(template), "%s/capsulad-files-XXXXXX", tmp);
   char *root = mkdtemp(template);
   if (root == NULL) {
     perror("mkdtemp");

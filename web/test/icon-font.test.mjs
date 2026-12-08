@@ -100,8 +100,6 @@ test('no source imports all three full font families', async () => {
 })
 
 test('full-family references are rejected in every form, subpaths included', async () => {
-  assert.deepEqual(await fullFamilyImports(), [])
-
   // The bare specifier is only one way to reintroduce the 5.4 MB family; a
   // subpath stylesheet or a @font-face url() does the same thing.
   const rejected = [

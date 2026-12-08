@@ -945,11 +945,9 @@ cross-build and boot-hook details.
 ## Tests
 
 ```sh
-make test              # every Go module: root, sdk/go, the four assistants, the native Internet
-                       # Radio, the Home Assistant integration and the AirPlay 2
-                       # receiver, the Rust binding, the native crate, the C++ header
-                       # compile and the terminal installer's host suite
+make test              # all production Go modules (including Hardware Test), SDKs, C++ and installer
 make test-race         # root Go module with -race
+make test-tools        # deploy bundle and touch-evidence collector with fake devices
 make test-installer    # the nested installer module (host tool; no device or network)
 make test-sdk          # ABI check, Go binding, Rust binding, native crate, C++ header compile
 make test-marusia      # the apps/marusia module's tests from the repository root
@@ -972,20 +970,21 @@ one end-to-end session test drives the receiver over in-memory transports. Its A
 produced by ffmpeg and are checked in with their reference PCM, so the decoder is verified against
 a real encoder rather than against itself.
 
-The script-app suites need Node or CPython, so they are not part of `make test`;
-`make test-apps` runs them together with the radio and bridge Go modules:
+`make test-apps` runs the Node and CPython script-app tests and the interpreter host checks.
+Run the app Go modules with `make test` or their individual targets:
 
 ```sh
-make test-apps         # test-simon, test-soundboard, test-hardwaretest, test-radio, test-homeassistant, test-pa and test-interpreter
-make test-interpreter  # python3 interpreter/micropython/sdk_test.py (host prelude + timers)
+make test-apps         # Simon, Soundboard, PA and interpreter host checks
+make test-interpreter  # C host checks and MicroPython prelude under CPython
 make test-simon        # node --test apps/simon/test/*.test.mjs
 make test-pa           # python3 apps/pa/tests/test_wav.py and test_app.py
-make test-radio        # the nested apps/radio Go module from the repository root
+make test-hardwaretest # the nested apps/hardwaretest Go module
 ```
 
-`test-interpreter` needs no built host: the MicroPython prelude is pure Python, and its self-test
-covers timer registration, the 16-callback cap, cancellation during a pass, clock safety,
-exception isolation, the poll bound and stop-on-return.
+`test-interpreter` needs no built interpreter: it compiles the C path, file and terminal-event
+checks and runs the MicroPython prelude under CPython. The prelude checks timer registration,
+the 16-callback cap, cancellation during a pass, clock safety, exception isolation, the poll
+bound and stop-on-return.
 
 `test-simon` loads the shipped `main.js` into a fake QuickJS host and asserts the app's
 observable requests, ring/segment frames, exact packaged per-colour tone PCM, RIFF
@@ -1038,15 +1037,44 @@ go test -run 'TestControlChannel' ./internal/supervisor      # fd 3 + CAPSULAD_C
 cd sdk/go && CGO_ENABLED=1 go test -run 'TestTCP|TestUDP|TestListener|TestMDNS|TestNetwork|TestTLS' ./...
 ```
 
-The Go binding and native-crate suites need a host `libcapsulad` and its metadata, exactly like
-the other SDK tests: `make native` first, and `CAPSULAD_TEST_LIBRARY` for gated tests. The C ABI
-identity itself is pinned by `make check-sdk-abi`, which `make test-sdk` runs first.
+Build the host runtime with `make native` before running the host integration suites. To
+exercise the Go and Rust binding tests against it, set `CAPSULAD_TEST_LIBRARY` to the absolute
+path to `build/lib/libcapsulad.dylib` on macOS or `build/lib/libcapsulad.so` on Linux.
+`make test-sdk` also checks the generated C ABI bindings with `make check-sdk-abi`.
 
 Standalone Go test commands against a Darwin target need `-ldflags '-linkmode=external'`; the
 Makefile and app build scripts already handle it. Host daemon integration tests need a matching
 host native runtime with metadata, normally `build/lib`, or the `CAPSULAD_NATIVE_LIB_DIR`
 override; a target-platform library is not a usable host test runtime. Tests that start a daemon
 also need the real host runtime and its `capsulad-native.json`.
+
+To replay the test and web jobs without triggering GitHub Actions, use two clean Ubuntu 24.04
+checkouts (or disposable containers) with Go 1.22.6, Rust 1.88.0, Node 22, Python 3 and the build
+packages listed in [CI](../.github/workflows/ci.yml). The jobs do not share a workspace, so replay
+them separately: the test job builds the native runtime and the Rust toolchain, while the web job
+must not inherit either. From the repository root of the first checkout:
+
+```sh
+make native
+CAPSULAD_TEST_LIBRARY="$PWD/build/lib/libcapsulad.so" GOFLAGS=-count=1 make test
+make test-apps test-tools
+GOFLAGS=-count=1 make test-race
+```
+
+In the second clean checkout, with Go 1.22.6, Node 22 and Python 3 (no native build or Rust
+toolchain):
+
+```sh
+make web
+npm --prefix web test
+git status --porcelain --untracked-files=all -- internal/webui/dist internal/webui/distgz internal/appui/assets/kit.css
+```
+
+The final command should print nothing. `-count=1` disables Go's test-result cache for a repeat
+run; it does not force a full rebuild. For the verifier job, use the Node version and local test,
+pin, build, archive-comparison and smoke commands in
+[provenance CI](../.github/workflows/provenance-ci.yml). Local replay does not validate hosted
+runner setup actions, permissions, artifact upload, signing or deployment.
 
 The script-host smoke test covers ready, invocation, unary and routed calls, stream
 cancellation, stop/crash cleanup and a daemon-crash disconnect:

@@ -16,7 +16,31 @@ import (
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
 	"capsulad/internal/provenance"
+	"capsulad/internal/uichanges"
 )
+
+// awaitAppsInvalidation reports whether the Apps topic arrived within wait.
+// Provenance shares the UI hub with unrelated topics: boot-time Bluetooth and
+// Wi-Fi changes can reach a subscriber at any moment, so a provenance test must
+// match the topic it asserts on instead of the next signal on the channel.
+func awaitAppsInvalidation(t *testing.T, signals <-chan uichanges.Topic, wait time.Duration) bool {
+	t.Helper()
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for {
+		select {
+		case topic, ok := <-signals:
+			if !ok {
+				return false
+			}
+			if topic == uichanges.Apps {
+				return true
+			}
+		case <-deadline.C:
+			return false
+		}
+	}
+}
 
 func TestProvenanceCacheOnlyDoesNotWaitForActiveCheck(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
@@ -295,18 +319,14 @@ func TestProvenanceInvalidationWhenEvidenceChanges(t *testing.T) {
 
 	waitSignal := func() {
 		t.Helper()
-		select {
-		case <-signals:
-		case <-time.After(2 * time.Second):
+		if !awaitAppsInvalidation(t, signals, 2*time.Second) {
 			t.Fatal("expected an Apps invalidation")
 		}
 	}
 	noSignal := func() {
 		t.Helper()
-		select {
-		case <-signals:
+		if awaitAppsInvalidation(t, signals, 200*time.Millisecond) {
 			t.Fatal("unchanged evidence woke watchers")
-		case <-time.After(200 * time.Millisecond):
 		}
 	}
 
@@ -382,9 +402,7 @@ func TestProvenanceInternalTimeoutCachesOutcome(t *testing.T) {
 	if err != nil || cached.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(cached.GetDetail(), "timed out") {
 		t.Fatalf("cache-only after timeout = %v err=%v", cached, err)
 	}
-	select {
-	case <-signals:
-	case <-time.After(5 * time.Second):
+	if !awaitAppsInvalidation(t, signals, 5*time.Second) {
 		t.Fatal("Verified -> Unverified did not notify peer sessions")
 	}
 }
@@ -441,9 +459,7 @@ func TestProvenanceCancelKeepsPreviousVerdict(t *testing.T) {
 	if err != nil || after.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
 		t.Fatalf("cache-only after cancel = %v err=%v", after, err)
 	}
-	select {
-	case <-signals:
+	if awaitAppsInvalidation(t, signals, 300*time.Millisecond) {
 		t.Fatal("cancellation published an evidence invalidation")
-	case <-time.After(300 * time.Millisecond):
 	}
 }

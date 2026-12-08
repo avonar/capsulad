@@ -41,7 +41,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verifier tests
         working-directory: provenance
-        run: npm test --if-present
+        run: npm test
       - name: Deployment tooling tests
         run: node --test provenance/deploy/test/*.test.mjs
       - name: Toolchain and workflow pin checks

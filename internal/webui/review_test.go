@@ -160,13 +160,31 @@ func TestTrainingCleanEOFIsNotAnError(t *testing.T) {
 		}
 		if p.GetStage() == "installed" {
 			sawInstalled = true
+			break
 		}
 	}
 	if !sawInstalled {
 		t.Fatal("installed progress was not delivered")
 	}
+	// Deregistration runs only after the stream goroutine has sent every
+	// terminal frame, so it is an ordering fence instead of a blind wait: any
+	// would-be post-install error is already queued when the run is removed.
 	if !waitTrainingRegistered(c, id) {
 		t.Fatal("training registration did not finish after a clean stream end")
+	}
+	for {
+		select {
+		case raw := <-c.out:
+			var msg webv1.ServerFrame
+			if err := proto.Unmarshal(raw.payload, &msg); err != nil {
+				t.Fatalf("unmarshal progress after clean EOF: %v", err)
+			}
+			if p := msg.GetProgress(); p != nil && p.GetTrainingId() == id && p.GetStage() == "error" {
+				t.Fatalf("clean stream end produced an error progress: %q", p.GetLog())
+			}
+		default:
+			return
+		}
 	}
 }
 

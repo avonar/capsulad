@@ -207,8 +207,9 @@ func TestHandshakeAndBinaryMessage(t *testing.T) {
 	if req["upgrade"] != "websocket" || req["sec-websocket-version"] != "13" {
 		t.Fatalf("headers = %v", req)
 	}
-	if !strings.HasPrefix(req["sec-websocket-key"], "") || len(req["sec-websocket-key"]) == 0 {
-		t.Fatalf("no key: %v", req)
+	key, err := base64.StdEncoding.DecodeString(req["sec-websocket-key"])
+	if err != nil || len(key) != 16 {
+		t.Fatalf("client key is not a 16-byte nonce: %q", req["sec-websocket-key"])
 	}
 
 	go srv.send(0x2, true, []byte("envelope"))

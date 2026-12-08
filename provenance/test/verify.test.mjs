@@ -588,9 +588,14 @@ test('redirected upstream response is unavailable', async () => {
 
 test('client cancellation aborts the upstream request', async () => {
   let upstreamSignal;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
   const handler = handlerWith({
     fetchImpl: (_url, init) => {
       upstreamSignal = init.signal;
+      markStarted();
       return new Promise((_resolve, reject) => {
         init.signal.addEventListener(
           'abort',
@@ -603,7 +608,7 @@ test('client cancellation aborts the upstream request', async () => {
   const req = makeReq({ kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST });
   const res = makeRes();
   const running = handler(req, res);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await started;
   req.emit('aborted');
   await running;
 

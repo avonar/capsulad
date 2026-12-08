@@ -21,6 +21,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.88.0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Host build dependencies
         run: |
           sudo apt-get update
@@ -30,18 +33,24 @@ jobs:
       - name: Native runtime for host tests
         run: make native
       - name: Go, SDK and installer suites
+        env:
+          CAPSULAD_TEST_LIBRARY: ${{ github.workspace }}/build/lib/libcapsulad.so
         run: make test
-      - name: Script-app and app-module suites
+      - name: Script-app and interpreter suites
         run: make test-apps
       - name: Race detector
         run: make test-race
-      - name: Bundle assembly contract
-        run: sh tools/check-deploy-bundle.sh
+      - name: Host tooling suites
+        run: make test-tools
 
   web:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.6"
+          cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -49,5 +58,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Rebuild the embedded Web UI
         run: make web
+      - name: Web UI tests
+        run: npm --prefix web test
       - name: Checked-in UI artifacts are current
-        run: git diff --exit-code -- internal/webui/dist internal/appui/assets/kit.css
+        run: |
+          changes=$(git status --porcelain --untracked-files=all -- internal/webui/dist internal/webui/distgz internal/appui/assets/kit.css)
+          if [ -n "$changes" ]; then
+            printf '%s\n' "$changes"
+            exit 1
+          fi

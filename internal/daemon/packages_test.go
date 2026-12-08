@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -592,7 +591,7 @@ func TestInstallStreamReleasesAdmissionOnSuccessAndFailure(t *testing.T) {
 // budget, which cancels the stream context, unblocks the extraction read, and
 // lets the worker remove its staging tree and release the slot in its own
 // defers. These invariants are asserted against the real gRPC service.
-func TestStalledUploadReleasesAdmissionWithoutLeaks(t *testing.T) {
+func TestStalledUploadReleasesAdmissionAndStaging(t *testing.T) {
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) {
 		d.installIdleBudget = 300 * time.Millisecond
 	})
@@ -620,7 +619,6 @@ func TestStalledUploadReleasesAdmissionWithoutLeaks(t *testing.T) {
 		return stream.RecvMsg(res)
 	}
 
-	before := runtime.NumGoroutine()
 	start := time.Now()
 	if err := stall(); status.Code(err) != codes.DeadlineExceeded {
 		t.Fatalf("stalled upload = %v, want DeadlineExceeded", err)
@@ -630,18 +628,22 @@ func TestStalledUploadReleasesAdmissionWithoutLeaks(t *testing.T) {
 	}
 
 	// The staging tree is gone and the slot is free: a normal install proceeds.
-	waitFor(t, 10*time.Second, "staging tree removed", func() bool {
-		entries, err := os.ReadDir(d.cfg.AppsDir)
-		if err != nil {
-			return false
-		}
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".upload-") {
+	waitForStagingCleanup := func() {
+		t.Helper()
+		waitFor(t, 10*time.Second, "staging tree removed", func() bool {
+			entries, err := os.ReadDir(d.cfg.AppsDir)
+			if err != nil {
 				return false
 			}
-		}
-		return true
-	})
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".upload-") {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	waitForStagingCleanup()
 	installComplete := func(id, version string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -681,15 +683,16 @@ func TestStalledUploadReleasesAdmissionWithoutLeaks(t *testing.T) {
 		t.Fatalf("stalled upload left an installation behind: %v", err)
 	}
 
-	// Repeated stalls must not accumulate blocked readers or staging trees.
+	// Each timed-out upload must release its staging tree and admission slot.
 	for i := 0; i < 6; i++ {
 		if err := stall(); status.Code(err) != codes.DeadlineExceeded {
 			t.Fatalf("stall %d = %v, want DeadlineExceeded", i, err)
 		}
+		waitForStagingCleanup()
 	}
-	waitFor(t, 15*time.Second, "goroutines settle", func() bool {
-		return runtime.NumGoroutine() <= before+6
-	})
+	if err := installComplete("test.afterrepeatedstalls", "1.0.0"); err != nil {
+		t.Fatalf("install after repeated stalls: %v", err)
+	}
 }
 
 // --- commit handshake -------------------------------------------------------

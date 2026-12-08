@@ -31,13 +31,16 @@ say() { printf '%s\n' "$*" >&2; }
 die() { say "smoke: $*"; exit 1; }
 
 cleanup() {
-  "$CLI" -data-dir "$DATA" app stop "${PROBE_RUN:-}" >/dev/null 2>&1 || true
-  "$CLI" -data-dir "$DATA" app stop "${TARGET_RUN:-}" >/dev/null 2>&1 || true
-  kill "${DAEMON_PID:-0}" >/dev/null 2>&1 || true
-  kill "${TAIL_PID:-0}" >/dev/null 2>&1 || true
-  sleep 1
-  pkill -f "$LIB/capsulad-quickjs" >/dev/null 2>&1 || true
-  pkill -f "$LIB/capsulad-micropython" >/dev/null 2>&1 || true
+  if [ -n "$PROBE_RUN" ]; then
+    "$CLI" -data-dir "$DATA" app stop "$PROBE_RUN" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TARGET_RUN" ]; then
+    "$CLI" -data-dir "$DATA" app stop "$TARGET_RUN" >/dev/null 2>&1 || true
+  fi
+  [ -z "$DAEMON_PID" ] || kill "$DAEMON_PID" >/dev/null 2>&1 || true
+  [ -z "$TAIL_PID" ] || kill "$TAIL_PID" >/dev/null 2>&1 || true
+  pkill -f "$DATA/apps/org.example.quickjs-smoke/main.js" >/dev/null 2>&1 || true
+  pkill -f "$DATA/apps/org.example.micropython-smoke/main.py" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -47,14 +50,6 @@ if [ "$SKIP_INTERPRETER_BUILD" != "1" ]; then
 fi
 [ -x "$LIB/capsulad-quickjs" ] || die "missing $LIB/capsulad-quickjs; run make interpreter"
 [ -x "$LIB/capsulad-micropython" ] || die "missing $LIB/capsulad-micropython; run make interpreter"
-
-say "host terminal-event queue test"
-CC=${CC:-cc}
-"$CC" -std=c11 -Wall -Wextra -pthread \
-  -I"$ROOT/sdk/native/include" -I"$ROOT/interpreter/common" \
-  "$ROOT/interpreter/common/capsulad_host_test.c" \
-  -o "$OUT/capsulad-host-test"
-"$OUT/capsulad-host-test" || die "host terminal-event queue test failed"
 
 say "building daemon and CLI"
 (cd "$ROOT" && go build -ldflags '-linkmode=external' -o "$DAEMON" ./cmd/capsulad)
@@ -107,7 +102,11 @@ wait_log_since() {
 wait_gone() {
   pid=$1
   tries=0
-  while kill -0 "$pid" 2>/dev/null; do
+  while :; do
+    # A terminated process can remain a zombie when container PID 1 does not reap.
+    case "$(ps -p "$pid" -o stat= | awk '{print $1}')" in
+      '' | Z*) return ;;
+    esac
     tries=$((tries + 1))
     [ "$tries" -lt 100 ] || die "process $pid did not exit"
     sleep 0.1
@@ -131,10 +130,13 @@ wait_log "SMOKE-STREAM-OK micropython"
 wait_log "SMOKE-INVOCATION quickjs"
 wait_log "SMOKE-INVOCATION micropython"
 
-PROBE_PID=$(ps -ax -o pid=,command= | awk -v p="$PROBE_RUN" '$0 ~ p {print $1; exit}')
-# The run ID is not part of argv; resolve by app id instead.
-PROBE_PID=$(ps -ax -o pid=,command= | awk -v app="$DATA/apps/org.example.quickjs-smoke/main.js" 'index($0, app) {print $1; exit}')
-TARGET_PID=$(ps -ax -o pid=,command= | awk -v app="$DATA/apps/org.example.micropython-smoke/main.py" 'index($0, app) {print $1; exit}')
+# Run IDs are not in argv. Match only a child of this test's daemon.
+app_pid() {
+  ps -ax -o pid=,ppid=,command= |
+    awk -v parent="$DAEMON_PID" -v app="$DATA/apps/$1" '$2 == parent && index($0, app) {print $1; exit}'
+}
+PROBE_PID=$(app_pid org.example.quickjs-smoke/main.js)
+TARGET_PID=$(app_pid org.example.micropython-smoke/main.py)
 [ -n "$PROBE_PID" ] || die "QuickJS host process not found"
 [ -n "$TARGET_PID" ] || die "MicroPython host process not found"
 
@@ -144,9 +146,10 @@ wait_gone "$PROBE_PID"
 ! "$CLI" -data-dir "$DATA" app runs | grep -q "$PROBE_RUN" || die "stopped run still listed"
 
 say "crash cleanup"
+restart_line=$(wc -l <"$LOG")
 PROBE_RUN=$(run_of org.example.quickjs-smoke)
-wait_log "SMOKE-READY quickjs"
-PROBE_PID=$(ps -ax -o pid=,command= | awk -v app="$DATA/apps/org.example.quickjs-smoke/main.js" 'index($0, app) {print $1; exit}')
+wait_log_since "SMOKE-READY quickjs" "$restart_line"
+PROBE_PID=$(app_pid org.example.quickjs-smoke/main.js)
 [ -n "$PROBE_PID" ] || die "QuickJS host process not found after restart"
 kill -9 "$PROBE_PID"
 wait_gone "$PROBE_PID"
@@ -161,24 +164,27 @@ say "target stop cleanup"
 "$CLI" -data-dir "$DATA" app stop "${TARGET_RUN:-}" >/dev/null
 wait_gone "$TARGET_PID"
 
-say "restart target for daemon-crash disconnect delivery"
+say "restart both hosts for daemon-crash disconnect delivery"
 restart_line=$(wc -l <"$LOG")
 TARGET_RUN=$(run_of org.example.micropython-smoke)
 wait_log_since "SMOKE-READY micropython" "$restart_line"
-TARGET_PID=$(ps -ax -o pid=,command= | awk -v app="$DATA/apps/org.example.micropython-smoke/main.py" 'index($0, app) {print $1; exit}')
+TARGET_PID=$(app_pid org.example.micropython-smoke/main.py)
 [ -n "$TARGET_PID" ] || die "MicroPython host process not found after restart"
+restart_line=$(wc -l <"$LOG")
+PROBE_RUN=$(run_of org.example.quickjs-smoke)
+wait_log_since "SMOKE-READY quickjs" "$restart_line"
+PROBE_PID=$(app_pid org.example.quickjs-smoke/main.js)
+[ -n "$PROBE_PID" ] || die "QuickJS host process not found after restart"
 
 say "daemon crash: terminal event cleanup"
-kill -9 "${DAEMON_PID:-0}"
+kill -9 "$DAEMON_PID"
 wait "$DAEMON_PID" 2>/dev/null || true
+DAEMON_PID=""
+PROBE_RUN=""
+TARGET_RUN=""
 # The bus socket is gone without a supervisor left to SIGTERM the hosts. Both
 # hosts must observe the terminal disconnect and exit on their own.
 wait_gone "$PROBE_PID"
 wait_gone "$TARGET_PID"
-sleep 1
-if pgrep -f "$LIB/capsulad-quickjs" >/dev/null 2>&1 ||
-   pgrep -f "$LIB/capsulad-micropython" >/dev/null 2>&1; then
-  die "interpreter host survived daemon shutdown"
-fi
 
 say "PASS: QuickJS + MicroPython READY, unary, events, routed calls, stream cancel, stop/crash cleanup, daemon-crash disconnect cleanup"

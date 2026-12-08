@@ -478,8 +478,15 @@ func TestPAHTTPProductionIntegration(t *testing.T) {
 	})
 
 	t.Run("operator chunked", func(t *testing.T) {
+		// Different PCM distinguishes this write from the previous request,
+		// because LastOutput retains the last mixer frame when idle.
+		quiet := bytes.Clone(small)
+		for i := 44; i < len(quiet); i += 2 {
+			sample := int16(binary.LittleEndian.Uint16(quiet[i:]))
+			binary.LittleEndian.PutUint16(quiet[i:], uint16(sample/2))
+		}
 		before := e.sim.LastOutput()
-		code, body := e.postWith(t, e.client, e.operatorHeaders(), small, true)
+		code, body := e.postWith(t, e.client, e.operatorHeaders(), quiet, true)
 		e.assertPlayed(t, before, code, body)
 	})
 

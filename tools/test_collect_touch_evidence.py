@@ -79,6 +79,7 @@ elif " logs " in cmd:
         stamp = str(uptime()) + "ms"
         print(f"{stamp}  info  unrelated  SSID=PRIVATE_WIFI", flush=True)
         print(f"{stamp}  info  input  panel gesture swipe_right resolved tier=full press_gap={233 + attempt}ms from FAT-SERIAL-TEST 192.0.2.2", flush=True)
+        (root / f"sent-log-{transport}-{attempt}").touch()
         if attempt == 2:
             time.sleep(.25)  # a deferred decision arrives after the operator asks to retry
             print(f"{uptime()}ms  info  input  panel gesture swipe_left resolved press_gap=901ms", flush=True)
@@ -104,6 +105,7 @@ elif "touch-reader" in cmd:
         time.sleep(.02)
         sys.stdout.buffer.write(record[5:])
         sys.stdout.buffer.flush()
+        (root / f"sent-evdev-{transport}-{attempt}").touch()
         if attempt == 2:
             time.sleep(.25)
             sys.stdout.buffer.write(struct.pack("<qqHHi", 19 + attempt, 30, 1, 115, 0))
@@ -138,7 +140,7 @@ class TouchEvidence(unittest.TestCase):
         os.close(slave)
         received = b""
 
-        def reply(prompt, value, before=None):
+        def reply(prompt, value, touch=None):
             nonlocal received
             marker = prompt.encode()
             deadline = time.monotonic() + 8
@@ -147,15 +149,27 @@ class TouchEvidence(unittest.TestCase):
                 if left <= 0 or not select.select([master], [], [], left)[0]:
                     self.fail(f"missing {prompt!r}, terminal: {received.decode(errors='replace')}")
                 try:
-                    received += os.read(master, 16384)
+                    chunk = os.read(master, 16384)
                 except OSError as exc:
                     self.fail(f"collector exited before {prompt!r}: {exc}, terminal: {received.decode(errors='replace')}")
+                if not chunk:
+                    self.fail(f"collector closed before {prompt!r}, terminal: {received.decode(errors='replace')}")
+                received += chunk
             received = received.split(marker, 1)[1]
-            if before:
-                before()
-                time.sleep(.1)  # let the fake device deliver the simulated press before signing off
+            if touch is not None:
+                send_touch(*touch)
             if value is not None:
                 os.write(master, (value + "\n").encode())
+
+        def send_touch(transport, attempt):
+            (self.root / f"touch-{transport}-{attempt}").touch()
+            streams = ("log",) if (self.root / "ambiguous").exists() else ("log", "evdev")
+            markers = [self.root / f"sent-{stream}-{transport}-{attempt}" for stream in streams]
+            deadline = time.monotonic() + 8
+            while missing := [marker.name for marker in markers if not marker.exists()]:
+                if time.monotonic() >= deadline:
+                    self.fail(f"fake adb did not send {', '.join(missing)}")
+                time.sleep(.005)
 
         try:
             for fat in platforms:
@@ -163,8 +177,7 @@ class TouchEvidence(unittest.TestCase):
                 reply("Playback available", "yes")
                 prefix, transport = ("F", 10) if fat else ("M", 11)
                 first = ("F10-1" if fat else "M06-1") if retest else "F10-1" if focused else f"{prefix}01-1"
-                reply(f"Do it now — {first}:", "nothing; token=PRIVATE_TOKEN",
-                      before=(self.root / f"touch-{transport}-1").touch)
+                reply(f"Do it now — {first}:", "nothing; token=PRIVATE_TOKEN", (transport, 1))
                 cards = collector.card("F", collector.FAT, ("hold", "circle")) if fat else collector.card("M", collector.MINI, ("correction-",))
                 if retest:
                     ids = {"F10-1", "F10-2"} if fat else {"M06-1", "M06-2", "M09-1", "M09-2", "M12-1", "M12-2", "M13-1"}
@@ -173,10 +186,9 @@ class TouchEvidence(unittest.TestCase):
                     cards = (trial for trial in cards if trial[1] in {"hold", "circle-cw", "circle-ccw"})
                 if retry:
                     reply(f"Do it now — {prefix}02-1:", None)
-                    reply("[r] Retry", "r", before=(self.root / f"touch-{transport}-2").touch)
+                    reply("[r] Retry", "r", (transport, 2))
                     reply("Attempt discarded.", None)
-                    reply(f"Do it now — {prefix}02-1:", "replacement observation",
-                          before=(self.root / f"touch-{transport}-3").touch)
+                    reply(f"Do it now — {prefix}02-1:", "replacement observation", (transport, 3))
                 for ident, _, _ in list(cards)[2 if retry else 1:]:
                     reply(f"Do it now — {ident}:", "q" if early else "s")
                     if early:

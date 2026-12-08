@@ -217,6 +217,7 @@ NATIVE_METADATA_LIBRARY := libcapsulad.so.1
 endif
 
 .PHONY: core apps installer _core _app-deps _apps check-target-toolchain all release debug all-targets daemon daemon-release daemon-debug capsulad capsulad-cli capsulad-cli-host installer-host test-installer deploy-bundle web sdk sdk-go sdk-rust native interpreter interpreter-quickjs interpreter-micropython dumbassistant marusia cadence opencapsula simon soundboard hardwaretest pa radio homeassistant airplay airplay-target product-apps test test-go test-race test-sdk check-sdk-abi test-dumbassistant test-marusia test-cadence test-opencapsula test-apps test-simon test-soundboard test-hardwaretest test-pa test-radio test-homeassistant test-airplay test-interpreter clean
+.PHONY: test-tools
 
 # Public release targets. Everything else below is an internal or development
 # helper; only LIBC and PROFILE are inputs.
@@ -577,14 +578,9 @@ airplay-target:
 # native ones; each target is also usable on its own.
 product-apps: simon pa radio homeassistant airplay
 
-# `make test` runs every Go module that ships in this repository: the root Go
-# module, the nested app modules (the four assistants, Internet Radio and the
-# Home Assistant bridge), the Rust binding and the native crate (the frozen C
-# ABI), plus a compile of the public C++ example. `make test-race` adds the race
-# detector to the root module. The script-app suites need Node or CPython, so
-# they stay out of it: run them with `make test-apps` (`test-simon`, `test-pa`,
-# `test-interpreter`).
-test: test-go test-sdk test-dumbassistant test-marusia test-cadence test-opencapsula test-radio test-homeassistant test-airplay test-installer
+# Host Go modules, SDK bindings/native runtime, C++ example and installer.
+# Script-app and interpreter checks are in test-apps; root Go races are in test-race.
+test: test-go test-sdk test-dumbassistant test-marusia test-cadence test-opencapsula test-radio test-homeassistant test-airplay test-hardwaretest test-installer
 
 # Host-only installer build used by development. `make installer` is the
 # public target and builds all supported host platforms.
@@ -599,14 +595,16 @@ test-installer:
 	sh tools/test-local-installer.sh
 
 
+# Keep local source copies under build/ out of the root module's test discovery.
+ROOT_GO_PACKAGES := ./cmd/... ./gen/... ./internal/... ./web/protogen
+
 test-go:
-	$(GO) test -ldflags "$(GO_LINKMODE)" ./...
+	$(GO) test -timeout 20m -ldflags "$(GO_LINKMODE)" $(ROOT_GO_PACKAGES)
 
 test-race:
-	$(GO) test -race -ldflags "$(GO_LINKMODE)" ./...
+	$(GO) test -timeout 20m -race -ldflags "$(GO_LINKMODE)" $(ROOT_GO_PACKAGES)
 
-# The native crate is the only test suite that exercises the real ABI; the
-# C++ example proves the shipped header still compiles.
+# Compile the public C++ example as well as running the SDK suites.
 test-sdk: check-sdk-abi
 	cd sdk/go && $(CGO_GO_ENV) $(GO) test -ldflags "$(HOST_GO_LINKMODE)" ./...
 	$(CARGO) test --locked --manifest-path sdk/rust/Cargo.toml $(NATIVE_CARGO_MODE) $(NATIVE_CARGO_TARGET)
@@ -648,13 +646,15 @@ test-interpreter:
 	$(BINDIR)/capsulad-paths-test
 	$(CC) -std=c11 -Wall -Wextra -Iinterpreter/common interpreter/common/capsulad_files_test.c -o $(BINDIR)/capsulad-files-test
 	$(BINDIR)/capsulad-files-test
+	$(CC) -std=c11 -Wall -Wextra -pthread -I$(NATIVE_DIR)/include -Iinterpreter/common interpreter/common/capsulad_host_test.c -o $(BINDIR)/capsulad-host-test
+	$(BINDIR)/capsulad-host-test
 	python3 interpreter/micropython/sdk_test.py
 
-# Host-side suites. Simon's contract tests load the shipped main.js into a fake
-# QuickJS host under Node; Internet Radio's unit tests are a nested Go module;
-# the Home Assistant integration is another nested Go module; and the MicroPython
-# host's pure-Python prelude has its own self-test (timers included).
-test-apps: test-simon test-soundboard test-hardwaretest test-radio test-homeassistant test-pa test-interpreter
+test-apps: test-simon test-soundboard test-pa test-interpreter
+
+test-tools:
+	sh tools/check-deploy-bundle.sh
+	python3 -B tools/test_collect_touch_evidence.py
 
 test-simon:
 	node --test apps/simon/test/*.test.mjs

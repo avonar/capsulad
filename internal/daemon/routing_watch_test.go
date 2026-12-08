@@ -48,14 +48,21 @@ func routingWatchDaemon(t *testing.T) *Daemon {
 
 type routingWatchStream struct {
 	grpc.ServerStream
-	ctx  context.Context
-	sent chan *frameworkv1.RoutingState
-	gate chan struct{}
+	ctx     context.Context
+	sent    chan *frameworkv1.RoutingState
+	gate    chan struct{}
+	blocked chan struct{}
 }
 
 func (s *routingWatchStream) Context() context.Context { return s.ctx }
 func (s *routingWatchStream) Send(state *frameworkv1.RoutingState) error {
 	if s.gate != nil {
+		if s.blocked != nil {
+			select {
+			case s.blocked <- struct{}{}:
+			default:
+			}
+		}
 		<-s.gate
 	}
 	s.sent <- state
@@ -134,8 +141,13 @@ func TestWatchRoutingFollowsChangesWithoutPolling(t *testing.T) {
 	// stream then delivers the state it was sending and converges on the
 	// latest revision with one more message, not one per change.
 	stream.gate = make(chan struct{})
+	stream.blocked = make(chan struct{}, 1)
 	d.router.Recompute(watchRing, "burst 0")
-	time.Sleep(50 * time.Millisecond) // the handler is now blocked in Send
+	select {
+	case <-stream.blocked:
+	case <-time.After(time.Second):
+		t.Fatal("the watch handler did not reach Send")
+	}
 	for range 20 {
 		d.router.Recompute(watchRing, "burst")
 	}

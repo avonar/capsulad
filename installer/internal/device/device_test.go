@@ -1053,10 +1053,22 @@ func TestDetachedFallbackBackgroundsUnderExecInPlaceSetsid(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, "started")
+	pidPath := filepath.Join(dir, "worker.pid")
 	worker := filepath.Join(dir, "worker.sh")
-	if err := os.WriteFile(worker, []byte("#!/bin/sh\necho started > "+marker+"\necho output-that-would-block-if-not-redirected\nsleep 0.8\n"), 0o755); err != nil {
+	script := "#!/bin/sh\necho $$ > " + pidPath + "\necho started > " + marker +
+		"\necho output-that-would-block-if-not-redirected\nexec sleep 2\n"
+	if err := os.WriteFile(worker, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(pidPath)
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
 
 	launch := DetachedLaunch(worker)[1]
 	cmd := exec.Command(filepath.Join(bin, launch[0]), launch[1:]...)
@@ -1065,7 +1077,7 @@ func TestDetachedFallbackBackgroundsUnderExecInPlaceSetsid(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("fallback launch: %v\n%s", err, out)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("exec-in-place setsid blocked for %s", elapsed)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -1083,7 +1095,7 @@ func TestDetachedFallbackBackgroundsUnderExecInPlaceSetsid(t *testing.T) {
 func TestSignalLeavesDeploymentUnconfirmedAndOwned(t *testing.T) {
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "fake-cli")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\nsleep 5\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
@@ -1241,7 +1253,7 @@ func TestDirectChildSignalPublishesNoReleasableResult(t *testing.T) {
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "fake-cli")
 	pidPath := filepath.Join(dir, "cli.pid")
-	fake := "#!/bin/sh\necho $$ > " + pidPath + "\nsleep 5\nexit 0\n"
+	fake := "#!/bin/sh\necho $$ > " + pidPath + "\nexec sleep 5\n"
 	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}

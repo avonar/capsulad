@@ -474,15 +474,21 @@ func TestFatSplitContactsDoNotFabricateHold(t *testing.T) {
 		HoldToTalk:  func() bool { return true },
 		MediaToggle: func() { toggles.Add(1) },
 	})
-	send := func(touching bool) {
-		m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5, Touching: touching}}}})
+	// Carry the fragment durations in event timestamps instead of wall-clock
+	// sleeps. A loaded runner can stretch a 9 ms sleep past the 40 ms stitch
+	// window, which would turn one physical contact into separate taps; the
+	// replayed gaps then match the reported stream regardless of scheduling.
+	held := []time.Duration{107 * time.Millisecond, 17 * time.Millisecond, 18 * time.Millisecond, 10 * time.Millisecond}
+	frames := []fatTraceFrame{{0, 1, 0.5, 0.5, true}}
+	for i, d := range held {
+		frames = append(frames, fatTraceFrame{d.Microseconds(), 1, 0.5, 0.5, false})
+		if i < len(held)-1 {
+			frames = append(frames, fatTraceFrame{9000, 1, 0.5, 0.5, true})
+		}
 	}
-	for _, held := range []time.Duration{107 * time.Millisecond, 17 * time.Millisecond, 18 * time.Millisecond, 10 * time.Millisecond} {
-		send(true)
-		time.Sleep(held)
-		send(false)
-		time.Sleep(9 * time.Millisecond)
-	}
+	feedFatTrace(t, m, m.clock.NowNS()+uint64(time.Hour), frames)
+	// The hold timers are wall-clock timers, so the absence of a fabricated
+	// hold is observed past the threshold after the final fragment resolves.
 	time.Sleep(holdThreshold + 100*time.Millisecond)
 	if activations.Load() != 0 || releases.Load() != 0 {
 		t.Fatalf("split contacts fabricated a hold: activation=%d release=%d",

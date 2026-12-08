@@ -315,13 +315,30 @@ test('a repeated initial value is not acknowledged by an uncorrelated state', ()
 })
 
 test('the settings document exposes the canonical daisyUI controls', () => {
-  assert.match(documentHTML, /id="stations"[^>]*class="textarea textarea-bordered[^"]*"/)
-  assert.match(documentHTML, /id="autoplay"[^>]*class="checkbox"/)
-  assert.match(documentHTML, /id="always-display"[^>]*class="checkbox"/)
-  assert.match(documentHTML, /class="btn btn-primary"/)
-  assert.match(documentHTML, /class="alert" id="status"/)
-  assert.match(documentHTML, /id="status"[^>]*hidden/)
-  assert.match(documentHTML, /status\.hidden = !text/)
+  const openingTag = (id) => {
+    const match = documentHTML.match(new RegExp(`<[^>]*\\bid="${id}"[^>]*>`))
+    assert.ok(match, `the settings document has no #${id} control`)
+    return match[0]
+  }
+  const classes = (tag) => {
+    const match = tag.match(/\bclass="([^"]*)"/)
+    return match ? match[1].split(/\s+/).filter(Boolean) : []
+  }
+
+  const stations = openingTag('stations')
+  assert.equal(stations.startsWith('<textarea'), true)
+  assert.ok(classes(stations).includes('textarea'))
+  assert.ok(classes(stations).includes('textarea-bordered'))
+  assert.ok(classes(openingTag('autoplay')).includes('checkbox'))
+  assert.ok(classes(openingTag('always-display')).includes('checkbox'))
+  const save = openingTag('save')
+  assert.ok(classes(save).includes('btn'))
+  assert.ok(classes(save).includes('btn-primary'))
+
+  const status = openingTag('status')
+  assert.ok(classes(status).includes('alert'))
+  assert.match(status, /\bhidden\b/)
+  assert.match(documentHTML, /status\.hidden\s*=\s*!text/)
   assert.match(documentHTML, /Always display station number/)
 })
 

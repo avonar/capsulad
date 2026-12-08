@@ -94,6 +94,10 @@ type fakeSinkBluetooth struct {
 	session     bluetooth.AudioLink
 	sessionErr  error
 	sessionReqs int
+	// sessionHook observes the link reads; it receives the 1-based call number
+	// so a test can deliver a manager event deterministically after the first
+	// read and before the verification deadline.
+	sessionHook func(call int)
 	requests    int
 	requestErr  error
 	// requestHook, when set, replaces the immediate request result so a test can
@@ -612,9 +616,14 @@ func TestBluetoothStatusReportsAudioProfileNotReady(t *testing.T) {
 
 func (f *fakeSinkBluetooth) Session(context.Context, string) (bluetooth.AudioLink, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.sessionReqs++
-	return f.session, f.sessionErr
+	link, err := f.session, f.sessionErr
+	hook, call := f.sessionHook, f.sessionReqs
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	return link, err
 }
 
 func (f *fakeSinkBluetooth) RequestA2DPProfile(ctx context.Context, _ string) error {
@@ -677,13 +686,19 @@ func TestBluetoothSessionProfileRequestRunsOncePerConnection(t *testing.T) {
 	guard := newBTSessionGuard()
 	current := func() bool { return true }
 	// The wait is event-driven: one manager event is one reason to re-read the
-	// link, and the deadline is the only timer.
-	go func() {
-		time.Sleep(5 * time.Millisecond)
+	// link, and the deadline is the only timer. Deliver the media event during
+	// the first read, after its link snapshot, so the re-read is guaranteed
+	// and does not race the verification deadline.
+	bt.mu.Lock()
+	bt.sessionHook = func(call int) {
+		if call != 1 {
+			return
+		}
 		bt.Memory.SetMedia(bluetooth.MediaState{
 			Present: true, DeviceAddress: sessionTestAddress, DeviceName: "Phone",
 		})
-	}()
+	}
+	bt.mu.Unlock()
 	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(), guard, 1, current)
 	if got := bt.requestCount(); got != 1 {
 		t.Fatalf("profile requests = %d, want exactly one", got)
