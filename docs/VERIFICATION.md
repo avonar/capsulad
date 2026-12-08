@@ -108,7 +108,8 @@ verifier at its fixed origin, not a deployed-service result.
   `provenance-production` environment's `VERCEL_TOKEN`, verifies its downloaded artifact with a
   pinned signer workflow/source digest/GitHub-hosted-runner restriction, deploys the prebuilt
   Build Output with `--prod --skip-domain`, smokes the immutable URL, promotes, smokes production,
-  and attests and publishes a receipt. No workflow run or deployment is recorded here.
+  and attests the deployment archive. The evidence receipt is kept as a workflow artifact; the
+  workflow creates no GitHub release or tag. No workflow run or deployment is recorded here.
 - **Observed browser UI proof (simulator + loopback fixture).** A real signed-in Chromium run
   against the simulator and a loopback fixture verifier made no verifier POSTs for the App Details
   initial snapshot, cached watcher rebuilds or settings reopen. The explicit **Verify build

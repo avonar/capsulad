@@ -141,8 +141,9 @@ CI is split the same way:
 - `.github/workflows/provenance-ci.yml` tests the Node verifier and deployment tooling, checks
   pins, and reproduces the prebuilt deployment archive.
 - `.github/workflows/provenance-deploy.yml` deploys the attested prebuilt verifier from the
-  default branch of the main repository and publishes its deployment receipt. It needs the
-  repository variables and `provenance-production` environment described in
+  default branch of the main repository, keeps its deployment evidence as a workflow artifact,
+  and creates no release or tag. It needs the repository variables and
+  `provenance-production` environment described in
   [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#service-layout-and-local-setup).
 
 Both release workflows build on native arm64 runners inside the pinned builder images.

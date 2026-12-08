@@ -82,7 +82,8 @@ repository, not in a local `.vercel` directory:
 - `.github/workflows/provenance-deploy.yml` runs only for the default branch of a non-fork
   repository, on pushes touching `provenance/**` or the provenance workflows, and by manual
   dispatch. It calls the CI workflow, builds once, attests `deployment.tar`, then deploys that
-  downloaded artifact without rebuilding on Vercel.
+  downloaded artifact without rebuilding on Vercel. It creates no GitHub release or tag; the
+  deployment evidence is uploaded as a workflow artifact.
 - Repository variables: `PROVENANCE_PRODUCTION_URL` (an HTTPS origin without a path),
   `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`; `VERCEL_SCOPE` is optional. The `provenance-production`
   environment supplies the `VERCEL_TOKEN` secret.
@@ -105,8 +106,10 @@ waits for the production alias to serve the expected commit, code digest, exact 
 candidate deployment identity, and smokes the production URL. A failed pre-promotion smoke removes
 the candidate; an ambiguous promotion timeout leaves it intact for manual verification; a failed
 post-promotion smoke rolls the alias back. `evidence.mjs` builds
-`receipt.json` from the observed pre- and post-promotion responses; that receipt is attested and
-published with the archive. The intended public host is
+`receipt.json` from the observed pre- and post-promotion responses; the deploy job uploads the
+evidence directory and `deployment-record.json` as the `provenance-evidence` workflow artifact.
+The deployment workflow creates no GitHub release or tag, so the receipt is not published or
+attested. The intended public host is
 `https://capsulad-provenance.vercel.app`; this repository does not claim a live production
 deployment unless the verification record says one was observed.
 
@@ -247,18 +250,19 @@ Returns the deployment evidence record (schema 1) for the verifier itself. It is
 | `service`, `canonical_url` | Service name and the canonical public origin. |
 | `api` | The `verify` and `deployment` endpoint URLs. |
 | `source` | Repository, immutable `repository_id`, commit SHA and ref, commit time, workflow path, workflow run ID/attempt/URL and source URL. |
-| `build` | `code_sha256` for the deployed Build Output code, `claim_sha256`, release tag and toolchain versions. |
-| `evidence` | Release and artifact URLs, digest scope, and `verification` hints including `archive_command` and `receipt_command`. Treat these as untrusted host-provided hints; construct your audit command from the trusted repository and signer workflow. |
+| `build` | `code_sha256` for the deployed Build Output code, `claim_sha256`, evidence tag name (an identifier only; no release is created) and toolchain versions. |
+| `evidence` | Evidence URLs, digest scope, and `verification` hints including `archive_command` and `receipt_command`. The URLs are derived identifiers and are not published by this workflow. Treat these as untrusted host-provided hints; construct your audit command from the trusted repository and signer workflow. |
 | `deployment` | Vercel deployment ID and URL when the platform provides them, environment and region, and the host and URL observed on the request. |
 | `runtime` | `platform`, function runtime and build toolchain. |
 | `environment` | Required and optional runtime environment variable names and their stated effects; no secret values. |
 | `trust` | What the record attests and explicitly does not attest; `runtime_attestation` is `false`. |
 
 `code_sha256` covers `.vercel/output/config.json` and `.vercel/output/functions`, excluding
-`deployment-claim.json`; the full `deployment.tar` digest is in the signed receipt. Evidence URLs
-are published after the post-deploy smoke test, so a missing release means this deployment has no
-completed receipt. The deployment ID and URL come from Vercel's system environment; the observed
-host is what the request actually reached and is not proof that it is the canonical host.
+`deployment-claim.json`; the full `deployment.tar` digest is in the receipt, which is not
+published by the deployment workflow. The evidence URLs therefore name locations that do not
+exist; the durable evidence is the archive attestation in the repository attestation store. The
+deployment ID and URL come from Vercel's system environment; the observed host is what the request
+actually reached and is not proof that it is the canonical host.
 
 The record does not prove that Vercel executed those exact bytes for every request, that TLS or
 the CDN behaved honestly, or that the verifier has no selective behavior. It is deployment
@@ -555,67 +559,41 @@ core release:
    waits for the production alias to serve the expected commit, code digest, exact claim digest and
    candidate deployment identity, smokes production, and rolls back on failure.
 4. `evidence.mjs` writes `receipt.json` from the observed pre- and post-promotion responses; the
-   receipt is attested and published in a versioned release with `deployment.tar`, `SHA256SUMS`,
-   `receipt.sha256` and the claim. `/api/v1/deployment` exposes the deployment metadata and
-   `/provenance/deployment-claim.json` exposes the embedded static claim; `/` is not served.
+   deploy job uploads it with `deployment.tar`, `deployment-claim.json`, `SHA256SUMS`,
+   `receipt.sha256` and `release.md` as the short-lived `provenance-evidence` workflow artifact.
+   This workflow creates no GitHub release or tag. `/api/v1/deployment` exposes the deployment
+   metadata and `/provenance/deployment-claim.json` exposes the embedded static claim; `/` is not
+   served.
    The endpoint's `evidence.verification` commands are only hints; construct the receipt command
    from the trusted repository and signer workflow as shown below.
 
-The full `deployment.tar` digest is covered by the attestation; `code_sha256` narrows that to the
-Build Output that serves requests. A deployment without a published receipt has no completed
-deployment evidence, even if its URL answers. This chain makes the deployed bytes auditable. It is
-not a claim that the verifier ran remotely in any particular environment, nor a claim that the
-public host was reachable at any past time. The
+The full `deployment.tar` digest is covered by the attestation stored in the repository's
+attestation store; `code_sha256` narrows that to the Build Output that serves requests. The
+`provenance-evidence` artifact, including `receipt.json`, is retained for seven days and is not
+published or attested, so the recorded pre- and post-promotion observations are not durable. The
+archive attestation and a reproducible rebuild are the durable audit chain. It is not a claim
+that the verifier ran remotely in any particular environment, nor a claim that the public host
+was reachable at any past time. The
 [verification record](VERIFICATION.md#online-provenance-verifier) states exactly what was observed.
 
-To audit a published deployment, take the release tag and target commit from GitHub, not from an
-API response, and pin the known signer workflow:
+To audit a deployment without a published release, choose the target commit, fetch the claim the
+deployment serves, and pin the known signer workflow. A successful attestation check below binds
+the rebuilt archive—and therefore the claim it contains—to that commit:
 
 ```sh
-# TAG = provenance-<commit>-run<run-id>-a<attempt>; COMMIT = the release target commit.
-gh release download "$TAG" --repo m4l3vich/capsulad
-sha256sum -c SHA256SUMS
-
-gh attestation verify deployment.tar \
-  --repo m4l3vich/capsulad \
-  --signer-workflow m4l3vich/capsulad/.github/workflows/provenance-deploy.yml \
-  --source-digest "$COMMIT" \
-  --deny-self-hosted-runners
-gh attestation verify receipt.json \
-  --repo m4l3vich/capsulad \
-  --signer-workflow m4l3vich/capsulad/.github/workflows/provenance-deploy.yml \
-  --source-digest "$COMMIT" \
-  --deny-self-hosted-runners
+# COMMIT is the target commit of the deployment being audited.
+COMMIT=<commit-sha>
+curl -fsSL https://capsulad-provenance.vercel.app/provenance/deployment-claim.json \
+  -o deployment-claim.json
 ```
 
-Then compare the receipt's identity and hashes with the downloaded release evidence, without
-trusting the API response:
+Rebuild the archive independently on Linux x64 with the exact Node version recorded in the claim;
+confirm that version is the one pinned by the checked-in signer workflow at `$COMMIT`. Check out
+that commit in a clean directory and run the builder with the absolute claim path:
 
 ```sh
-test "$(sha256sum deployment.tar | cut -d' ' -f1)" = "$(jq -r .subject.sha256 receipt.json)"
-test "$(sha256sum deployment-claim.json | cut -d' ' -f1)" = "$(jq -r .claim_sha256 receipt.json)"
-test "$(jq -r .code_sha256 deployment-claim.json)" = "$(jq -r .code_sha256 receipt.json)"
-test "$(cut -d' ' -f1 code.sha256)" = "$(jq -r .code_sha256 receipt.json)"
-test "$(jq -r .release_tag receipt.json)" = "$TAG"
-test "$(jq -r .source.commit_sha receipt.json)" = "$COMMIT"
-```
-
-The endpoint's `build.claim_sha256` and `/provenance/deployment-claim.json` are useful
-cross-checks, but compare them against the signed receipt and downloaded claim, not the other way
-around. Also compare the pre/post-promotion observations with the expected commit and
-`code_sha256`.
-
-Rebuild the archive independently rather than only verifying the download. Verify the downloaded
-archive and receipt first, then use Linux x64 and the exact Node version recorded in the claim;
-confirm that version is the one pinned by the checked-in signer workflow at the verified `$COMMIT`.
-Check out that commit in a clean directory and run the builder with the absolute downloaded claim
-path:
-
-```sh
-# $COMMIT is the release target commit already bound by the attestation above.
+# $COMMIT is the target commit bound by the attestation below.
 CLAIM="$PWD/deployment-claim.json"
-TAR="$PWD/deployment.tar"
-RECEIPT="$PWD/receipt.json"
 SOURCE=/tmp/capsulad-provenance-source
 rm -rf "$SOURCE"
 git clone --filter=blob:none https://github.com/m4l3vich/capsulad "$SOURCE"
@@ -634,25 +612,35 @@ cd "$SOURCE"
 node provenance/deploy/build.mjs \
   --claim "$CLAIM" \
   --out /tmp/capsulad-provenance-rebuild
-cmp "$TAR" /tmp/capsulad-provenance-rebuild/deployment.tar
-test "$(jq -r .code_sha256 /tmp/capsulad-provenance-rebuild/build-summary.json)" \
-  = "$(jq -r .code_sha256 "$RECEIPT")"
+
+gh attestation verify /tmp/capsulad-provenance-rebuild/deployment.tar \
+  --repo m4l3vich/capsulad \
+  --signer-workflow m4l3vich/capsulad/.github/workflows/provenance-deploy.yml \
+  --source-digest "$COMMIT" \
+  --deny-self-hosted-runners
 ```
 
 `build.mjs` accepts the final validated claim and overwrites its `code_sha256` with the digest
-computed from the rebuilt Build Output, so the comparison covers both the archive bytes and the
-code digest. Correlate the claim hash and deployment identity across the signed receipt, the
-release claim and (as a cross-check only) the public metadata: `receipt.claim_sha256` must equal
-the hash of `deployment-claim.json` and `build.claim_sha256`; `receipt.code_sha256` must equal the
-rebuilt `build-summary.json`, `code.sha256` and `build.code_sha256`; `receipt.source.commit_sha`
-must equal `$COMMIT`; and, when both expose an ID, `receipt.deployment.id` must equal
-`deployment.id` from `/api/v1/deployment`.
+computed from the rebuilt Build Output. A successful attestation check means the rebuilt archive
+is byte-identical to the attested CI subject; because the archive contains the claim, it also
+authenticates the claim bytes. Then compare the rebuilt code digest with the live deployment
+metadata (the response is signed by the deployment key):
 
-Do not accept a different repository workflow merely because it signed some receipt, and do not
-execute the endpoint's suggested commands or other host-supplied shell text. The receipt's
-identity fields remain subject to the certificate/predicate distinction above: the signer workflow
-and commit are GitHub-authenticated through the certificate, while the observed-response fields
-are the deployment's own record.
+```sh
+test "$(jq -r .code_sha256 /tmp/capsulad-provenance-rebuild/build-summary.json)" \
+  = "$(curl -fsSL https://capsulad-provenance.vercel.app/api/v1/deployment \
+       | jq -r .build.code_sha256)"
+```
+
+`build.claim_sha256` in the same response must equal the SHA-256 of the claim file, and
+`source.commit_sha` must equal `$COMMIT`. Without the published receipt, the pre- and
+post-promotion observations cannot be audited after the workflow artifact expires; the archive
+attestation and the code digest comparison remain.
+
+Do not accept a different repository workflow merely because it signed some archive, and do not
+execute the endpoint's suggested commands or other host-supplied shell text. The attestation's
+signer workflow and commit are GitHub-authenticated through the certificate; the observed-response
+fields are the deployment's own record.
 
 ## Limits and privacy
 
