@@ -18,9 +18,10 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { TONE_FILES, readWav } from "./wav.mjs";
 
-// Every test must reach a terminal path. A 15 s bound keeps a harness mistake
-// (for example an unreachable `when`) from hanging the suite.
-const test = (name, fn) => nodeTest(name, { timeout: 15000 }, fn);
+// Bound both the test and its synchronous VM: the Node test timer cannot
+// interrupt a game loop waiting for an unreachable scripted input.
+const TEST_TIMEOUT_MS = 15_000;
+const test = (name, fn) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, fn);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appDir = join(here, "..");
@@ -476,7 +477,9 @@ function runApp(options = {}) {
     Date: { now: nowMs },
     Math: math,
   });
-  new vm.Script(source, { filename: "main.js" }).runInContext(context);
+  new vm.Script(source, { filename: "main.js" }).runInContext(context, {
+    timeout: TEST_TIMEOUT_MS,
+  });
 
   const audio = opened.find((record) => record.service === AUDIO_SERVICE);
   const ringPresentation = opened.find(
@@ -1335,30 +1338,41 @@ test("an older host without Call.tryRecv fails clearly and closes the presentati
 test("the first and later turns wait a full second before playback", () => {
   const h = runApp({
     random: () => 0.01,
-    scenario: [pressKeys(["mic_toggle"], atRound(1)), pressKeys(["mic_toggle"], atRound(2))],
+    scenario: [pressKeys(["up"], atRound(1)), pressKeys(["up", "up"], atRound(2))],
   });
-  const firstPlay = h.logs.findIndex((line) => line.includes("play round=1"));
-  const ready = h.logs.findIndex((line) => line.includes("simon: start"));
-  assert.ok(firstPlay > ready);
-  const firstFrame = h.ringFrames.find((frame) => frame.pixels.some((p) => p.red || p.green || p.blue));
-  assert.ok(firstFrame, "the first colour is eventually shown");
+  const frameTime = (label, matches) => {
+    const logsAt = h.logs.findIndex((line) => line.includes(label)) + 1;
+    assert.ok(logsAt, `game reached ${label}`);
+    const frame = h.ringFrames.find((item) => item.logsAt === logsAt && matches(item.pixels));
+    assert.ok(frame, `ring frame for ${label}`);
+    return frame.atMs;
+  };
+  const ready = frameTime("simon: start", (pixels) => litIndices(pixels).length === 0);
+  const firstPlay = frameTime("play round=1", isColored);
+  const celebration = frameTime("round complete score=1", (pixels) =>
+    pixels.every((pixel) => pixel.red || pixel.green || pixel.blue),
+  );
+  const secondPlay = frameTime("play round=2", isColored);
+  // The fake Date.now() advances by 1 ms per read; allow the few reads
+  // surrounding the deadline and frame submission, not another polling cycle.
+  for (const [phase, elapsed] of [
+    ["ready", firstPlay - ready],
+    ["round complete", secondPlay - celebration],
+  ]) {
+    assert.ok(elapsed >= 1000 && elapsed <= 1005, `${phase} pause was ${elapsed} ms`);
+  }
+  assert.ok(h.logs.some((line) => line.includes("round complete score=3")));
 });
 
 test("side keys during the turn pause are ignored", () => {
   const h = runApp({
     random: () => 0.01,
     scenario: [
-      {
-        when: (view) => view.logs.some((line) => line.includes("simon: start")),
-        events: (ctl) => {
-          ctl.queueInput([press("mic_toggle", ctl.nowNs())]);
-          return undefined;
-        },
-      },
-      pressKeys(["mic_toggle"], atRound(1)),
+      pressKeys(["left"], whenLog("simon: start")),
+      pressKeys(["up"], atRound(1)),
     ],
   });
-  assert.ok(h.logs.some((line) => line.includes("await round=1 position=0")));
+  assert.ok(h.logs.some((line) => line.includes("round=2 sequence=11 score=1")));
   assert.equal(
     h.logs.filter((line) => line.includes("simon: start")).length,
     1,
