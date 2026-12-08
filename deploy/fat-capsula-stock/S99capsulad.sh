@@ -278,9 +278,10 @@ start() {
     fi
     mkdir -p "$DIR/run" "$DIR/boot"
     retire_vendor || { restore_vendor; return 1; }
-    # The previous daemon may have left the armed timer with a feeder. Release
-    # it first so the new supervisor owns /dev/watchdog on its first open.
-    release_feeder || return 1
+    # A previous daemon may have left the armed timer with a feeder. Keep that
+    # feeder feeding until the new watchdog supervisor starts and asks for the
+    # handback itself: releasing it here leaves only the hardware timeout to
+    # cover a cold daemon start, which can reset the board during a deployment.
     log "starting $CAPSULAD"
     CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform fat-capsula-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &

@@ -20,6 +20,7 @@ import (
 	"capsulad/internal/bootrestart"
 	"capsulad/internal/daemon"
 	"capsulad/internal/logbus"
+	"capsulad/internal/provenance"
 	"capsulad/internal/sandbox"
 	"capsulad/internal/version"
 	"capsulad/internal/websecurity"
@@ -73,6 +74,9 @@ func main() {
 		os.Exit(code)
 	}
 	cfg := daemon.Config{}
+	// Build provenance verification always uses the fixed online verifier; it
+	// is not a flag, environment variable or data-dir setting.
+	cfg.ProvenanceVerifier = provenance.DefaultOrigin
 	rk := profile.RK3308Rev4Stock
 	fs := flag.NewFlagSet("capsulad", flag.ExitOnError)
 	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine")

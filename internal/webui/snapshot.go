@@ -287,6 +287,17 @@ func (s *Server) buildSettings(ctx context.Context, assistant bool) (*webv1.Sett
 	return view, nil
 }
 
+func provenanceView(prov *frameworkv1.BinaryProvenanceResult) *webv1.ProvenanceView {
+	if prov == nil {
+		return nil
+	}
+	return &webv1.ProvenanceView{
+		Status: prov.GetStatus().String(), Detail: prov.GetDetail(), SubjectSha256Hex: prov.GetSubjectSha256Hex(),
+		VerifiedRepository: prov.GetVerifiedRepository(), VerifiedWorkflow: prov.GetVerifiedWorkflow(),
+		VerifiedCommitSha: prov.GetVerifiedCommitSha(),
+	}
+}
+
 func (s *Server) applicationView(ctx context.Context, appID string) (*webv1.ApplicationView, error) {
 	appsvc := frameworkv1.NewApplicationServiceClient(s.Conn)
 	apps, err := appsvc.ListApplications(ctx, &frameworkv1.ListApplicationsRequest{})
@@ -359,11 +370,7 @@ func (s *Server) applicationView(ctx context.Context, appID string) (*webv1.Appl
 		view.Runs = runViews(runs.GetRuns(), map[string]bool{appID: view.SelectedDefault})
 	}
 	if prov, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: appID}); err == nil {
-		view.Provenance = &webv1.ProvenanceView{
-			Status: prov.GetStatus().String(), Detail: prov.GetDetail(), SubjectSha256Hex: prov.GetSubjectSha256Hex(),
-			VerifiedRepository: prov.GetVerifiedRepository(), VerifiedWorkflow: prov.GetVerifiedWorkflow(),
-			VerifiedCommitSha: prov.GetVerifiedCommitSha(),
-		}
+		view.Provenance = provenanceView(prov)
 	}
 	view.Logs = logViews(s.logsTail(ctx, appID, 120))
 	// The clock and ring pages render the built-in apps' standard contracts.

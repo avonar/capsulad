@@ -178,7 +178,9 @@ start() {
         stop
     fi
     mkdir -p "$DIR/run" "$DIR/boot"
-    release_feeder || return 1
+    # Keep a handed-off timer with its feeder until the new watchdog supervisor
+    # reclaims it; releasing here can exceed the hardware timeout while a cold
+    # daemon is still starting.
     log "starting $CAPSULAD"
     CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform amlogic-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &

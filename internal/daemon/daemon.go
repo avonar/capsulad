@@ -41,6 +41,7 @@ import (
 	"capsulad/internal/manifest"
 	"capsulad/internal/presentations"
 	"capsulad/internal/presets"
+	"capsulad/internal/provenance"
 	"capsulad/internal/registry"
 	"capsulad/internal/routing"
 	"capsulad/internal/sandbox"
@@ -138,6 +139,11 @@ type Config struct {
 	// inject a fake; nil selects the Avahi-backed (or explicitly unsupported)
 	// manager for Platform.
 	DiscoveryServices discovery.ServiceManager
+	// ProvenanceVerifier is the online build-provenance verifier origin. The
+	// composition root sets it to provenance.DefaultOrigin; it stays internal
+	// so tests can leave it empty or point at a fixture server. Empty means no
+	// online verifier in this build.
+	ProvenanceVerifier string
 }
 
 // logOptions keeps only errors on flash: routine records live in the ring.
@@ -255,6 +261,18 @@ type Daemon struct {
 	recording   bool
 	assets      *assets.Catalog
 	websec      *websecurity.Store
+
+	// prov is nil when no verifier origin is configured. provCache binds each
+	// result to the registry's current *App, so a replacement can never reuse
+	// evidence computed for different bytes, and provSem bounds concurrent
+	// hashing/online work across all callers (apps can read this RPC).
+	provReceipts   *provenance.ReceiptStore
+	prov           *provenance.Client
+	provSem        chan struct{}
+	provMu         sync.Mutex
+	provCache      map[string]*provCacheEntry
+	provTimeout    time.Duration
+	coreExecutable string
 
 	// pkgMu serialises starting an application against replacing or removing
 	// its package. One lock, not one per app: the registry rescan a package
@@ -522,6 +540,22 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		uiChanges:        uichanges.New(),
 		installSlot:      make(chan struct{}, 1),
 		physicalMicKnown: !cfg.Profile.Input.PhysicalMicSwitch,
+		provSem:          make(chan struct{}, provenanceConcurrency),
+		provCache:        map[string]*provCacheEntry{},
+		provTimeout:      provenanceRequestTimeout,
+	}
+	if cfg.ProvenanceVerifier != "" {
+		verifier, err := provenance.NewClient(cfg.ProvenanceVerifier)
+		if err != nil {
+			logs.Warnf("provenance", "", "verifier disabled: %v", err)
+		} else {
+			d.prov = verifier
+		}
+	}
+	if path, err := runningExecutablePath(); err == nil {
+		d.coreExecutable = path
+	} else {
+		logs.Warnf("provenance", "", "core executable unavailable: %v", err)
 	}
 	if cfg.Profile.LED.StockVolumeAnimation != "" {
 		d.stockVolume, err = loadStockVolumeAnimation(
@@ -677,6 +711,9 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	// supervised packages. They are constructed here, after those exist, and
 	// started by Run before external boot applications.
 	d.builtins = newBuiltins(d)
+	// Built-ins share the registry, so stale provider reconciliation must run
+	// after they are registered or a selected built-in would look uninstalled.
+	d.reconcileStaleSelections()
 	d.appCfg.SetValidator(d.validateAppSettings)
 	d.registerAssistantSettingsValidator()
 
@@ -689,6 +726,10 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		StockVolumeCurve: cfg.Profile.Audio.StockVolumeCurve,
 		IndicationActive: d.indicationActive,
 		IndicationCue:    d.audibleMicIndication,
+		// The Fat ring proof becomes ready only after the output loop writes
+		// the first frame of a just-opened presentation (16.6 ms cadence).
+		// Give admission a few ticks to observe it before denying the app.
+		IndicationWaitMS: 500,
 		DefaultAssistantEligible: func(appID string) bool {
 			return d.router.IsUncapturedDefault("role.voice_assistant", appID)
 		},
@@ -701,8 +742,6 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.input = input.NewManager(ctx, clock, logs, touchCaps(d.dev.Touch()), d.touchState, input.Handlers{
 		VolumeUp:               func() bool { return d.adjustVolume(5) },
 		VolumeDown:             func() bool { return d.adjustVolume(-5) },
-		VolumeLevel:            func() float64 { return d.user.Get().Values.MasterVolume },
-		VolumeRestore:          d.restoreVolumeAfterFullSwipe,
 		MicToggle:              func() { d.setMuted(!d.user.Get().Values.MicrophoneMuted) },
 		MicSwitch:              func(state int) { d.handlePhysicalMicSwitch(state) },
 		CoordinatePanel:        d.dev.Platform() == backend.PlatformFatCapsulaStock,
@@ -736,6 +775,12 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	d.micMuteRequests = make(chan struct{}, 1)
 	d.micMuteDone = make(chan struct{})
 	go d.runPhysicalMicMute()
+	if store, err := provenance.OpenReceiptStore(cfg.DataDir); err == nil {
+		d.provReceipts = store
+		go d.restoreInstallProvenance()
+	} else {
+		logs.Warnf("provenance", "", "receipt store unavailable: %v", err)
+	}
 	return d, nil
 }
 
@@ -848,7 +893,6 @@ func touchCaps(t backend.TouchDevice) backend.TouchCaps {
 	return t.Caps()
 }
 
-
 // simulatorManualWakeModel is the virtual backend's manual trigger. It is a
 // framework test hook rather than an installed artifact, so it stays advertised
 // alongside any bundled or trained word on the simulator.
@@ -935,8 +979,8 @@ func (d *Daemon) Run() error {
 			d.logs.Errorf("webui", "", "init failed: %v", err)
 		} else {
 			web.Apps = d.reg
-			web.InstallOfficial = func(ctx context.Context, r io.Reader, id, version string) (*frameworkv1.InstallApplicationResult, error) {
-				out, err := d.installPackageStream(ctx, r, nil, id, version)
+			web.InstallOfficial = func(ctx context.Context, r io.Reader, id, version, confirmedSHA string) (*frameworkv1.InstallApplicationResult, error) {
+				out, err := d.installPackageStream(ctx, r, nil, id, version, confirmedSHA)
 				if err != nil {
 					return nil, err
 				}
@@ -1397,23 +1441,26 @@ func (d *Daemon) manifestSchema(appID string) (*settings.ManifestSchema, bool) {
 	return schema, true
 }
 
-func (d *Daemon) validateUserSettings(v settings.UserSettings) error {
-	for resourceID, appID := range v.DefaultAppByResource {
-		info, ok := d.resources[resourceID]
-		if !ok {
-			return fmt.Errorf("unknown resource %s", resourceID)
-		}
-		if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
-			return fmt.Errorf("resource %s does not accept a default application", resourceID)
-		}
-		if appID == "" {
-			continue
-		}
-		if _, ok := d.reg.Get(appID); !ok {
-			return fmt.Errorf("application %s is not installed", appID)
+func (d *Daemon) validateUserSettings(v settings.UserSettings, changed []string) error {
+	whole := len(changed) == 0
+	if whole || ownsUpdateField(changed, "default_app_by_resource") {
+		for resourceID, appID := range v.DefaultAppByResource {
+			info, ok := d.resources[resourceID]
+			if !ok {
+				return fmt.Errorf("unknown resource %s", resourceID)
+			}
+			if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
+				return fmt.Errorf("resource %s does not accept a default application", resourceID)
+			}
+			if appID == "" {
+				continue
+			}
+			if _, ok := d.reg.Get(appID); !ok {
+				return fmt.Errorf("application %s is not installed", appID)
+			}
 		}
 	}
-	if v.DefaultAssistantAppID != "" {
+	if (whole || ownsUpdateField(changed, "default_assistant_app_id")) && v.DefaultAssistantAppID != "" {
 		if _, ok := d.reg.Get(v.DefaultAssistantAppID); !ok {
 			return fmt.Errorf("assistant application %s is not installed", v.DefaultAssistantAppID)
 		}

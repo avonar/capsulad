@@ -15,6 +15,9 @@ package artifact
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -154,6 +157,10 @@ func OpenReader(parent string, r io.Reader, limits Limits) (*Package, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	if err := SyncTree(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("package stream: sync: %w", err)
+	}
 	m, err := manifest.Load(dir, filepath.Join(dir, ManifestFile))
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -174,7 +181,10 @@ func Extract(src, dst string, limits Limits) error {
 		return err
 	}
 	if info.IsDir() {
-		return copyTree(src, dst, limits)
+		if err := copyTree(src, dst, limits); err != nil {
+			return err
+		}
+		return SyncTree(dst)
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("artifact %s: expected a directory or a .tar.gz archive", src)
@@ -189,7 +199,10 @@ func Extract(src, dst string, limits Limits) error {
 		return fmt.Errorf("artifact %s: expected a gzip-compressed tar (.tar.gz): %w", src, err)
 	}
 	defer gz.Close()
-	return extractTar(tar.NewReader(gz), dst, limits)
+	if err := extractTar(tar.NewReader(gz), dst, limits); err != nil {
+		return err
+	}
+	return SyncTree(dst)
 }
 
 type budget struct {
@@ -352,7 +365,13 @@ func writeStream(target string, r io.Reader, mode os.FileMode, size, max int64) 
 	case n < size:
 		err = io.ErrUnexpectedEOF
 	default:
-		err = f.Chmod(mode)
+		if err = f.Chmod(mode); err == nil {
+			// The package is installed by renaming the staged tree into the
+			// apps root. Sync each file so a power loss before the directory
+			// entries are flushed cannot leave a reported-successful install
+			// with missing or truncated content.
+			err = f.Sync()
+		}
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -368,6 +387,44 @@ func fileMode(mode fs.FileMode) os.FileMode {
 		return 0o755
 	}
 	return 0o444
+}
+
+// SyncDir flushes one directory's entries to the backing store.
+func SyncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// SyncTree flushes a staged package's directory entries bottom-up. Regular
+// files are synced as they are written, so this completes the durability of
+// the hierarchy before the caller renames it into the apps root.
+func SyncTree(root string) error {
+	var dirs []string
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := SyncDir(dirs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // entryName validates one archive entry and returns its cleaned relative path.
@@ -397,6 +454,58 @@ func targetPath(dst, name string) (string, error) {
 	return target, nil
 }
 
+// Digest returns the lowercase hexadecimal SHA-256 of the canonical artifact
+// for the package tree in dir. It streams the same bytes Write would produce
+// into the hash instead of staging an archive, so an installed immutable tree
+// can be identified without writing to the data partition.
+func Digest(dir string) (string, error) {
+	return DigestLimit(dir, DefaultLimits)
+}
+
+// DigestLimit is Digest with an explicit size budget.
+func DigestLimit(dir string, limits Limits) (string, error) {
+	return digestWith(context.Background(), dir, limits)
+}
+
+// DigestContext is Digest that stops streaming when ctx is cancelled. The
+// installed tree is read file by file, so cancellation is observed between
+// chunks rather than only before or after the whole hash.
+func DigestContext(ctx context.Context, dir string) (string, error) {
+	return digestWith(ctx, dir, DefaultLimits)
+}
+
+func digestWith(ctx context.Context, dir string, limits Limits) (string, error) {
+	entries, err := canonicalEntries(dir, limits)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if err := writeTarContext(ctx, h, entries); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// canonicalEntries validates dir as a package root and returns the ordered
+// canonical entry list shared by Write and Digest.
+func canonicalEntries(dir string, limits Limits) ([]entry, error) {
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("package %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("package %s is not a directory", dir)
+	}
+	if _, err := manifest.Load(root, filepath.Join(root, ManifestFile)); err != nil {
+		return nil, fmt.Errorf("package %s: %w", dir, err)
+	}
+	return collect(root, limits)
+}
+
 // Write packages dir into out as the canonical artifact. Entries are sorted,
 // timestamps and ownership are zero, and the mode policy is applied, so the
 // same tree always produces the same bytes.
@@ -406,21 +515,7 @@ func Write(dir, out string) error {
 
 // WriteLimit is Write with an explicit size budget.
 func WriteLimit(dir, out string, limits Limits) error {
-	root, err := filepath.Abs(dir)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(root)
-	if err != nil {
-		return fmt.Errorf("package %s: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("package %s is not a directory", dir)
-	}
-	if _, err := manifest.Load(root, filepath.Join(root, ManifestFile)); err != nil {
-		return fmt.Errorf("package %s: %w", dir, err)
-	}
-	entries, err := collect(root, limits)
+	entries, err := canonicalEntries(dir, limits)
 	if err != nil {
 		return err
 	}
@@ -505,7 +600,25 @@ func collect(root string, limits Limits) ([]entry, error) {
 }
 
 func writeTar(w io.Writer, entries []entry) error {
-	gz := gzip.NewWriter(w)
+	return writeTarContext(context.Background(), w, entries)
+}
+
+// ctxWriter checks cancellation on every write, so a hash of a large installed
+// tree stops promptly once the caller gives up.
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c ctxWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
+}
+
+func writeTarContext(ctx context.Context, w io.Writer, entries []entry) error {
+	gz := gzip.NewWriter(ctxWriter{ctx: ctx, w: w})
 	gz.Header.ModTime = time.Time{}
 	gz.Header.OS = 255
 	gz.Header.Name = ""
@@ -514,6 +627,9 @@ func writeTar(w io.Writer, entries []entry) error {
 	tw := tar.NewWriter(gz)
 	epoch := time.Unix(0, 0).UTC()
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hdr := &tar.Header{
 			Name:     e.name,
 			Mode:     int64(e.mode),

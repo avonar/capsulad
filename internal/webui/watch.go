@@ -120,20 +120,15 @@ func (s *Server) watchTopicWith(ctx context.Context, c *wsConn, topic webv1.Topi
 		go s.watchSettingsSignals(ctx, c, signals)
 		s.watchSettings(ctx, c)
 	case webv1.Topic_TOPIC_APPLICATION:
+		// Every upstream funnels into one serialized rebuild. The revision is
+		// reserved before the read, so a rebuild that started against an older
+		// cache cannot overwrite a newer snapshot/event in the browser.
+		push := &applicationPusher{s: s, c: c, ctx: ctx, appID: appID}
 		// watchRuns blocks for the lifetime of the subscription, so the
 		// independent settings/log watchers must start first or they never run.
-		go s.watchApplicationSignals(ctx, c, appID, signals)
+		go s.watchApplicationSignals(ctx, c, appID, signals, push.trigger)
 		go s.watchLogs(ctx, c, appID, logBoundary)
-		s.watchRuns(ctx, c, appID, webv1.Topic_TOPIC_APPLICATION, func() {
-			ctx2, cancel := context.WithTimeout(ctx, 8*time.Second)
-			defer cancel()
-			view, err := s.applicationView(ctx2, appID)
-			if err != nil {
-				c.sendResync(topic, appID)
-				return
-			}
-			c.sendEvent(&webv1.Event{Topic: topic, AppId: appID, Body: &webv1.Event_Application{Application: view}})
-		})
+		s.watchRuns(ctx, c, appID, webv1.Topic_TOPIC_APPLICATION, push.trigger)
 	case webv1.Topic_TOPIC_DIAGNOSTICS:
 		// watchRuns blocks, so the log stream and the low-frequency host
 		// metrics sampler must run beside it.
@@ -228,7 +223,7 @@ func (s *Server) watchWakeword(ctx context.Context, c *wsConn) {
 // The hub carries no payload, so the authoritative view is rebuilt here; a
 // short coalescing window keeps a slider drag from flooding every open session
 // with full views.
-func (s *Server) watchApplicationSignals(ctx context.Context, c *wsConn, appID string, signals <-chan uichanges.Topic) {
+func (s *Server) watchApplicationSignals(ctx context.Context, c *wsConn, appID string, signals <-chan uichanges.Topic, trigger func()) {
 	if signals == nil {
 		return
 	}
@@ -239,17 +234,6 @@ func (s *Server) watchApplicationSignals(ctx context.Context, c *wsConn, appID s
 			timer.Stop()
 		}
 	}()
-	flush := func() {
-		viewCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		view, err := s.applicationView(viewCtx, appID)
-		cancel()
-		if err != nil {
-			c.sendResync(webv1.Topic_TOPIC_APPLICATION, appID)
-			return
-		}
-		c.sendEvent(&webv1.Event{Topic: webv1.Topic_TOPIC_APPLICATION, AppId: appID,
-			Body: &webv1.Event_Application{Application: view}})
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -276,8 +260,59 @@ func (s *Server) watchApplicationSignals(ctx context.Context, c *wsConn, appID s
 		case <-timerC:
 			timer = nil
 			timerC = nil
-			flush()
+			trigger()
 		}
+	}
+}
+
+// applicationPusher serializes full application-view rebuilds for one
+// subscription. A request that arrives while a read is in flight marks a
+// trailing rebuild, so a burst produces one final authoritative view. Each
+// rebuild reserves its envelope revision before reading, mirroring snapshot.
+type applicationPusher struct {
+	s     *Server
+	c     *wsConn
+	ctx   context.Context
+	appID string
+
+	mu      sync.Mutex
+	pending bool
+	running bool
+}
+
+func (p *applicationPusher) trigger() {
+	p.mu.Lock()
+	if p.running {
+		p.pending = true
+		p.mu.Unlock()
+		return
+	}
+	p.running = true
+	p.mu.Unlock()
+	go p.run()
+}
+
+func (p *applicationPusher) run() {
+	for {
+		rev := p.c.nextRevision()
+		viewCtx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
+		view, err := p.s.applicationView(viewCtx, p.appID)
+		cancel()
+		if err != nil {
+			p.c.sendResync(webv1.Topic_TOPIC_APPLICATION, p.appID)
+		} else {
+			p.c.sendEventAt(&webv1.Event{Topic: webv1.Topic_TOPIC_APPLICATION, AppId: p.appID,
+				Body: &webv1.Event_Application{Application: view}}, rev)
+		}
+		p.mu.Lock()
+		if p.pending && p.ctx.Err() == nil {
+			p.pending = false
+			p.mu.Unlock()
+			continue
+		}
+		p.running = false
+		p.mu.Unlock()
+		return
 	}
 }
 

@@ -38,6 +38,12 @@ type fakeDevice struct {
 	deployLog       string
 	authInitExit    int
 	authSetExit     int
+	installedVer    string
+	authScheme      string
+	verifyExit      int
+	migrateExit     int
+	noMigrateCLI    bool
+	certPresent     bool
 	sessionPresent  bool
 	sessionJSON     string
 	wifiConnect     bool
@@ -55,6 +61,13 @@ type fakeDevice struct {
 	clockReadFailAt int
 	clockNoSet      bool
 	legacyRoot      bool
+	activeDeploy    bool
+	discardArchive  bool
+	launchFail      bool
+	rebootOnLaunch  bool
+	logMissing      bool
+	lockPresent     bool
+	lockOwner       string
 	deployScript    string
 }
 
@@ -66,6 +79,7 @@ func newFakeDevice(t *testing.T, certPEM []byte) *fakeDevice {
 		sessionPresent: true,
 		sessionJSON:    `{"session":"sess-1","secret":"sec-1"}`,
 		authStatus:     "admin password set: false\n",
+		certPresent:    true,
 		installFail:    map[string]device.Result{},
 		settingsFail:   map[string]bool{},
 		serial:         "RK3308-TEST-SERIAL",
@@ -87,7 +101,7 @@ func (f *fakeDevice) Push(ctx context.Context, local, remote string) error {
 		f.t.Fatalf("push of %s: local file missing: %v", remote, err)
 	}
 	f.pushes = append(f.pushes, recordedPush{Local: local, Remote: remote})
-	if remote == device.RemoteInstallDir+"/deploy.sh" {
+	if strings.HasPrefix(remote, device.RemoteInstallDir+"/deploy-") && strings.HasSuffix(remote, ".sh") {
 		body, err := os.ReadFile(local)
 		if err != nil {
 			f.t.Fatal(err)
@@ -109,6 +123,35 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 	if cmd.Args[0] == "sh" && len(cmd.Args) >= 3 && cmd.Args[1] == "-c" {
 		script := cmd.Args[2]
 		switch {
+		case strings.Contains(script, "capsulad-installer: claim deployment lock"):
+			if f.activeDeploy || f.lockOwner != "" {
+				holder := f.lockOwner
+				if holder == "" {
+					holder = "another attempt"
+				}
+				return device.Result{ExitCode: 75, Stderr: []byte("the device deployment lock is held by " + holder + "; wait for it to finish")}, nil
+			}
+			for _, line := range strings.Split(script, "\n") {
+				if strings.HasPrefix(line, "OWNER=") {
+					f.lockOwner = strings.TrimPrefix(line, "OWNER=")
+					f.lockPresent = true
+					break
+				}
+			}
+			return device.Result{}, nil
+		case strings.Contains(script, "capsulad-installer: read deployment lock owner"):
+			if !f.lockPresent {
+				return device.Result{Stdout: []byte("absent")}, nil
+			}
+			return device.Result{Stdout: []byte("present:" + f.lockOwner)}, nil
+		case strings.Contains(script, "capsulad-installer: release deployment lock"):
+			f.lockPresent = false
+			f.lockOwner = ""
+			return device.Result{}, nil
+		case strings.Contains(script, "capsulad-installer: clean deployment attempt"):
+			f.lockPresent = false
+			f.lockOwner = ""
+			return device.Result{}, nil
 		case strings.Contains(script, "tar -cf -"):
 			if cmd.Stdout == nil {
 				f.t.Fatal("backup tar has no stdout sink")
@@ -146,6 +189,12 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 		}
 		return device.Result{}, nil
 	case "test":
+		if len(cmd.Args) >= 3 && cmd.Args[1] == "-e" && strings.HasSuffix(cmd.Args[2], "security/server.crt") {
+			if f.certPresent && len(f.certPEM) > 0 {
+				return device.Result{}, nil
+			}
+			return device.Result{ExitCode: 1}, nil
+		}
 		if len(f.certPEM) == 0 {
 			return device.Result{ExitCode: 1}, nil
 		}
@@ -159,7 +208,10 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 			return out("rockchip,rk3308-capsula-mini\x00")
 		case p == "/proc/device-tree/serial-number":
 			return out(f.serial + "\x00")
-		case p == "/tmp/capsulad-installer/deploy.log":
+		case strings.HasPrefix(p, device.RemoteInstallDir+"/deploy-") && strings.HasSuffix(p, ".log"):
+			if f.logMissing {
+				return device.Result{ExitCode: 1, Stderr: []byte("cat: can't open '" + p + "': No such file or directory")}, nil
+			}
 			return out(f.deployLog)
 		case strings.HasSuffix(p, "/security/server.crt"):
 			return out(string(f.certPEM))
@@ -185,10 +237,20 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 	case "chmod", "touch", "rm", "mkdir":
 		return device.Result{}, nil
 	case "start-stop-daemon", "setsid":
+		if f.launchFail {
+			return device.Result{}, fmt.Errorf("transport lost while acknowledging the launch")
+		}
+		if f.rebootOnLaunch {
+			// A reboot clears tmpfs: the detached worker, its log and the
+			// device-wide lock are all gone when adb answers again.
+			f.lockPresent = false
+			f.lockOwner = ""
+			f.logMissing = true
+		}
 		return device.Result{}, nil
 	}
 
-	if strings.HasSuffix(cmd.Args[0], "capsulad-cli") {
+	if strings.Contains(filepath.Base(cmd.Args[0]), "capsulad-cli") {
 		return f.cli(cmd)
 	}
 	f.t.Fatalf("unexpected command: %v", cmd.Args)
@@ -197,8 +259,21 @@ func (f *fakeDevice) Run(ctx context.Context, cmd device.Command) (device.Result
 
 func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 	args := cmd.Args
+	if len(args) == 2 && args[1] == "version" {
+		return device.Result{Stdout: []byte("capsulad-cli " + f.installedVer + " (sdk 1.0)\n")}, nil
+	}
+	if len(args) == 2 && args[1] == "-h" {
+		if f.noMigrateCLI {
+			return device.Result{Stderr: []byte("usage: capsulad-cli auth <init|set-password|key|status>\n")}, nil
+		}
+		return device.Result{Stderr: []byte("usage: capsulad-cli auth verify-password -password-stdin\n       capsulad-cli auth migrate-password -password-stdin\n")}, nil
+	}
 	if len(args) == 3 && args[1] == "deploy" && args[2] == "-h" {
-		return device.Result{Stderr: []byte("  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n")}, nil
+		help := "  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n"
+		if f.discardArchive {
+			help += "  -discard-staged-archive\n"
+		}
+		return device.Result{Stderr: []byte(help)}, nil
 	}
 	// cli -data-dir DIR subcommand...
 	i := 0
@@ -222,11 +297,38 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 	}
 	switch {
 	case has("auth") && has("status"):
-		return device.Result{Stdout: []byte(f.authStatus)}, nil
+		out := f.authStatus
+		if f.authScheme != "" {
+			out += "password scheme: " + f.authScheme + "\n"
+		}
+		return device.Result{Stdout: []byte(out)}, nil
+	case has("verify-password") && has("-h"):
+		if f.noMigrateCLI {
+			return device.Result{ExitCode: 1, Stderr: []byte("unknown auth command\n")}, nil
+		}
+		return device.Result{Stdout: []byte("  -password-stdin\n    read the password from stdin\n")}, nil
+	case has("migrate-password") && has("-h"):
+		if f.noMigrateCLI {
+			return device.Result{ExitCode: 1, Stderr: []byte("unknown auth command\n")}, nil
+		}
+		return device.Result{Stdout: []byte("  -password-stdin\n    read the password from stdin\n")}, nil
+	case has("auth") && has("verify-password"):
+		return device.Result{ExitCode: f.verifyExit, Stderr: []byte("verification failed")}, nil
+	case has("auth") && has("migrate-password"):
+		if f.migrateExit == 0 {
+			f.authScheme = SchemePBKDF2SHA256
+		}
+		return device.Result{ExitCode: f.migrateExit, Stderr: []byte("migration failed")}, nil
 	case has("auth") && has("init"):
 		return device.Result{ExitCode: f.authInitExit, Stderr: []byte("auth failed")}, nil
 	case has("auth") && has("set-password"):
+		if f.authSetExit == 0 {
+			f.authScheme = SchemePBKDF2SHA256
+		}
 		return device.Result{ExitCode: f.authSetExit, Stderr: []byte("set-password failed")}, nil
+	case has("cert") && has("init"):
+		f.certPresent = true
+		return device.Result{Stdout: []byte("certificate created\n")}, nil
 	case has("wifi") && has("status"):
 		if f.wifiConnect {
 			ssid := f.connectSSID
@@ -252,7 +354,13 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 		}
 		return device.Result{Stdout: []byte(`{"message":"connecting","wifi":{"state":"connecting","scan_supported":true}}`)}, nil
 	case has("app") && has("install"):
-		remote := tail[len(tail)-1]
+		remote := ""
+		for i := range tail {
+			if tail[i] == "install" && i+1 < len(tail) {
+				remote = tail[i+1]
+				break
+			}
+		}
 		id := appIDFromArchive(remote)
 		if failure, ok := f.installFail[id]; ok {
 			return failure, nil
@@ -390,7 +498,7 @@ func firstArgIs(c recordedCall, name string) bool {
 }
 
 func cliHas(c recordedCall, words ...string) bool {
-	if len(c.Args) == 0 || !strings.HasSuffix(c.Args[0], "capsulad-cli") {
+	if len(c.Args) == 0 || !strings.Contains(filepath.Base(c.Args[0]), "capsulad-cli") {
 		return false
 	}
 	joined := " " + strings.Join(c.Args, " ") + " "
@@ -605,13 +713,15 @@ func TestFakeFlowStockHappyPath(t *testing.T) {
 	if len(fx.dev.pushes) < 3 {
 		t.Fatalf("pushes = %+v", fx.dev.pushes)
 	}
-	if !strings.HasSuffix(fx.dev.pushes[0].Remote, "deploy-bundle.tar.gz") {
+	if !strings.HasPrefix(filepath.Base(fx.dev.pushes[0].Remote), "bundle-") ||
+		!strings.HasSuffix(fx.dev.pushes[0].Remote, ".tar.gz") {
 		t.Fatalf("first push = %+v", fx.dev.pushes[0])
 	}
-	if !strings.HasSuffix(fx.dev.pushes[1].Remote, "capsulad-cli") {
+	if !strings.Contains(filepath.Base(fx.dev.pushes[1].Remote), "capsulad-cli-") {
 		t.Fatalf("second push = %+v", fx.dev.pushes[1])
 	}
-	if !strings.HasSuffix(fx.dev.pushes[2].Remote, "deploy.sh") {
+	if !strings.HasPrefix(filepath.Base(fx.dev.pushes[2].Remote), "deploy-") ||
+		!strings.HasSuffix(fx.dev.pushes[2].Remote, ".sh") {
 		t.Fatalf("third push = %+v", fx.dev.pushes[2])
 	}
 
@@ -632,10 +742,12 @@ func TestFakeFlowStockHappyPath(t *testing.T) {
 			return cliHas(c, "auth", "set-password", "-password-stdin")
 		}},
 		{"clear previous deploy log", func(c recordedCall) bool {
-			return c.Args[0] == "rm" && strings.Contains(strings.Join(c.Args, " "), "deploy.log")
+			return c.Args[0] == "rm" && strings.Contains(strings.Join(c.Args, " "), "deploy-") && strings.Contains(strings.Join(c.Args, " "), ".log")
 		}},
 		{"detached launch", func(c recordedCall) bool { return c.Args[0] == "start-stop-daemon" }},
-		{"deploy log", func(c recordedCall) bool { return firstArgIs(c, "cat") && strings.HasSuffix(c.Args[1], "deploy.log") }},
+		{"deploy log", func(c recordedCall) bool {
+			return firstArgIs(c, "cat") && strings.HasSuffix(c.Args[1], ".log")
+		}},
 		{"read device certificate", func(c recordedCall) bool {
 			return firstArgIs(c, "cat") && strings.HasSuffix(c.Args[1], "security/server.crt")
 		}},
@@ -718,9 +830,26 @@ func TestFakeFlowOpenNetwork(t *testing.T) {
 	}
 }
 
+func TestFakeFlowRefusesActiveDeviceDeployment(t *testing.T) {
+	fx := newFlowFixture(t, true, "org.capsulad.simon")
+	fx.dev.activeDeploy = true
+	_, err := fx.inst.Deploy(context.Background(), false, nil)
+	if err == nil || !strings.Contains(err.Error(), "device deployment lock is held") {
+		t.Fatalf("deploy error = %v; want the active-deployment refusal", err)
+	}
+	if len(fx.dev.pushes) != 0 {
+		t.Fatalf("an active deployment must not receive new pushes: %+v", fx.dev.pushes)
+	}
+	if findCall(fx.dev.calls, func(c recordedCall) bool {
+		return c.Args[0] == "start-stop-daemon" || cliHas(c, "auth", "init") || cliHas(c, "auth", "set-password")
+	}) != nil {
+		t.Fatal("an active deployment must not be overlapped or receive credentials")
+	}
+}
+
 func TestFakeFlowDeployFailure(t *testing.T) {
 	fx := newFlowFixture(t, true, "org.capsulad.simon")
-	fx.dev.deployLog = "capsulad deploy: failed to start\nboom\nexit=1\n"
+	fx.dev.deployLog = "capsulad-cli: staged daemon does not run (fatal error: out of memory allocating heap arena map\n\nruntime stack:\n" + strings.Repeat("runtime frame\n", 50) + "exit=1\n"
 	dep, err := fx.inst.Deploy(context.Background(), false, func(ctx context.Context) error {
 		return fx.inst.ApplyPassword(ctx, "generated-Password-1234", "capsula-mini", fx.dev.Addr())
 	})
@@ -731,7 +860,7 @@ func TestFakeFlowDeployFailure(t *testing.T) {
 	if !asDeployError(err, &derr) || derr.Exit != 1 || derr.Unconfirmed {
 		t.Fatalf("error = %#v (%v)", err, err)
 	}
-	if !strings.Contains(derr.Log, "boom") {
+	if !strings.Contains(derr.Log, "runtime stack:") {
 		t.Fatalf("log = %q", derr.Log)
 	}
 	if !derr.CredentialsApplied || !dep.CredentialsApplied {
@@ -739,6 +868,22 @@ func TestFakeFlowDeployFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "credentials were written") {
 		t.Fatalf("error does not name the credential state: %v", err)
+	}
+	if !strings.Contains(err.Error(), "out of memory allocating heap arena map") || strings.Contains(err.Error(), "runtime frame") {
+		t.Fatalf("error does not summarize the useful first line: %v", err)
+	}
+}
+
+func TestFakeFlowNegotiatesDisposableRemoteArchive(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		fx := newPlatformFlowFixture(t, device.PlatformFatCapsulaStock, true)
+		fx.dev.discardArchive = supported
+		if _, err := fx.inst.Deploy(context.Background(), false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(fx.dev.deployScript, "-discard-staged-archive"); got != supported {
+			t.Fatalf("flag sent = %t, staged CLI support = %t", got, supported)
+		}
 	}
 }
 
@@ -869,7 +1014,7 @@ func TestFakeFlowFreshAuthBeforeDeploy(t *testing.T) {
 			authIx = i
 		case cliHas(c, "auth", "set-password", "-password-stdin"):
 			setIx = i
-		case c.Args[0] == "rm" && strings.Contains(joined, "deploy.log"):
+		case c.Args[0] == "rm" && strings.Contains(joined, "deploy-") && strings.Contains(joined, ".log"):
 			rmIx = i
 		case c.Args[0] == "start-stop-daemon":
 			launchIx = i
@@ -1128,7 +1273,7 @@ func TestExistingCertificateValidityDoesNotChangeCredentials(t *testing.T) {
 				t.Fatalf("certificate check error = %v", err)
 			}
 			for _, call := range dev.calls {
-				if strings.HasSuffix(call.Args[0], "capsulad-cli") {
+				if strings.Contains(filepath.Base(call.Args[0]), "capsulad-cli") {
 					t.Fatalf("certificate check changed credentials: %v", call.Args)
 				}
 			}
@@ -1179,5 +1324,112 @@ func TestClockReadbackFailureStopsPreparation(t *testing.T) {
 		if call.Args[0] != "date" {
 			t.Fatalf("continued after failed clock readback: %v", call.Args)
 		}
+	}
+}
+
+func TestDeployHoldsLockThroughCredentialFinalization(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	ctx := context.Background()
+	dep, err := fx.inst.Deploy(ctx, false, nil)
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+	if !dep.Launched {
+		t.Fatal("successful deploy did not report a launched worker")
+	}
+	if fx.dev.lockOwner != dep.Attempt {
+		t.Fatalf("lock owner = %q; want attempt %q", fx.dev.lockOwner, dep.Attempt)
+	}
+	firstPlan := fx.inst.Plan
+	if _, err := fx.inst.Deploy(ctx, false, nil); err == nil || !strings.Contains(err.Error(), "device deployment lock is held") {
+		t.Fatalf("a competing deployment was not refused during finalization: %v", err)
+	}
+	fx.inst.Plan = firstPlan
+	if err := fx.inst.SetPasswordInstalled(ctx, "replacement-Password-1234"); err != nil {
+		t.Fatal(err)
+	}
+	if fx.dev.lockOwner != dep.Attempt {
+		t.Fatalf("lock was released before credential finalization: %q", fx.dev.lockOwner)
+	}
+	if err := fx.inst.ReleaseDeployment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fx.dev.lockOwner != "" {
+		t.Fatalf("lock owner after release = %q", fx.dev.lockOwner)
+	}
+}
+
+func TestUnconfirmedDeployLeavesLockHeld(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.deployLog = "capsulad deploy: still running\n"
+	fx.inst.ReconnectWindow = 40 * time.Millisecond
+	dep, err := fx.inst.Deploy(context.Background(), false, nil)
+	if err == nil {
+		t.Fatal("expected an unconfirmed deployment")
+	}
+	if !dep.Launched || !dep.Unconfirmed {
+		t.Fatalf("result = %+v", dep)
+	}
+	if fx.dev.lockOwner != dep.Attempt {
+		t.Fatalf("an unconfirmed deployment must retain its lock, owner = %q", fx.dev.lockOwner)
+	}
+}
+
+// A reboot clears the tmpfs staging that held the detached worker, its log and
+// the device-wide lock. The device may answer ADB again, but the attempt can
+// never publish a result; the installer must say so promptly instead of
+// polling a vanished log for the whole reconnect window.
+func TestRebootClearsStagingAndEndsTheWait(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.rebootOnLaunch = true
+	fx.inst.ReconnectWindow = time.Hour
+	now := time.Unix(1795564800, 0)
+	fx.inst.Now = func() time.Time {
+		now = now.Add(2 * time.Second)
+		return now
+	}
+	dep, err := fx.inst.Deploy(context.Background(), false, nil)
+	if err == nil {
+		t.Fatal("expected an unconfirmed deployment")
+	}
+	derr, ok := err.(*DeployError)
+	if !ok || !derr.Unconfirmed || !dep.Launched || !dep.Unconfirmed {
+		t.Fatalf("result = %+v, error = %#v", dep, err)
+	}
+	if !strings.Contains(err.Error(), "staging was gone") || strings.Contains(err.Error(), "did not answer before the timeout") {
+		t.Fatalf("error does not name the cleared staging: %v", err)
+	}
+	if fx.dev.connects > 3 {
+		t.Fatalf("waited %d reconnects instead of ending after the staging disappeared", fx.dev.connects)
+	}
+	if fx.dev.lockOwner != "" || fx.dev.lockPresent {
+		t.Fatalf("cleanup did not clear the reboot-wiped lock: owner=%q present=%t", fx.dev.lockOwner, fx.dev.lockPresent)
+	}
+}
+
+func TestAmbiguousLaunchNeverTakesPrelaunchCleanup(t *testing.T) {
+	fx := newFlowFixture(t, true)
+	fx.dev.launchFail = true
+	dep, err := fx.inst.Deploy(context.Background(), false, nil)
+	if err == nil {
+		t.Fatal("expected an unconfirmed launch")
+	}
+	var derr *DeployError
+	if !asDeployError(err, &derr) || !derr.Unconfirmed {
+		t.Fatalf("error = %#v (%v)", err, err)
+	}
+	if dep.Launched || !dep.Unconfirmed {
+		t.Fatalf("result = %+v", dep)
+	}
+	if dep.Attempt == "" || fx.dev.lockOwner != dep.Attempt {
+		t.Fatalf("ambiguous launch lost ownership: attempt %q owner %q", dep.Attempt, fx.dev.lockOwner)
+	}
+	if len(fx.dev.pushes) == 0 {
+		t.Fatal("test did not reach the push phase")
+	}
+	if findCall(fx.dev.calls, func(c recordedCall) bool {
+		return c.Args[0] == "sh" && strings.Contains(c.Args[2], "capsulad-installer: clean deployment attempt")
+	}) != nil {
+		t.Fatal("an ambiguous launch took the prelaunch cleanup path")
 	}
 }

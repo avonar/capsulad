@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"capsulad/internal/provenance"
+	"errors"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -134,14 +137,18 @@ func (c *installCommit) committing() bool {
 // unpacked tree. Staging holds the single admission slot, so concurrent uploads
 // cannot stack staging trees on the partition, and a cancelled upload releases
 // its tree as soon as its reads fail.
-func (d *Daemon) InstallPackageStream(ctx context.Context, r io.Reader) (PackageInstall, error) {
-	return d.installPackageStream(ctx, r, nil, "", "")
+func (d *Daemon) InstallPackageStream(ctx context.Context, r io.Reader, confirmations ...string) (PackageInstall, error) {
+	confirmed := ""
+	if len(confirmations) > 0 {
+		confirmed = confirmations[0]
+	}
+	return d.installPackageStream(ctx, r, nil, "", "", confirmed)
 }
 
 // installPackageStream is InstallPackageStream with the supervisor handshake.
 // The RPC handler passes the guard it also holds, so a timeout and the swap
 // decision cannot disagree; a direct caller passes nil and always commits.
-func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *installCommit, expectedID, expectedVersion string) (PackageInstall, error) {
+func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *installCommit, expectedID, expectedVersion, confirmedSHA string) (PackageInstall, error) {
 	release, err := d.admitInstall(ctx, installWaitBudget)
 	if err != nil {
 		return PackageInstall{}, err
@@ -172,6 +179,50 @@ func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *
 		if err := d.compatible(m); err != nil {
 			return PackageInstall{}, status.Error(codes.FailedPrecondition, err.Error())
 		}
+	}
+
+	// Cheap identity refusals come before the bounded provenance check: a
+	// built-in or a mismatched catalog offer must never produce a consent
+	// prompt for a package this daemon will not install.
+	if d.reg.IsBuiltin(m.ID) {
+		return PackageInstall{}, status.Errorf(codes.FailedPrecondition, "app %s is a built-in system application and cannot be replaced", m.ID)
+	}
+	if expectedID != "" {
+		if m.ID != expectedID || m.Version != expectedVersion {
+			return PackageInstall{}, status.Error(codes.InvalidArgument, "package identity does not match the confirmed catalog offer")
+		}
+		if previous, ok := d.reg.Get(m.ID); ok {
+			cmp, err := firstparty.CompareVersions(m.Version, previous.Manifest.Version)
+			if err != nil || cmp <= 0 {
+				return PackageInstall{}, status.Error(codes.FailedPrecondition, "the catalog version is not newer than the installed version")
+			}
+		}
+	}
+	if run, ok := d.liveRun(m.ID); ok {
+		return PackageInstall{}, status.Errorf(codes.FailedPrecondition, "app %s is running (run %s); stop it before replacing the package", m.ID, run)
+	}
+	releaseCheck, semErr := d.acquireProvenance(ctx)
+	if semErr != nil {
+		return PackageInstall{}, semErr
+	}
+	outcome, checkErr := provenance.CheckInstall(ctx, d.prov, pkg)
+	releaseCheck()
+	if checkErr != nil {
+		if ctx.Err() != nil {
+			return PackageInstall{}, status.FromContextError(ctx.Err()).Err()
+		}
+		return PackageInstall{}, status.Errorf(codes.Unavailable, "could not check staged package provenance")
+	}
+	if err := provenance.ValidateInstallConfirmation(outcome, confirmedSHA, false); err != nil {
+		if errors.Is(err, provenance.ErrConfirmationRequired) {
+			st := status.New(codes.FailedPrecondition, "This native application has no GitHub attestation information. Its origin is not verified; it may access private data. Confirm before installing.")
+			st, detailErr := st.WithDetails(&errdetails.ErrorInfo{Reason: "NATIVE_PROVENANCE_CONFIRMATION_REQUIRED", Domain: "capsulad.framework.v1", Metadata: map[string]string{"app_name": outcome.AppName, "artifact_sha256": outcome.Digest}})
+			if detailErr != nil {
+				return PackageInstall{}, status.Error(codes.Internal, "could not create confirmation challenge")
+			}
+			return PackageInstall{}, st.Err()
+		}
+		return PackageInstall{}, status.Error(codes.FailedPrecondition, "the package changed since confirmation; review and install it again")
 	}
 
 	// From here on the installed set changes: the running-app check, the swap
@@ -220,6 +271,8 @@ func (d *Daemon) installPackageStream(ctx context.Context, r io.Reader, commit *
 		return PackageInstall{}, status.Errorf(codes.Internal, "%v", err)
 	}
 	out.App = app
+	d.rebindProvenanceCache(m.ID)
+	d.recordInstallProvenance(app, outcome)
 
 	verb := "installed"
 	if out.Replaced {
@@ -256,8 +309,15 @@ func (d *Daemon) UninstallPackage(appID string) error {
 	if err := d.reg.Uninstall(appID); err != nil {
 		return status.Errorf(codes.Internal, "%v", err)
 	}
+	d.rebindProvenanceCache(appID)
+	if d.provReceipts != nil {
+		if err := d.provReceipts.Delete(appID); err != nil {
+			d.logs.Warnf("provenance", "", "remove receipt: %v", err)
+		}
+	}
 	d.logs.Infof("daemon", appID, "removed package")
 	d.publishUI(uichanges.Apps)
+	d.reconcileStaleSelections()
 	return nil
 }
 

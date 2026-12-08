@@ -29,15 +29,29 @@ This page is the system-level overview. The application contract is the
    └───────┬───────────────────────────┬──────────┘
            │                           │
    backend (simulator | Rockchip |    HTTPS Web UI + MCP (:8443)
-   Amlogic)                          self-signed TLS, Argon2id sessions,
+   Amlogic)                          self-signed TLS, PBKDF2 sessions,
    display · ring · audio · input    static API keys, /ws protobuf stream
    sensors · Bluetooth · GPIO
 ```
 
-The daemon launches the wakeword fitter only on request. Binary provenance is reported as
-unverified; there is no verification backend.
-Browser password verification and hashing use a short-lived invocation of the daemon executable,
-so Argon2id's working memory is released by process exit without changing the saved hash format.
+New admin passwords use PBKDF2-HMAC-SHA-256 (600,000 iterations, a random 16-byte salt
+and a 32-byte key) in-process, with the scheme and work factors stored explicitly. Records
+written before the migration keep their Argon2id fields and still verify: the daemon runs
+that legacy derivation in a short-lived invocation of its own executable so its working
+memory is released by process exit. `capsulad-cli auth migrate-password` proves the
+current plaintext and atomically replaces the record with a PBKDF2-only one; verification
+and failed attempts leave the old record untouched, and a plain Web login never rewrites
+it. The migration runs only after the new daemon is deployed and healthy, so a rollback before
+that commit still authenticates. After the commit the migration is one-way: downgrading
+requires setting a new password on the older binary.
+
+The daemon launches the wakeword fitter only on request. Binary provenance is evidence, not
+isolation: the built-in online verifier checks official first-party archive digests, the core
+executable behind built-in Clock/Ring, or a third-party native package's declared bundle. An
+unreachable verifier leaves an app unverified. The verifier checks staged installs;
+durable evidence is bound to the exact installation, and an unattested native package requires
+explicit confirmation. Neither evidence nor confirmation establishes runtime safety. See
+[ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
 
 ## One local API
 
@@ -105,9 +119,10 @@ the selected default baseline. No selected presentation means an explicit blank 
 not "skip writing".
 
 Mini's five discrete panel keys support partial and full capture modes and inferred swipes.
-Uncaptured keys act on their own edges; a full-panel crossing of opposite volume edges reverts
-its already-applied leading step. Mini partial capture instead buffers app-owned centre and
-play-pause edges for exclusive swipe resolution, while full capture forwards keys immediately.
+Uncaptured keys act on their own edges; a bare opposite-volume pair stays two steps because its
+order and timing cannot distinguish a correction from a whole-pad crossing. Mini partial capture
+instead buffers app-owned centre and play-pause edges for exclusive swipe resolution, while full
+capture forwards keys immediately.
 A physical swipe reported as one key pair cannot be distinguished from a tap. Fat uses a
 coordinate panel with touchdown classification; the Capsule-14 operator tested its centre
 radius. See [touch modes](app_development/output-input.md#touch-capture-modes).
@@ -171,9 +186,9 @@ app-facing Wi-Fi service.
 
 ## Web UI and MCP
 
-An embedded Vue SPA is served by the daemon over HTTPS, authenticated with an Argon2id admin
-password and server-side sessions. Static API keys carry explicit scopes: `status` reads status
-and the certificate, `assistant` controls the speaker through MCP, and `operator` also
+An embedded Vue SPA is served by the daemon over HTTPS, authenticated with a
+PBKDF2-HMAC-SHA-256 admin password and server-side sessions. Static API keys carry explicit
+scopes: `status` reads status and the certificate, `assistant` controls the speaker through MCP, and `operator` also
 administers the daemon and can use the PA Speaker raw-WAV relay. Browser traffic uses the binary
 protobuf `/ws` protocol; the Access page shows each key's grant and offers the certificate.
 
@@ -217,4 +232,5 @@ On the RK3308 stock kernel the sandbox is mount-only: a mount namespace with a d
 user or network namespace, and no seccomp. Native apps are trusted code; provenance verification
 is evidence, not runtime isolation. Apps share the device network stack, so there is no
 per-destination egress allowlist. See [app_development/security.md](app_development/security.md)
-for the full boundary and [VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.
+for the full boundary, [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md) for the verifier, and
+[VERIFICATION.md](VERIFICATION.md) for the proof levels and open gates.

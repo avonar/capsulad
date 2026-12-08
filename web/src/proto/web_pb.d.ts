@@ -438,6 +438,7 @@ export interface Command {
   wifi?: WifiCommand;
   falseDetection?: FalseDetection;
   deleteWakeword?: DeleteWakeword;
+  verifyProvenance?: VerifyProvenance;
 }
 export declare const Command: {
   readonly type: string;
@@ -936,6 +937,7 @@ export interface Result {
   apiKey?: ApiKeyCreated;
   revoked?: Empty;
   wifi?: WifiResult;
+  provenanceChecked?: ProvenanceView;
 }
 export declare const Result: {
   readonly type: string;
@@ -1384,6 +1386,15 @@ export declare const Unsubscribe: {
   readonly type: string;
   encode(obj: Unsubscribe): Uint8Array;
   decode(bytes: Uint8Array): Unsubscribe;
+};
+
+export interface VerifyProvenance {
+  appId?: string;
+}
+export declare const VerifyProvenance: {
+  readonly type: string;
+  encode(obj: VerifyProvenance): Uint8Array;
+  decode(bytes: Uint8Array): VerifyProvenance;
 };
 
 export interface VolumeSettings {

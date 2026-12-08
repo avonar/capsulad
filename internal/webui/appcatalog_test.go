@@ -50,10 +50,13 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
 	}))
 	called := false
-	env.srv.InstallOfficial = func(_ context.Context, r io.Reader, id, version string) (*frameworkv1.InstallApplicationResult, error) {
+	env.srv.InstallOfficial = func(_ context.Context, r io.Reader, id, version, confirmed string) (*frameworkv1.InstallApplicationResult, error) {
 		data, err := io.ReadAll(r)
 		if err != nil || string(data) != archive || id != "org.capsulad.airplay" || version != "1.1.0" {
 			t.Errorf("installation: %q %q %q: %v", data, id, version, err)
+		}
+		if confirmed != "" {
+			t.Errorf("unexpected confirmation digest %q", confirmed)
 		}
 		called = true
 		return &frameworkv1.InstallApplicationResult{}, nil

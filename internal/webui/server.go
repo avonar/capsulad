@@ -16,6 +16,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -69,7 +70,9 @@ type Server struct {
 	// settings-UI endpoint and declaration are unavailable.
 	Apps *registry.Registry
 	// InstallOfficial performs the daemon-owned identity-checked installation.
-	InstallOfficial  func(context.Context, io.Reader, string, string) (*frameworkv1.InstallApplicationResult, error)
+	// The last argument is the digest the administrator confirmed for an
+	// unattested package, or empty when no confirmation was shown.
+	InstallOfficial  func(context.Context, io.Reader, string, string, string) (*frameworkv1.InstallApplicationResult, error)
 	catalogClient    *firstparty.Client
 	catalogInstallMu sync.Mutex
 	// UserSettings stores administrator boot preferences.
@@ -91,6 +94,7 @@ type Server struct {
 	// SaveFalseDetection is called only by authenticated administration.
 	SaveFalseDetection func(string) error
 	limiter            *loginLimiter
+	limiterOnce        sync.Once
 
 	// paGate serializes the one PA HTTP relay. The PA app serves one Play call
 	// at a time and its script host has a small inbound frame budget, so a
@@ -151,9 +155,9 @@ func (s *Server) Handler() http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /api/session", s.apiSession)
-	mux.HandleFunc("POST /api/login", s.loginSubmit)
+	mux.HandleFunc("POST /api/login", authBodyLimit(maxLoginBodyBytes, s.loginSubmit))
 	mux.HandleFunc("POST /api/logout", s.sessionOnly(s.logout))
-	mux.HandleFunc("POST /api/password", s.sessionOnly(s.changePassword))
+	mux.HandleFunc("POST /api/password", authBodyLimit(maxChangePasswordBodyBytes, s.sessionOnly(s.changePassword)))
 	mux.HandleFunc("POST /api/restart", s.sessionOnly(s.restartDaemon))
 	mux.HandleFunc("GET /api/update/check", s.sessionOnly(s.updateCheck))
 	mux.HandleFunc("GET /api/update/status", s.sessionOnly(s.updateStatus))
@@ -463,6 +467,93 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
+func (s *Server) getLimiter() *loginLimiter {
+	s.limiterOnce.Do(func() {
+		if s.limiter == nil {
+			s.limiter = newLoginLimiter()
+		}
+	})
+	return s.limiter
+}
+
+// beginAuth admits a password check before any derivation. It trusts only the
+// socket peer address: forwarded headers cannot choose or rotate a budget.
+func (s *Server) beginAuth(w http.ResponseWriter, r *http.Request) (authTicket, bool) {
+	if r.Context().Err() != nil {
+		return authTicket{}, false
+	}
+	host := remoteHost(r)
+	if host == "" {
+		host = "unknown"
+	}
+	ticket, retry, ok := s.getLimiter().Begin(host)
+	if !ok {
+		writeAuthThrottled(w, retry)
+		return authTicket{}, false
+	}
+	if r.Context().Err() != nil {
+		s.getLimiter().Finish(ticket, authNeutral)
+		return authTicket{}, false
+	}
+	return ticket, true
+}
+
+func limitAuthBody(w http.ResponseWriter, r *http.Request, max int64) bool {
+	if r.ContentLength > max {
+		writeAuthBodyTooLarge(w)
+		return false
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, max)
+	}
+	return true
+}
+
+func authBodyLimit(max int64, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !limitAuthBody(w, r, max) {
+			return
+		}
+		next(w, r)
+	}
+}
+
+func authBodyTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func decodeAuthJSON(r io.Reader, dst any) error {
+	decoder := json.NewDecoder(r)
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("multiple JSON values")
+	}
+	return nil
+}
+
+func writeAuthBodyTooLarge(w http.ResponseWriter) {
+	writeJSONError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+}
+
+func writeAuthThrottled(w http.ResponseWriter, retry time.Duration) {
+	if retry < time.Second {
+		retry = time.Second
+	}
+	secs := int((retry + time.Second - 1) / time.Second)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeJSONValue(w, http.StatusTooManyRequests, map[string]any{
+		"error":       fmt.Sprintf("too many failed password attempts; try again in %d seconds", secs),
+		"retry_after": secs,
+	})
+}
+
 // --- session API -----------------------------------------------------------
 
 func (s *Server) apiSession(w http.ResponseWriter, r *http.Request) {
@@ -486,7 +577,18 @@ func (s *Server) apiSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
+	if !limitAuthBody(w, r, maxLoginBodyBytes) {
+		return
+	}
+	if mediaTypeOf(r) == "multipart/form-data" {
+		writeJSONError(w, http.StatusBadRequest, "multipart login requests are not supported")
+		return
+	}
 	if err := r.ParseForm(); err != nil {
+		if authBodyTooLarge(err) {
+			writeAuthBodyTooLarge(w)
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
@@ -498,9 +600,16 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Next     string `json:"next"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.PostFormValue("password") != "" {
+	if mediaTypeOf(r) == "application/x-www-form-urlencoded" {
 		body.Password = r.PostFormValue("password")
 		body.Next = r.PostFormValue("next")
+	} else if err := decodeAuthJSON(r.Body, &body); err != nil {
+		if authBodyTooLarge(err) {
+			writeAuthBodyTooLarge(w)
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid request")
+		return
 	}
 	next := sanitizeNext(body.Next)
 	if !s.Auth.PasswordSet() {
@@ -510,11 +619,13 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	host := remoteHost(r)
-	if !s.limiter.Allow(host) {
-		writeJSONError(w, http.StatusTooManyRequests, "too many failed attempts; wait and try again")
+	ticket, ok := s.beginAuth(w, r)
+	if !ok {
 		return
 	}
+	outcome := authNeutral
+	defer func() { s.getLimiter().Finish(ticket, outcome) }()
+	host := remoteHost(r)
 	valid, err := s.Auth.CheckPassword(body.Password)
 	if err != nil {
 		s.Logs.Warnf("webui", "", "password verification unavailable: %v", err)
@@ -522,12 +633,12 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !valid {
-		s.limiter.Fail(host)
+		outcome = authRejected
 		s.Logs.Warnf("webui", "", "failed login from %s", host)
 		writeJSONError(w, http.StatusUnauthorized, "incorrect password")
 		return
 	}
-	s.limiter.Success(host)
+	outcome = authAccepted
 	token, expiry, err := s.Auth.NewSession()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not create session")
@@ -555,15 +666,28 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	if !limitAuthBody(w, r, maxChangePasswordBodyBytes) {
+		return
+	}
 	var body struct {
 		Current string `json:"current"`
 		Next    string `json:"next"`
 		Confirm string `json:"confirm"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeAuthJSON(r.Body, &body); err != nil {
+		if authBodyTooLarge(err) {
+			writeAuthBodyTooLarge(w)
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	ticket, ok := s.beginAuth(w, r)
+	if !ok {
+		return
+	}
+	outcome := authNeutral
+	defer func() { s.getLimiter().Finish(ticket, outcome) }()
 	valid, err := s.Auth.CheckPassword(body.Current)
 	if err != nil {
 		s.Logs.Warnf("webui", "", "password verification unavailable: %v", err)
@@ -571,15 +695,20 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !valid {
+		outcome = authRejected
 		writeJSONError(w, http.StatusForbidden, "current password is incorrect")
 		return
 	}
+	outcome = authAccepted
 	if len(body.Next) < 8 {
 		writeJSONError(w, http.StatusBadRequest, "new password must be at least 8 characters")
 		return
 	}
 	if body.Next != body.Confirm {
 		writeJSONError(w, http.StatusBadRequest, "new passwords do not match")
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	if err := s.Auth.SetPassword(body.Next); err != nil {
@@ -817,59 +946,245 @@ func (s *Server) closeAllConns() {
 
 // --- login rate limiting ---------------------------------------------------
 
+const (
+	// A login body holds one password. A change body holds three maximum
+	// 1024-character fields, each of which can expand sixfold as JSON \uXXXX
+	// escapes plus syntax, so it needs a larger cap than login.
+	maxLoginBodyBytes          = 8 << 10
+	maxChangePasswordBodyBytes = 24 << 10
+
+	// Only one password derivation runs at a time. A second request is
+	// refused instead of queued, so a login flood cannot build a backlog
+	// behind the expensive work.
+	authConcurrentChecks = 1
+
+	// Five failures from one address pause that address for 30 seconds. A
+	// completed pause starts a fresh budget so a user who recovers can log in.
+	authPerSourceThreshold = 5
+	authPerSourceWindow    = 10 * time.Minute
+	authPerSourceBaseDelay = 30 * time.Second
+	authPerSourceMaxDelay  = 5 * time.Minute
+
+	// The shared budget caps distributed guessing against the whole device.
+	authGlobalWindow = time.Minute
+	authGlobalBudget = 20
+
+	// Client state is bounded and expires so idle or address-rotating
+	// clients cannot pin memory.
+	authSourceRetention     = time.Hour
+	authMaxSources          = 4096
+	authSourceSweepInterval = time.Minute
+
+	authBusyRetry = time.Second
+)
+
+type authOutcome int
+
+const (
+	authNeutral authOutcome = iota
+	authRejected
+	authAccepted
+)
+
+type authTicket struct {
+	key string
+}
+
 type loginLimiter struct {
-	mu      sync.Mutex
-	entries map[string]*loginEntry
+	mu  sync.Mutex
+	now func() time.Time
+
+	entries   map[string]*loginEntry
+	global    []time.Time
+	inflight  int
+	nextSweep time.Time
+
+	maxConcurrent      int
+	perSourceThreshold int
+	perSourceWindow    time.Duration
+	perSourceBaseDelay time.Duration
+	perSourceMaxDelay  time.Duration
+	globalWindow       time.Duration
+	globalBudget       int
+	sourceRetention    time.Duration
+	maxSources         int
 }
 
 type loginEntry struct {
-	failures int
-	until    time.Time
+	failures     int
+	windowStart  time.Time
+	blockedUntil time.Time
+	lastSeen     time.Time
 }
 
 func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{entries: map[string]*loginEntry{}}
+	return &loginLimiter{
+		now:                time.Now,
+		entries:            map[string]*loginEntry{},
+		maxConcurrent:      authConcurrentChecks,
+		perSourceThreshold: authPerSourceThreshold,
+		perSourceWindow:    authPerSourceWindow,
+		perSourceBaseDelay: authPerSourceBaseDelay,
+		perSourceMaxDelay:  authPerSourceMaxDelay,
+		globalWindow:       authGlobalWindow,
+		globalBudget:       authGlobalBudget,
+		sourceRetention:    authSourceRetention,
+		maxSources:         authMaxSources,
+	}
 }
 
-func (l *loginLimiter) Allow(key string) bool {
+func (l *loginLimiter) clock() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+// Begin reserves the single derivation slot and checks both budgets. A
+// refusal carries the remaining pause; no expensive work has happened yet.
+func (l *loginLimiter) Begin(key string) (authTicket, time.Duration, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.clock()
+	if l.inflight >= l.maxConcurrent {
+		return authTicket{}, authBusyRetry, false
+	}
+	if retry, ok := l.globalBlockedLocked(now); !ok {
+		return authTicket{}, retry, false
+	}
+	if retry, ok := l.sourceBlockedLocked(key, now); !ok {
+		return authTicket{}, retry, false
+	}
+	if l.nextSweep.IsZero() || !now.Before(l.nextSweep) {
+		l.pruneLocked(now)
+		l.nextSweep = now.Add(authSourceSweepInterval)
+	}
+	if l.entries[key] == nil && len(l.entries) >= l.maxSources {
+		return authTicket{}, l.nextSweep.Sub(now), false
+	}
+	l.inflight++
+	return authTicket{key: key}, 0, true
+}
+
+// Finish releases the slot and, in the same critical section, books the
+// outcome so a request cannot pass the check and then fail untracked.
+func (l *loginLimiter) Finish(t authTicket, outcome authOutcome) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inflight > 0 {
+		l.inflight--
+	}
+	if t.key == "" {
+		return
+	}
+	now := l.clock()
+	switch outcome {
+	case authAccepted:
+		delete(l.entries, t.key)
+	case authRejected:
+		l.recordFailureLocked(t.key, now)
+	}
+}
+
+
+func (l *loginLimiter) sourceBlockedLocked(key string, now time.Time) (time.Duration, bool) {
 	e := l.entries[key]
 	if e == nil {
-		return true
+		return 0, true
 	}
-	if time.Now().Before(e.until) {
-		return false
-	}
-	if e.failures >= 5 && time.Now().After(e.until) {
+	if !e.blockedUntil.IsZero() {
+		if now.Before(e.blockedUntil) {
+			return e.blockedUntil.Sub(now), false
+		}
+		e.blockedUntil = time.Time{}
 		e.failures = 0
+		e.windowStart = now
 	}
-	return true
+	if e.failures > 0 && now.Sub(e.windowStart) > l.perSourceWindow {
+		e.failures = 0
+		e.windowStart = now
+	}
+	return 0, true
 }
 
-func (l *loginLimiter) Fail(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *loginLimiter) globalBlockedLocked(now time.Time) (time.Duration, bool) {
+	if l.globalBudget <= 0 {
+		return 0, true
+	}
+	l.pruneGlobalLocked(now)
+	if len(l.global) >= l.globalBudget {
+		until := l.global[0].Add(l.globalWindow)
+		if d := until.Sub(now); d > 0 {
+			return d, false
+		}
+	}
+	return 0, true
+}
+
+func (l *loginLimiter) recordFailureLocked(key string, now time.Time) {
 	e := l.entries[key]
 	if e == nil {
-		e = &loginEntry{}
+		e = &loginEntry{windowStart: now}
 		l.entries[key] = e
 	}
+	e.lastSeen = now
+	if e.failures > 0 && now.Sub(e.windowStart) > l.perSourceWindow {
+		e.failures = 0
+		e.windowStart = now
+	}
 	e.failures++
-	if e.failures >= 5 {
-		backoff := time.Duration(e.failures-4) * 30 * time.Second
-		if backoff > 5*time.Minute {
-			backoff = 5 * time.Minute
+	if e.failures >= l.perSourceThreshold {
+		e.blockedUntil = now.Add(l.failureDelay(e.failures))
+	}
+	l.recordGlobalLocked(now)
+}
+
+func (l *loginLimiter) failureDelay(failures int) time.Duration {
+	delay := l.perSourceBaseDelay
+	for range failures - l.perSourceThreshold {
+		if delay >= l.perSourceMaxDelay {
+			return l.perSourceMaxDelay
 		}
-		e.until = time.Now().Add(backoff)
+		delay *= 2
+	}
+	if delay > l.perSourceMaxDelay {
+		return l.perSourceMaxDelay
+	}
+	return delay
+}
+
+func (l *loginLimiter) recordGlobalLocked(now time.Time) {
+	if l.globalBudget <= 0 {
+		return
+	}
+	l.global = append(l.global, now)
+	if len(l.global) > l.globalBudget {
+		l.global = l.global[len(l.global)-l.globalBudget:]
 	}
 }
 
-func (l *loginLimiter) Success(key string) {
-	l.mu.Lock()
-	delete(l.entries, key)
-	l.mu.Unlock()
+func (l *loginLimiter) pruneGlobalLocked(now time.Time) {
+	cutoff := now.Add(-l.globalWindow)
+	drop := 0
+	for drop < len(l.global) && !l.global[drop].After(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		l.global = append(l.global[:0], l.global[drop:]...)
+	}
 }
+
+func (l *loginLimiter) pruneLocked(now time.Time) {
+	for key, e := range l.entries {
+		if !e.blockedUntil.IsZero() && now.Before(e.blockedUntil) {
+			continue
+		}
+		if now.Sub(e.lastSeen) > l.sourceRetention {
+			delete(l.entries, key)
+		}
+	}
+}
+
 
 func short(id string) string {
 	if len(id) <= 12 {

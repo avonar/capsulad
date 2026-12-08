@@ -50,6 +50,7 @@ const (
 	screenUSB
 	screenConfirm
 	screenReview
+	screenKeptPassword
 	screenWorking
 	screenShowPassword
 	screenChangePassword
@@ -125,14 +126,18 @@ type opDoneMsg struct {
 	host     string
 	identity device.Identity
 
-	deploy      *install.DeployResult
-	fingerprint string
-	wifi        install.WiFi
-	networks    []install.Network
-	results     []install.AppResult
-	marusia     install.MarusiaResult
-	usbDevices []device.ADBDevice
-	err         error
+	deploy           *install.DeployResult
+	fingerprint      string
+	wifi             install.WiFi
+	networks         []install.Network
+	results          []install.AppResult
+	marusia          install.MarusiaResult
+	usbDevices       []device.ADBDevice
+	migration        install.CredentialMigration
+	deployed         bool
+	migrated         bool
+	retainedRejected bool
+	err              error
 }
 
 type model struct {
@@ -161,22 +166,23 @@ type model struct {
 	opStart  time.Time
 	status   string
 
-	addrInput     textinput.Model
-	usbTransport bool
-	usbDevices   []device.ADBDevice
-	usbIx        int
-	usbSerial    string
+	addrInput      textinput.Model
+	usbTransport   bool
+	usbDevices     []device.ADBDevice
+	usbIx          int
+	usbSerial      string
 	usbTransportID string
-	sshUserInput  textinput.Model
-	sshPassInput  textinput.Model
-	sshKeyInput   textinput.Model
-	customPass    textinput.Model
-	wifiSSIDInput textinput.Model
-	wifiPassInput textinput.Model
-	marusiaToken  textinput.Model
+	sshUserInput   textinput.Model
+	sshPassInput   textinput.Model
+	sshKeyInput    textinput.Model
+	customPass     textinput.Model
+	keepPass       textinput.Model
+	wifiSSIDInput  textinput.Model
+	wifiPassInput  textinput.Model
+	marusiaToken   textinput.Model
 	firmware       device.Firmware
 	firmwareIx     int
-	fatCapsula      bool
+	fatCapsula     bool
 
 	inst             *install.Installer
 	det              device.Detection
@@ -198,6 +204,14 @@ type model struct {
 	passEditing   bool
 	jingle        bool
 	forceInstall  bool
+
+	// migration is the upgrade's credential work; retainedPass is the existing
+	// v1.0.0 password held only in memory for the verification and post-health
+	// migration. It is never logged, copied or displayed. keepEncoded selects
+	// the explicit JSON-escaped input mode for bytes a single line cannot hold.
+	migration    install.CredentialMigration
+	retainedPass string
+	keepEncoded  bool
 
 	passwordAcked bool
 	copied        bool
@@ -247,6 +261,7 @@ func newModel(opts Options) *model {
 		sshPassInput:  newInput("", true, 48),
 		sshKeyInput:   newInput("", false, 64),
 		customPass:    newInput("", true, 48),
+		keepPass:      newInput("", true, 48),
 		wifiSSIDInput: newInput("", false, 40),
 		wifiPassInput: newInput("", true, 48),
 		marusiaToken:  newInput("", true, 64),
@@ -256,6 +271,9 @@ func newModel(opts Options) *model {
 		m.sshKeyInput.SetValue(opts.SSHKey)
 	}
 	m.applyPlaceholders()
+	// The retained v1.0.0 password may be up to the released byte ceiling.
+	// textinput's limit counts runes, so this admits every <=1024-byte value.
+	m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
 	m.viewport = viewport.New(76, 12)
 	m.viewport.Style = logStyle
 	return m
@@ -491,6 +509,8 @@ func (m *model) focusedInput() *textinput.Model {
 		return &m.wifiPassInput
 	case screenChangePassword:
 		return &m.customPass
+	case screenKeptPassword:
+		return &m.keepPass
 	case screenMarusia:
 		return &m.marusiaToken
 	}
@@ -502,6 +522,7 @@ func (m *model) focusField() {
 	for _, in := range []*textinput.Model{
 		&m.addrInput, &m.sshUserInput, &m.sshPassInput, &m.sshKeyInput,
 		&m.customPass, &m.wifiSSIDInput, &m.wifiPassInput, &m.marusiaToken,
+		&m.keepPass,
 	} {
 		in.Blur()
 	}

@@ -783,7 +783,14 @@ func snapshotLogBoundary(snap *webv1.Snapshot) logSnapshotBoundary {
 }
 
 func (c *wsConn) sendEvent(ev *webv1.Event) {
-	ev.Revision = c.nextRevision()
+	c.sendEventAt(ev, c.nextRevision())
+}
+
+// sendEventAt delivers a full view whose envelope revision was reserved before
+// the read, matching sendSnapshot. A slow rebuild then cannot be labeled newer
+// than a snapshot taken while it was reading.
+func (c *wsConn) sendEventAt(ev *webv1.Event, rev uint64) {
+	ev.Revision = rev
 	c.send(&webv1.ServerFrame{Body: &webv1.ServerFrame_Event{Event: ev}})
 }
 

@@ -698,8 +698,14 @@ message Command {
     WifiCommand wifi = 15;
     FalseDetection false_detection = 16;
     DeleteWakeword delete_wakeword = 17;
+    VerifyProvenance verify_provenance = 18;
   }
 }
+
+// VerifyProvenance runs one explicit, bounded online build-provenance check for
+// an installed app. Ordinary snapshots read a cached result only; this command
+// is the user-initiated trigger behind the app-details control.
+message VerifyProvenance { string app_id = 1; }
 
 // DeleteWakeword removes one trained word from the device.
 message DeleteWakeword { string model_id = 1; }
@@ -995,6 +1001,7 @@ message Result {
     ApiKeyCreated api_key = 12;
     Empty revoked = 13;
     WifiResult wifi = 14;
+    ProvenanceView provenance_checked = 15;
   }
 }
 

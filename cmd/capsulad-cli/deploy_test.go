@@ -407,6 +407,36 @@ func TestDeployDryRunDefersDaemonProbe(t *testing.T) {
 	}
 }
 
+func TestDeployDisposableArchiveFreedBeforeProbe(t *testing.T) {
+	sameFilesystemHook(t, false)
+	for _, mode := range []string{"disposable", "normal", "dry-run"} {
+		t.Run(mode, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+			buildTestArchive(t, archive, map[string]string{
+				"capsulad": "#!/bin/sh\nif [ -e " + strconv.Quote(archive) + " ]; then echo archive-present; else echo archive-removed; fi\nexit 7\n",
+			})
+			args := []string{archive, "-restart", "never", "-staging", t.TempDir()}
+			want := "archive-present"
+			if mode != "normal" {
+				args = append(args, "-discard-staged-archive")
+				want = "archive-removed"
+			}
+			if mode == "dry-run" {
+				args = append(args, "-dry-run")
+				want = "cannot be used with -dry-run"
+			}
+			err := runDeploy(args, t.TempDir(), "")
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("deploy error = %v, want %q", err, want)
+			}
+			_, err = os.Stat(archive)
+			if mode == "disposable" && !os.IsNotExist(err) || mode != "disposable" && err != nil {
+				t.Fatalf("archive stat: %v", err)
+			}
+		})
+	}
+}
+
 // The bundle binary runs as root, so the probe must not inherit the operator's
 // environment.
 func TestVerifyDaemonBinaryUsesMinimalEnvironment(t *testing.T) {

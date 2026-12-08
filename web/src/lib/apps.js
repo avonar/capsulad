@@ -66,6 +66,38 @@ export function installOutcome(result) {
   return describeOutcome(result)
 }
 
+/**
+ * A package refusal the page can act on. Only the daemon's confirmation
+ * challenge is structured; every other failure keeps the ordinary message
+ * shape, so a conflict such as a running app never opens a consent dialog.
+ */
+export const PROVENANCE_CONFIRMATION_CODE = 'native_provenance_confirmation_required'
+
+export class InstallError extends Error {
+  constructor(message, { status = 0, code = '', appName = '', artifactSha256 = '' } = {}) {
+    super(message)
+    this.name = 'InstallError'
+    this.status = status
+    this.code = code
+    this.appName = appName
+    this.artifactSha256 = artifactSha256
+  }
+
+  get confirmationRequired() {
+    return this.code === PROVENANCE_CONFIRMATION_CODE
+  }
+}
+
+export function installFailure(body, status) {
+  const message = body.error || t('errors.requestFailed', { status })
+  return new InstallError(message, {
+    status,
+    code: String(body.code || ''),
+    appName: String(body.app_name || ''),
+    artifactSha256: String(body.artifact_sha256 || '')
+  })
+}
+
 async function readError(resp) {
   try {
     const body = await resp.json()
@@ -95,7 +127,7 @@ function installResult(body) {
  * An AbortSignal cancels the upload; the promise then rejects with the same
  * "install cancelled" message the URL route uses.
  */
-export function installPackage(file, { onProgress, signal } = {}) {
+export function installPackage(file, { onProgress, signal, confirmedUnattestedSha256 = '' } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error(t('errors.installCancelled')))
@@ -109,6 +141,9 @@ export function installPackage(file, { onProgress, signal } = {}) {
     // Any non-form content type keeps the body raw: the session middleware
     // only parses form-encoded requests.
     xhr.setRequestHeader('Content-Type', 'application/gzip')
+    if (confirmedUnattestedSha256) {
+      xhr.setRequestHeader('X-Capsulad-Confirmed-Unattested-Sha256', confirmedUnattestedSha256)
+    }
     if (xhr.upload && typeof onProgress === 'function') {
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total)
@@ -129,7 +164,7 @@ export function installPackage(file, { onProgress, signal } = {}) {
         resolve(installResult(body))
         return
       }
-      reject(new Error(body.error || t('errors.installFailed', { status: xhr.status })))
+      reject(installFailure(body, xhr.status))
     }
     xhr.onerror = () => {
       cleanup()
@@ -148,7 +183,7 @@ export function installPackage(file, { onProgress, signal } = {}) {
  * daemon fetches and validates it; the browser only waits, so there is no byte
  * progress to report. Resolves with the same shape as installPackage.
  */
-export async function installPackageFromURL(url, { signal } = {}) {
+export async function installPackageFromURL(url, { signal, confirmedUnattestedSha256 = '' } = {}) {
   let resp
   try {
     resp = await fetch('/api/apps/url', {
@@ -159,7 +194,9 @@ export async function installPackageFromURL(url, { signal } = {}) {
         Accept: 'application/json',
         'X-Capsulad-CSRF': session.csrf
       },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(confirmedUnattestedSha256
+        ? { url, confirmed_unattested_sha256: confirmedUnattestedSha256 }
+        : { url }),
       signal
     })
   } catch (err) {
@@ -173,7 +210,7 @@ export async function installPackageFromURL(url, { signal } = {}) {
     body = {}
   }
   if (!resp.ok || !body.app_id) {
-    throw new Error(body.error || t('errors.installFailed', { status: resp.status }))
+    throw installFailure(body, resp.status)
   }
   return installResult(body)
 }
@@ -184,14 +221,22 @@ export async function officialApps({ signal } = {}) {
   return resp.json()
 }
 
-export async function installOfficialApp(id, version, token, { signal } = {}) {
+export async function installOfficialApp(id, version, token, { signal, confirmedUnattestedSha256 = '' } = {}) {
+  const request = { id, version, token }
+  if (confirmedUnattestedSha256) request.confirmed_unattested_sha256 = confirmedUnattestedSha256
   const resp = await fetch('/api/apps/catalog', {
     method: 'POST', credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Capsulad-CSRF': session.csrf },
-    body: JSON.stringify({ id, version, token }), signal
+    body: JSON.stringify(request), signal
   })
-  if (!resp.ok) throw new Error(await readError(resp))
-  return installResult(await resp.json())
+  let body = {}
+  try {
+    body = await resp.json()
+  } catch (_) {
+    body = {}
+  }
+  if (!resp.ok) throw installFailure(body, resp.status)
+  return installResult(body)
 }
 
 /**

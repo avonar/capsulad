@@ -63,8 +63,8 @@ say "building daemon and CLI"
 rm -rf "$DATA"
 mkdir -p "$DATA"
 "$CLI" -data-dir "$DATA" auth init -password smokepass -hostname localhost -ip 127.0.0.1 >/dev/null
-"$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app install "$ROOT/interpreter/smoke/apps/micropython-target" >/dev/null
-"$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app install "$ROOT/interpreter/smoke/apps/quickjs-probe" >/dev/null
+"$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app install "$ROOT/interpreter/smoke/apps/micropython-target" -allow-unattested >/dev/null
+"$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app install "$ROOT/interpreter/smoke/apps/quickjs-probe" -allow-unattested >/dev/null
 
 "$DAEMON" -platform simulator -data-dir "$DATA" -native-lib-dir "$LIB" \
   -dev-admin "$DATA/dev.sock" >"$OUT/daemon.out" 2>&1 &

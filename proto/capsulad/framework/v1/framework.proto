@@ -10,8 +10,8 @@ package capsulad.framework.v1;
 // Local transport ONLY: gRPC over a Unix domain socket, e.g.
 // unix:///run/capsulad/hal.sock
 // No NETWORK gRPC listener or per-app sockets. The separate HTTPS Web UI uses
-// a self-signed server certificate and authenticates with an Argon2id admin
-// password plus static opaque API keys. (Draft 0.5 specified mandatory mTLS;
+// a self-signed server certificate and authenticates with a PBKDF2-HMAC-SHA-256
+// admin password plus static opaque API keys. (Draft 0.5 specified mandatory mTLS;
 // this build replaces that at the project owner's request.) API keys protect
 // only the HTTP surface, not the local Unix socket.
 // No per-app RBAC or user-facing rule engine.
@@ -910,7 +910,13 @@ message BinaryProvenanceResult {
   uint64 verified_at_unix_ms = 9;
   bool trusted_root_current = 10;
 }
-message GetBinaryProvenanceRequest { string app_id = 1; }
+message GetBinaryProvenanceRequest {
+  string app_id = 1;
+  // An explicit administrator refresh rechecks the installed bytes. With
+  // refresh false the daemon returns cached evidence without network access.
+  // Supervised apps can read the cache but cannot trigger an online check.
+  bool refresh = 2;
+}
 
 message AppArgumentInfo {
   string name = 1;
@@ -1007,6 +1013,12 @@ message InstallApplicationOpen {
   // the daemon never uses it as a path and never installs from a client-named
   // location.
   string file_name = 1;
+  // The canonical artifact SHA-256 the administrator explicitly accepted for a
+  // native package with no observable GitHub build evidence. Empty means no
+  // consent. When set, the daemon installs the package only if the bytes it
+  // just staged have exactly this digest, so a changed file, URL response or
+  // catalog offer cannot reuse an earlier approval.
+  string confirmed_unattested_sha256 = 2;
 }
 message InstallApplicationResult {
   // The installed application as ListApplications now reports it.

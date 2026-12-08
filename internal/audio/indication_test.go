@@ -75,6 +75,37 @@ func (e cueError) Error() string { return string(e) }
 
 const errCueUnavailable = cueError("no cue")
 
+// A freshly opened presentation is not physically visible until the output loop
+// writes its first frame. Admission must wait for that bounded transition
+// instead of rejecting a valid indication that is one output tick old.
+func TestApplicationCaptureWaitsForIndicationToBecomeVisible(t *testing.T) {
+	clock := ids.NewClock()
+	logs, err := logbus.New(clock, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+
+	var visible atomic.Bool
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		visible.Store(true)
+	}()
+	m := NewManager(context.Background(), clock, logs, &fakeDevice{}, Options{
+		IndicationActive: func(string) bool { return visible.Load() },
+		IndicationCue:    func(string) error { return nil },
+		IndicationWaitMS: 1000,
+	})
+	defer m.Close()
+	capture, err := m.StartCapture("app", "run", RawCaptureEndpoint, backend.AudioFormat{}, 0, "", "")
+	if err != nil {
+		t.Fatalf("capture rejected while the indication was becoming visible: %v", err)
+	}
+	if !m.StopCapture(capture.ID()) {
+		t.Fatal("raw capture did not stop")
+	}
+}
+
 type blockingMuteDevice struct {
 	fakeDevice
 	entered chan bool

@@ -28,7 +28,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Platform, sandbox, boot | Device: previous stock hook; host: canonical service, dispatcher and deploy fixtures | New stock cold boot, vendor handback and overlay-wipe recovery open | [HARDWARE.md](HARDWARE.md#boot-service) |
 | Legacy stock `/data/capsdemo` migration | Host: installer review and deploy fixtures for Rockchip Mini, Fat Capsula and Amlogic stock; Fat rollback fixture | On-device watchdog handover and rollback not exercised | [Installer guide](../installer/README.md#upgrading-datacapsdemo-on-stock-firmware) |
 | CLI data directory discovery | Host CLI subprocess regression: symlinked invocation, explicit overrides, and staged-bundle fallback | ADB invocation on a speaker not exercised | [DEVELOPMENT.md](DEVELOPMENT.md#service-restart) |
-| Hardware watchdog | Device: driver probe; host: supervisor decisions | A real stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
+| Hardware watchdog | Device: driver probe and an observed `dw_wdt` keepalive-miss reset at a deployment restart; host: supervisor decisions | Corrected boot-hook handoff not yet exercised on the unit; a stall- or crash-triggered reset is unobserved | [HARDWARE.md](HARDWARE.md#hardware-watchdog-ownership) |
 | Segment display and LED ring | Device: digital frames; optical for "88:88" and ring orientation | Photometry, gamma and panel failure unmeasured | [HARDWARE.md](HARDWARE.md#displays-and-led-ring) |
 | Ambient-light brightness | Device: stock curve and LED-class readback | Dark-room 5 % floor not photometered | [HARDWARE.md](HARDWARE.md#ambient-light-brightness) |
 | Panel input and gestures | Device: evdev key shape and edge-ordered delivery; simulator/unit: gesture-recognition contract | Physical gesture feel, cross-device consistency, wakeword-device handoff; Mini single-edge physical swipe is indistinguishable from a lone key edge and must not be claimed as multi-contact recognition; full-capture circles/hold/sweep remain device confirmation gates | [HARDWARE.md](HARDWARE.md#touch-and-keys), [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
@@ -37,14 +37,121 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | Bluetooth, A2DP and AVRCP | Device: D-Bus state and one real source | Conformant SBC SEP acceptance, sustained listening, pre-daemon incoming connection, real AVRCP PDUs | [HARDWARE.md](HARDWARE.md#bluetooth) |
 | mDNS / Avahi | Device: read-only status; host: responder fixture | Real write-time collision and post-restart resolution on the device | [HARDWARE.md](HARDWARE.md#mdns-and-avahi) |
 | Web UI and HTTP API | Device: TLS/SPA/CA download/plaintext guidance; host: EN/RU browser switch and locale formatting | Real client CA import and physical output | [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
+| Web auth admission and password KDF | Host only: login and change-current admitted before derivation, per-source and shared budgets, `429`/`Retry-After`, split body caps including escaped maximum-length fields; legacy-hash verification and CLI migration tests | Board PBKDF2 latency/audio impact and the 1.0.0 real-device installer upgrade are unverified | [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract), [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Wi-Fi control (CLI/API) | Device: station status through the new local HTTPS admin API; host: route, scope and certificate-pinning tests | Real association, setup AP, DHCP and portal behaviour | [SPEAKER_BEHAVIOR.md](SPEAKER_BEHAVIOR.md#interaction-contract) |
 | MCP frontend | Host only | No third-party client, no device run, no maximum-size staged upload | [MCP.md](MCP.md#proof-level-and-limits) |
 | Script hosts | Device: QuickJS run; MicroPython reached `APP_READY` | What a MicroPython app does after readiness on the unit | [app_development/manifest.md](app_development/manifest.md) |
 | Personal wakewords | Device: native training and replay | Per-word acoustic acceptance, daily false-alarm rate, multi-word cadence on the RK3308 | [WAKEWORD.md](WAKEWORD.md#numerical-and-device-evidence) |
 | Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY` | Radio playback, real MQTT broker, install-while-stopped | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
+| Online provenance verifier | Host: verifier and deployment-tooling tests, byte-identical prebuilt archives, signed packaged-handler smoke, Go-to-Node signature and nonce exchange, live GitHub/Sigstore evidence fixtures | No Vercel deployment or physical-device signing check observed; response signatures are not remote-execution proof | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
+| Install-time provenance and consent | Host: digest-bound confirmation and receipt regressions, CLI terminal acceptance/decline, signed-in Chromium simulator upload and daemon restart with the fixture verifier stopped | No physical-device install or production-verifier result | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation) |
 | AirPlay 2 receiver | Host only | No real sender, no acoustic output, no device run | [apps/airplay/README.md](../apps/airplay/README.md) |
 | Networking SDK | Host only | Device DNS, trust store, LAN listeners and mDNS visibility | [app_development/network.md](app_development/network.md) |
 | Amlogic A113X | Image and host only | No Amlogic unit probed | [HARDWARE.md](HARDWARE.md#amlogic-a113x-stock-buildroot-and-alpine-linux) |
+
+## Online provenance verifier
+
+This row is deliberately narrow. It records upstream and source evidence for the built-in
+verifier at its fixed origin, not a deployed-service result.
+
+### Response authentication
+
+- **Host only.** An actual Go client accepted a nonce-bound response from the Node verifier over
+  loopback using an ephemeral P-384 key. Focused Go race tests reject unsigned, altered,
+  wrong-key and replayed responses and cover the downgrade of historical verified receipts.
+- The verifier and deployment-tooling suites passed (76 and 18 tests). Two prebuilt archives were
+  byte-identical; the extracted handler's smoke test verified its signed metadata and nonce-bound
+  validation errors. The production pin matched the generated public key. No production key was
+  used in the test servers, and no Vercel deployment was run.
+
+### Install-time checks and confirmation
+
+- **Signed-in Chromium on the host simulator.** An unattested native upload showed the exact
+  warning. Cancel left no installed package, receipt or staging tree. **Install anyway** installed
+  it and wrote a digest-bound receipt. A native upload receiving a verified fixture response
+  installed without a warning. App Details still showed Verified and the signer metadata after
+  restarting the daemon with the fixture verifier stopped.
+- **Fixture limit.** The loopback verifier checked a signed private GitHub fixture with pinned
+  roots, but the harness substituted the new executable's digest into the verified response.
+  The run proves the install, receipt, restart and UI behavior, not that GitHub attested the
+  simulator executable or that a Vercel deployment served the result.
+- **CLI and transport.** The CLI warning was exercised in a host PTY for both answers.
+  Focused Go checks cover digest mismatch, receipt replacement and local restore, plus upload,
+  URL, catalog and MCP confirmation transport. No physical device was involved.
+
+### Verifier evidence
+
+- **Observed in the release workflows.** `.github/workflows/release-core.yml` and
+  `.github/workflows/release-apps.yml` both grant `attestations: write` and run
+  `actions/attest-build-provenance@v2`. The core workflow's current subject list is `dist/*` plus
+  `build/gnu/release/bin/capsulad` and `build/musl/release/bin/capsulad`; the executable subjects
+  are what built-in Clock/Ring look up through `first_party_core`. The app workflow attests its
+  `dist/*` archives, which is what `first_party_app` looks up. These are source inspections; a
+  release run has not yet produced attestations under the changed core subject list.
+- **Observed in source.** `provenance/verify.mjs` implements the three request kinds, validates the
+  request shape, looks up official first-party attestations through the GitHub API, verifies
+  bundles with `@sigstore/verify` against the public-good root or GitHub's pinned private TUF root,
+  and returns the four documented statuses. Private evidence requires an RFC 3161 timestamp; public
+  evidence requires transparency-log and certificate-transparency proof.
+  `internal/daemon/provenance.go` hashes the applicable local subject, sends no package or
+  executable bytes, and maps `verified`/`not_found`/`verification_failed`/`unavailable` to the
+  framework status vocabulary. Source inspection only.
+- **Reported test and live-fixture evidence.** The verifier implementation reports 69 green tests,
+  the deployment tooling reports 14 green tests, and the host Go and Web suites pass. Live runtime
+  checks cover a public fixture `malancas/attest-demo` whose signer is the reusable workflow
+  `github/artifact-attestations-workflows`, and a signed private fixture `actions/attest-demo`
+  verified through the private trust path. These are reported results, not a re-run recorded here.
+- **Observed in the deployment workflows.** `.github/workflows/provenance-ci.yml` runs the verifier
+  tests, deployment-tooling tests, pin checks, a deterministic rebuild comparison and a packaged
+  handler smoke. `.github/workflows/provenance-deploy.yml` requires the default branch, uses
+  `PROVENANCE_PRODUCTION_URL`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` with the
+  `provenance-production` environment's `VERCEL_TOKEN`, verifies its downloaded artifact with a
+  pinned signer workflow/source digest/GitHub-hosted-runner restriction, deploys the prebuilt
+  Build Output with `--prod --skip-domain`, smokes the immutable URL, promotes, smokes production,
+  and attests and publishes a receipt. No workflow run or deployment is recorded here.
+- **Observed browser UI proof (simulator + loopback fixture).** A real signed-in Chromium run
+  against the simulator and a loopback fixture verifier made no verifier POSTs for the App Details
+  initial snapshot, cached watcher rebuilds or settings reopen. The explicit **Verify build
+  provenance** action showed a pending state, then **Verified** with digest, repository,
+  `workflow@ref` and commit. A fixture `503` produced a distinct **Unverified** state. A mocked
+  20 s upstream produced a persistent **Unverified** timeout at about 12 s with no stale identity.
+  Cancelling an in-flight refresh preserved the previous **Verified** result and produced no late
+  update. The fixture, process and browser tab were cleaned up. This is UI and fixture behavior; it
+  is not signing proof, a real attestation result, Vercel execution or device behavior.
+- **Fixed origin and explicit-check visibility (host).** `provenance.DefaultOrigin` is
+  `https://capsulad-provenance.vercel.app`; the daemon and CLI compile it in with no flag,
+  environment variable or data-directory override. A daemon regression proves that an explicit
+  check without an online verifier commits an unverified verdict which a following cache-only
+  read for the same installed identity returns, rather than the "not checked yet" placeholder.
+  The Web command returns that verdict in `provenance_checked`, so the result announcement does
+  not depend on the snapshot refresh; the snapshot remains authoritative for the badge. A
+  replacement or superseded check returns `Aborted` and caches no verdict. These are host
+  results; no physical-device run was performed for this change. On 2026-12-07 the fixed origin
+  answered a signed `not_found` response for an all-zero digest, and that signature verified
+  against the pinned `response-signing.pub.pem`.
+- **Reported deployment-tooling evidence.** The deployment implementation reports deterministic
+  archive comparisons, actionlint and pin checks, and a positive live smoke through the actual
+  packaged Node handler. A real packaged verifier also passed build → `cmp` → extract smoke on the
+  host. These are host observations, not a Vercel deployment or proof of remote execution.
+- **Observed archive reproduction.** Repacking the archived AirPlay package tree with the pinned
+  Go 1.22.6 packager toolchain reproduced the published archive digest
+  `b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`. This is host evidence for
+  the canonical digest identity used by `first_party_app`, not a device or verifier result.
+- **Read-only upstream observation.** A public GitHub REST attestation lookup
+  (`GET https://api.github.com/repos/m4l3vich/capsulad/attestations/sha256:b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`)
+  returned an attestation for the released app archive
+  `gnu__org.capsulad.airplay-0.1.0.tar.gz`, SHA-256
+  `b86a59f42d10d6fdb7d744e30ebc08e68259b61b5aa62bf716bc183eef1e390a`. This is an observation of
+  GitHub's published data, not a result produced by the verifier.
+- **Not observed.** No Vercel deployment, no live response from
+  `https://capsulad-provenance.vercel.app`, no device-side online check, and no browser run against
+  a deployed verifier. No test of selective behavior or remote execution is recorded here. The
+  repository does not claim the verifier is deployed or that the host is reachable.
+- **Therefore.** Online provenance has host test, live public/private fixture and signed-in
+  simulator UI proof against a loopback fixture, but its public deployment is unobserved at this
+  proof level. A `verified` status from an unobserved deployment is not evidence for this
+  repository's record; independent auditors should use `gh attestation verify` against GitHub as
+  described in [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#independent-audit).
 
 ## Verified on Capsula Mini rev 4
 
@@ -68,6 +175,14 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 - Replacing the optional assistant and native runtime while the daemon was stopped through the boot
   service preserved the settings revision and user choices; the expected runs reported
   `APP_READY`.
+- A deployment restart on the unit reset the board at the watchdog handoff:
+  `/data/capsulad/capsulad.log` recorded the daemon handing `/dev/watchdog` to the feeder, and the
+  next boot's `dmesg` recorded `dw_wdt: keepalive missed, machine will reset`. The hook released
+  that feeder before starting the new daemon, leaving only the armed hardware timeout (~21 s) to
+  cover a cold start. The hook now starts the daemon first and lets its watchdog supervisor reclaim
+  the feeder; host tests cover that ordering and the installer's response when a reboot clears the
+  attempt staging. The corrected hook and a post-fix install have not yet been exercised on the
+  unit.
 
 ### Display, ring and brightness
 
@@ -93,11 +208,39 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
   `swipe_right` (`tier=centre`, `press_gap=79ms`, `window=700ms`) and sent
   `BLUETOOTH_MEDIA_NEXT`; a 114 ms centre→`volume_down` pair sent `BLUETOOTH_MEDIA_PREVIOUS`.
   Both volume releases were consumed by the gestures. Plain volume taps resolved as `tier=keys`
-  on the press edge with no deferral, and opposite volume edges 1.5–3.3 s apart stayed steps.
+  on the press edge with no deferral. A later Rockchip bundle (2026-12-07) showed deliberate
+  volume corrections at 20–367 ms being resolved as full-panel swipes while genuine left
+  crossings used the same tier, so the bare opposite-volume pair is no longer gesture evidence:
+  it always stays two steps.
+  After redeployment all six correction trials stayed volume-only. The four two-tap trials
+  had raw press gaps of 196–326 ms; the faster centre-to-volume trial still skipped forward
+  (`tier=centre`, 137 ms). This verifies those uncaptured cases on the tested unit.
 - The pad reports one key at a time, so a centre and an edge never overlap; the released-centre
   window is the usable form. A physical swipe reported as a single key pair is indistinguishable
-  from a tap. Recognition of a full-panel crossing, full-capture circles and the 700 ms hold
-  summon remains open; these earlier uncaptured observations do not verify partial-capture buffering.
+  from a tap, and a bare opposite-volume pair stays two key steps. Recognition of full-capture
+  circles and the 700 ms hold summon remains open; these earlier uncaptured observations do not
+  verify partial-capture buffering.
+- Fat hold timing and release are host-verified. A continuously held contact of 700 ms delivers
+  `hold` start at the threshold and `hold` end on its lift in partial capture; with no capture it
+  requests assistant activation during the hold, ends a hold-to-talk turn on the matching lift,
+  and leaves a hold-to-summon turn open. Movement or circular motion cancels it, a discarded
+  contact's timer cannot activate a later contact, and activation rejected while muted is not
+  retried on unmute. Contact continuity is host-verified against the raw traces: a lift followed
+  by a re-acquisition within 40 ms and 0.13 panel units, or a tracking-ID relabel that opens a
+  slot just before the old one lifts, is one recovered contact; any hold is cancelled so
+  fragments cannot add up to 700 ms. A short-gap rejoin resolves at most one tap; a relabel never
+  resolves a bare tap because the identity change is the signature of a truncated hold. Both may
+  still resolve an exclusive swipe or circle. Gaps beyond that window stay separate and never
+  fabricate a hold. On the 2026-12-07 F10-1/F10-2
+  raw evidence the one-second physical hold arrived as several short contacts (107/17/18/10 ms
+  and 78/9/9 ms) separated by 58–616 ms gaps; those gaps are missing evidence, so no hold is
+  fabricated and the device hold gate remains open. The retest bundle showed the hold relabelled
+  from slot 0 to slot 1 3.6 ms before the first lift, with every contact gone by 174/187 ms and no
+  `SYN_DROPPED`; the controller stopped reporting while the finger was still down, which is
+  upstream loss the framework cannot recover and must not turn into a media toggle. Circle
+  fragments with 4.8–26.5 ms lift gaps and at most 0.113 units of jump stitch into one circle and
+  no longer emit stray swipes in host replay. See the [Fat field retests](hardware/fat-capsula-input.md#field-retests)
+  for the remaining device limits.
 
 ### Microphone gate and privacy indication
 
@@ -249,6 +392,13 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   and confirm the reason reaches the log and wraps in the completion summary. A read-only check
   on Rockchip Mini found OpenCapsula 0.1.0 running as the selected assistant with a verified
   0.2.0 archive already staged; replacement was not attempted.
+- Fat Capsula: three staged daemon probes failed during Go runtime startup
+  (`out of memory allocating heap arena map`), leaving the installed daemon
+  unchanged. A separate read-only probe of the same bundle ran with and without
+  its compressed copy resident, and freeing that copy returned about 19 MiB
+  of available RAM. That comparison did not reproduce the crash or exercise
+  a live upgrade; host tests cover discarding the installer-owned copy before
+  the probe and surfacing the deployer's first error line.
 - A read-only network ADB backup on a stock Rockchip Mini with BusyBox 1.35
   produced a validated 345-entry archive over the raw PTY fallback. BusyBox
   reported two nonfatal socket warnings; keeping diagnostics off the tar stream
@@ -273,9 +423,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
   assertion with one profile request per connection, the two-minute request window, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
-  stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated and 400 ms
-  full-panel gestures, the framework Bluetooth provider with and without a playing source, and the
-  echo-suppressed display mirror.
+  stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated gesture and
+  opposite-pair key steps, the framework Bluetooth provider with and without a playing source, and
+  the echo-suppressed display mirror.
 - The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
   mode, block count, subband count, allocation method and rate at valid bitpools including the
   edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
@@ -324,6 +474,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
 - Live package install, replace and remove through the daemon, and the browser Apps page, are
   exercised on the simulator/host, including the running-app refusal and the stopped-daemon
   on-disk fallback. Device installation is recorded above with its own proof level.
+- Settings validation and package staging are host-covered at internal state: a stale display,
+  ring or assistant selection does not block a volume or other field-scoped write, stale
+  selections are cleared at boot and after an uninstall, extracted files and directory entries
+  are synced before an install reports success, and capture admission waits for a freshly opened
+  ring indication to reach the output. Actual power-loss durability on the device is not exercised.
 - The frontend node tests, Vite production build, embedded daemon build, Linux arm64 crossbuild,
   Web UI race tests and wakeword history/cancellation tests pass. A native browser through a
   loopback HTTP→TLS proxy exercised the 390 px and 849 px surfaces (login, live settings with
@@ -505,9 +660,9 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   target, wakes the writer for each moved level, reads the sensor at most once per poll interval,
   and a brightness-mode change wakes the loop. The loop's wakeup rate on a device is not measured.
 
-The current daemon reports **Unverified** for all installed apps. A simulator gRPC regression
-covers a native package with declared evidence, a native package without it, a built-in app, and
-an unknown app ID.
+Provenance behavior is recorded separately under
+[Online provenance verifier](#online-provenance-verifier); it is not part of the idle-work
+evidence above.
 
 ## Open gates
 
@@ -524,12 +679,12 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
    vendor firmware.
 2. **Panel resolver on the unit.** With physical presses, confirm a bare volume tap steps exactly
    once with no added latency; the centre gate both held and released-then-edge; the
-   opposite→centre→direction chain after its leading edge has acted; the ≤ 400 ms full-panel
-   crossing resolving once with its completing edge suppressed and leading step reverted; a slow
-   opposite pair staying two steps; a lone end-stop key staying a step; the 700 ms hold summon;
-   full-capture-only circles; and that an unfinished sequence produces no further effect. Windows
-   must follow the kernel timestamp even when the read loop is delayed. The centre→edge form is
-   device-confirmed; the rest is not.
+   opposite→centre→direction chain after its leading edge has acted; an opposite volume pair at
+   fast, medium and slow correction speeds staying two steps with no media action; a lone end-stop
+   key staying a step; the 700 ms hold summon; full-capture-only circles; and that an unfinished
+   sequence produces no further effect. Windows must follow kernel timestamps even when the
+   read loop is delayed. Fast opposite pairs and centre→edge are device-confirmed in the
+   tested uncaptured sequences; the full matrix remains open.
 3. **Watchdog behavior on the unit.** `kill -STOP` the daemon and confirm the board resets about
    19–21 s later with `dw_wdt: keepalive missed, machine will reset`; with a throwaway build that
    wedges the output loop, confirm the health gate causes a reset after `no core progress for 10s`;

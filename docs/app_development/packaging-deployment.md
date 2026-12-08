@@ -186,6 +186,49 @@ live is never attempted.
   its stored settings again.
 - Built-in system apps have no package directory and cannot be installed, replaced or removed.
 
+Installation verifies the archive's integrity (format, limits and, for the official catalog, its
+published checksum) and makes one bounded provenance check on the exact staged artifact before the
+atomic swap. The check runs while the package is
+still in its staging tree, never modifies that tree or the previous installation, and never
+changes app settings, launch, sandboxing or service access. An unavailable verifier or internal
+timeout yields unverified. Cancelling before commit leaves the previous installation untouched.
+
+A successful install records the outcome outside the package directory, bound to the exact
+canonical digest of the installed tree. The record survives a daemon restart and a device reboot.
+Replacing the app with different bytes — including reinstalling the same ID and version —
+invalidates the previous record, and uninstalling removes it. App details display the applicable
+record without network access; `capsulad-cli app provenance ID` requests a fresh check. Evidence
+is never reused for a later package.
+
+A native executable package requires an explicit confirmation when the exact staged artifact has
+no actually readable attached `[github_attestation]` bundle and no successful externally verified
+official evidence. When the verifier is unreachable, no official evidence can be obtained, so a
+native package with no readable attached bundle takes this path. The warning, shown in the Web UI
+and CLI, is:
+
+> This application is a binary executable without GitHub build attestations. Its source code and
+> build process cannot be independently verified, which may pose a risk to your privacy.
+>
+> Are you sure you want to install {application_name}?
+
+`{application_name}` is the manifest display name. Cancel, **No**, a dismissed dialog, a declined
+prompt, end of input or a non-interactive caller without the override installs nothing. A script
+package never receives this missing-evidence warning, and a package with an actually readable
+attached bundle is evaluated against it instead; a bundle that does not verify is recorded as
+verification failed without triggering the missing-evidence warning. The acknowledgement is bound
+to the exact staged canonical digest: a retry with different bytes is rejected and needs a new
+install attempt. The wire details — `InstallApplicationOpen.confirmed_unattested_sha256`, the
+`FAILED_PRECONDITION`/`ErrorInfo` challenge, the Web `409` body and retry fields, and the CLI
+`-allow-unattested` override — are in
+[ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md#installation-checks-and-confirmation) and
+[services.md](services.md#applicationservice).
+
+A direct offline install (capsulad stopped) applies the same interactive rule, rechecks the same
+archive after confirmation and records the durable outcome for the next daemon start. Automated release or deployment
+installers that consume a SHA-pinned first-party artifact through their existing repository trust
+path do not prompt. See [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md) for the service limits and
+the difference between an attested digest and an audited source tree.
+
 ## Deployment bundle
 
 A deployment bundle moves a whole stack onto an existing device. It is a directory or a
@@ -260,6 +303,15 @@ binaries and boot files are restored and the previous stack is restarted; a back
 be restored keeps the staging tree, which is named in the error. These transaction backups are
 not durable; retain the device backup separately.
 
+`capsulad-cli deploy` applies the install provenance policy without adding a per-app prompt. It
+checks each bundled package against the built-in verifier before stopping the daemon and writes
+the outcome to the durable receipt after that package's individual commit. An unavailable check does
+not block the deployment or add a confirmation step. The installer passes the CLI's explicit
+non-interactive `-allow-unattested` for artifacts it selected from its SHA-pinned release bundle,
+and developer scripts that intentionally install unreviewed native builds do the same. These
+automation paths are opt-ins, not defaults: an interactive `app install` still asks, and a
+non-interactive caller without the flag is declined.
+
 On supported stock firmware, the installer can migrate the recognized `/data/capsdemo`
 installation to `/data/capsulad` with its apps and persistent state intact.
 Migration restores the original Bluetooth script from the lower image; it does
@@ -279,6 +331,7 @@ under the operator's environment.
 | `/data/capsulad/apps/<app-id>` | Installed package. |
 | `/data/capsulad/app-settings/<app-id>/settings.json` | App settings and revision. |
 | `/data/capsulad/assets` | Shared asset store. |
+| `/data/capsulad/security/provenance-installs/<app-id>.json` | Durable per-app install provenance receipt, bound to installed bytes; directory `0700`, files `0600`. |
 | `/data/capsulad/lib` | Native runtime (`libcapsulad`, `capsulad-native.json`, script hosts). |
 | `/data/capsulad/run/hal.sock` | Framework Unix socket (host path). |
 | `/run/capsulad/hal.sock` | The same socket inside an app's mount namespace. |

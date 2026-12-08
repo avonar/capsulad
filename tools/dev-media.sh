@@ -82,7 +82,7 @@ if [ -d "$DATA_DIR/apps/$APP_ID" ]; then
     "$CLI" -data-dir "$DATA_DIR" app remove "$APP_ID"
 fi
 
-"$CLI" -data-dir "$DATA_DIR" app install "$PKG"
+"$CLI" -data-dir "$DATA_DIR" app install "$PKG" -allow-unattested
 
 cat <<EOF
 

@@ -633,18 +633,38 @@
     "roleAssistant": "voice assistant",
     "defaultRole": "default {role}",
     "runsInBackground": "runs in background",
-    "settingsFrameTitle": "{name} settings"
+    "settingsFrameTitle": "{name} settings",
+    "verifyProvenance": "Verify build provenance",
+    "verifyingProvenance": "Checking build provenance…",
+    "provenanceCheckResult": "Build provenance: {status}",
+    "provenanceCheckIncomplete": "Build provenance check completed, but the result could not be displayed",
+    "verifyProvenanceFailed": "Build provenance check failed"
   },
   "install": {
     "title": "Install an app",
     "catalogTitle": "Official apps",
-    "catalogNames": { "airplay": "AirPlay 2 receiver", "cadence": "Cadence Client", "dumbassistant": "Dumb Assistant", "homeassistant": "Home Assistant integration", "marusia": "Marusia", "opencapsula": "OpenCapsula", "pa": "PA Speaker", "radio": "Internet Radio", "simon": "Simon Says", "soundboard": "Soundboard" },
+    "catalogNames": {
+      "airplay": "AirPlay 2 receiver",
+      "cadence": "Cadence Client",
+      "dumbassistant": "Dumb Assistant",
+      "homeassistant": "Home Assistant integration",
+      "marusia": "Marusia",
+      "opencapsula": "OpenCapsula",
+      "pa": "PA Speaker",
+      "radio": "Internet Radio",
+      "simon": "Simon Says",
+      "soundboard": "Soundboard"
+    },
     "catalogLoading": "Loading official apps…",
     "catalogFailed": "Could not load official apps.",
     "catalogEmpty": "No compatible official apps are available.",
     "catalogVersion": "Version {version}",
     "installedVersion": "Installed {version}",
-    "catalogState": { "available": "Compatible", "installed": "Installed", "update": "Update available" },
+    "catalogState": {
+      "available": "Compatible",
+      "installed": "Installed",
+      "update": "Update available"
+    },
     "update": "Update",
     "stopFirst": "This app is running. Stop it on the overview before updating.",
     "selectedProvider": "This app is a selected provider. Deselect it if necessary before stopping it; settings are retained.",
@@ -678,6 +698,11 @@
     "cancelInstall": "Cancel install",
     "cancelled": "Install cancelled.",
     "failed": "The install failed.",
+    "provenanceTitle": "Install without build attestations",
+    "provenanceWarning": "This application is a binary executable without GitHub build attestations. Its source code and build process cannot be independently verified, which may pose a risk to your privacy.",
+    "provenanceQuestion": "Are you sure you want to install {application_name}?",
+    "installAnyway": "Install anyway",
+    "thisApplication": "this application",
     "uploadProgress": "Upload progress"
   },
   "wakeword": {

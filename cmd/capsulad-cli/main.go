@@ -134,14 +134,17 @@ Commands:
                                  (-web-url default: https://127.0.0.1:8443; the CLI mints
                                  and revokes a short-lived operator key per call)
   app list                       installed applications
-  app install PATH               install or atomically replace a package (dir or .tar.gz);
-                                 activated immediately when capsulad is running
+  app install PATH [-allow-unattested]  install or atomically replace a package;
+                                 activated immediately when capsulad is running.
+                                 A native package without GitHub build attestations
+                                 asks first; -allow-unattested is the explicit
+                                 non-interactive opt-in.
   app package DIR [-out FILE]    write the canonical .tar.gz artifact
   app remove ID                  uninstall an application (refused while it runs)
   app start ID [NAME=VALUE ...]  launch or deliver an invocation
   app stop RUN_ID                request graceful stop
   app runs [ID]                  list supervised runs
-  app provenance ID              computed native-binary provenance status
+  app provenance ID              check build provenance (uses the built-in online verifier)
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
@@ -155,6 +158,10 @@ Commands:
                                  initialize admin password and certificate
   auth set-password [-password PASS | -password-stdin]
                                  change the admin password (stdin reads one line)
+  auth verify-password [-password-stdin | -password-stdin-base64]
+                                 prove the current admin password (read-only)
+  auth migrate-password [-password-stdin | -password-stdin-base64]
+                                 migrate a legacy password record to pbkdf2-sha256
   auth key create NAME           create a static API key (printed once)
                                  [--scope status|assistant|operator] (repeatable; default status)
   auth key list                  list API keys, revocation state and scopes
@@ -350,10 +357,20 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 	args = args[1:]
 	switch sub {
 	case "install":
-		if len(args) == 0 {
-			return fmt.Errorf("usage: capsulad-cli app install PATH")
+		fs := flag.NewFlagSet("app install", flag.ContinueOnError)
+		allowUnattested := fs.Bool("allow-unattested", false, "install a package without build attestations without asking (non-interactive use only)")
+		positional, err := parseSubcommandFlags(fs, args)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
 		}
-		return installAppPackage(args[0], dataDir, socket, nativeLibDir)
+		if len(positional) != 1 {
+			return fmt.Errorf("usage: capsulad-cli app install PATH [-allow-unattested]")
+		}
+		return installAppPackage(positional[0], dataDir, socket, nativeLibDir,
+			installOptions{allowUnattested: *allowUnattested})
 	case "package":
 		return runAppPackage(args)
 	case "remove":
@@ -369,7 +386,14 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 		return err
 	}
 	defer conn.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	// An explicit provenance check can hash a large package and wait for the
+	// verifier, so it gets a deadline longer than the daemon's internal 12 s
+	// budget. Other app commands stay at the short control-plane deadline.
+	appTimeout := 8 * time.Second
+	if sub == "provenance" {
+		appTimeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), appTimeout)
 	defer cancel()
 	appsvc := frameworkv1.NewApplicationServiceClient(conn)
 	switch sub {
@@ -427,13 +451,24 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 		if len(args) == 0 {
 			return fmt.Errorf("usage: capsulad-cli app provenance ID")
 		}
-		res, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: args[0]})
+		// This is an explicit operator check, so allow one bounded verifier
+		// lookup even when the Web UI last cached an unavailable outcome.
+		res, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: args[0], Refresh: true})
 		if err != nil {
 			return err
 		}
 		fmt.Printf("%s: %s\n%s\n", res.AppId, res.Status, res.Detail)
 		if res.SubjectSha256Hex != "" {
 			fmt.Printf("subject sha256: %s\n", res.SubjectSha256Hex)
+		}
+		if res.VerifiedRepository != "" {
+			fmt.Printf("repository: %s\n", res.VerifiedRepository)
+		}
+		if res.VerifiedWorkflow != "" {
+			fmt.Printf("workflow: %s\n", res.VerifiedWorkflow)
+		}
+		if res.VerifiedCommitSha != "" {
+			fmt.Printf("commit: %s\n", res.VerifiedCommitSha)
 		}
 		return nil
 	default:
@@ -808,7 +843,7 @@ func printCert(info websecurity.CertInfo) {
 
 func runAuth(args []string, dataDir, securityDir string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: capsulad-cli auth <init|set-password|key|status>")
+		return fmt.Errorf("usage: capsulad-cli auth <init|set-password|verify-password|migrate-password|key|status>")
 	}
 	store := securityStore(dataDir, securityDir)
 	if err := store.Load(); err != nil {
@@ -869,11 +904,11 @@ func runAuth(args []string, dataDir, securityDir string) error {
 		}
 		if pw == "" {
 			if term.IsTerminal(int(os.Stdin.Fd())) {
-				first, err := readPassword("New admin password: ")
+				first, err := readSecretLine("New admin password: ", maxStdinSecretLine)
 				if err != nil {
 					return err
 				}
-				second, err := readPassword("Confirm password: ")
+				second, err := readSecretLine("Confirm password: ", maxStdinSecretLine)
 				if err != nil {
 					return err
 				}
@@ -890,6 +925,48 @@ func runAuth(args []string, dataDir, securityDir string) error {
 			return err
 		}
 		fmt.Println("admin password changed; all browser sessions were revoked")
+		return nil
+	case "verify-password", "migrate-password":
+		fs := flag.NewFlagSet("auth "+args[0], flag.ContinueOnError)
+		passwordStdin := fs.Bool("password-stdin", false, "read the admin password from the first stdin line")
+		passwordStdinBase64 := fs.Bool("password-stdin-base64", false, "read one base64-encoded admin password line from stdin")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		pw, err := requiredStdinPassword(*passwordStdin, *passwordStdinBase64)
+		if err != nil {
+			return err
+		}
+		if args[0] == "verify-password" {
+			switch scheme := store.PasswordScheme(); scheme {
+			case "":
+				return websecurity.ErrPasswordNotSet
+			case websecurity.PasswordSchemeArgon2ID, websecurity.PasswordSchemePBKDF2:
+			default:
+				return fmt.Errorf("%w: %q", websecurity.ErrPasswordSchemeUnsupported, scheme)
+			}
+			valid, err := store.CheckPassword(pw)
+			if err != nil {
+				return fmt.Errorf("verify admin password: %w", err)
+			}
+			if !valid {
+				return websecurity.ErrPasswordMismatch
+			}
+			fmt.Println("admin password verified")
+			return nil
+		}
+		changed, err := store.MigratePassword(pw)
+		if err != nil {
+			if errors.Is(err, websecurity.ErrPasswordMismatch) {
+				return fmt.Errorf("%w; record left unchanged", err)
+			}
+			return err
+		}
+		if changed {
+			fmt.Printf("admin password migrated to %s\n", websecurity.PasswordSchemePBKDF2)
+		} else {
+			fmt.Printf("admin password already uses %s\n", websecurity.PasswordSchemePBKDF2)
+		}
 		return nil
 	case "key":
 		if len(args) < 2 {
@@ -950,11 +1027,19 @@ func runAuth(args []string, dataDir, securityDir string) error {
 		} else {
 			printCert(info)
 		}
-		fmt.Printf("admin password set: %v\nactive API keys: %d\n", store.PasswordSet(), store.ActiveAPIKeyCount())
+		fmt.Printf("admin password set: %v\npassword scheme: %s\nactive API keys: %d\n",
+			store.PasswordSet(), passwordSchemeLabel(store.PasswordScheme()), store.ActiveAPIKeyCount())
 		return nil
 	default:
 		return fmt.Errorf("unknown auth command %q", args[0])
 	}
+}
+
+func passwordSchemeLabel(scheme string) string {
+	if scheme == "" {
+		return "none"
+	}
+	return scheme
 }
 
 func randomPassword() string {
@@ -977,8 +1062,11 @@ func passwordFromFlags(password string, stdinFlag bool, prompt string) (string, 
 	}
 	line, err := readSecretFromStdin(prompt)
 	if err != nil {
-		if errors.Is(err, errNoStdinLine) {
+		switch {
+		case errors.Is(err, errNoStdinLine):
 			return "", fmt.Errorf("no password on stdin")
+		case errors.Is(err, errStdinLineTooLong):
+			return "", fmt.Errorf("password on stdin is too long")
 		}
 		return "", err
 	}
@@ -988,45 +1076,220 @@ func passwordFromFlags(password string, stdinFlag bool, prompt string) (string, 
 	return line, nil
 }
 
-// readSecretFromStdin reads one secret line. On a terminal it uses the
-// no-echo reader, so -password-stdin does not display the secret either.
-func readSecretFromStdin(prompt string) (string, error) {
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return readPassword(prompt)
+// maxStdinBase64PasswordLen is the canonical padded standard base64 length of
+// the largest accepted credential: ceil(1024/3)*4 == 1368 characters.
+const maxStdinBase64PasswordLen = 1368
+
+// maxAdminPasswordBytes bounds a decoded stdin credential. A 1368-character
+// line without padding decodes to 1026 bytes, so both limits are enforced.
+const maxAdminPasswordBytes = 1024
+
+// maxStdinSecretLine mirrors the previous bufio.Scanner token limit for the
+// plain one-line mode. It keeps an unbounded pipe from being read into memory.
+const maxStdinSecretLine = 64 << 10
+
+// requiredStdinPassword reads a password for commands whose input is never an
+// argv secret. An interactive terminal prompts without echo; a pipe must use
+// -password-stdin or -password-stdin-base64. The line mode keeps the payload
+// bytes after removing one CRLF or LF line ending, matching what
+// `auth set-password -password-stdin` stores. The base64 mode exists for
+// credentials containing bytes a single-line text transport cannot carry
+// (CR, LF, NUL).
+func requiredStdinPassword(stdinFlag, base64Flag bool) (string, error) {
+	if stdinFlag && base64Flag {
+		return "", fmt.Errorf("use either -password-stdin or -password-stdin-base64, not both")
 	}
-	return readStdinLine(os.Stdin)
+	if base64Flag {
+		return readBase64StdinPassword()
+	}
+	pw, err := passwordFromFlags("", stdinFlag, "Admin password: ")
+	if err != nil {
+		return "", err
+	}
+	if pw != "" {
+		return pw, nil
+	}
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		return readSecretLine("Admin password: ", maxStdinSecretLine)
+	}
+	return "", fmt.Errorf("use -password-stdin or -password-stdin-base64 to read the admin password from stdin")
+}
+
+// readBase64StdinPassword reads exactly one base64 line. The no-echo reader
+// keeps the encoded secret off the terminal; errors never repeat the input.
+func readBase64StdinPassword() (string, error) {
+	line, err := readSecretLine("Admin password (base64): ", maxStdinBase64PasswordLen)
+	if err != nil {
+		switch {
+		case errors.Is(err, errNoStdinLine):
+			return "", fmt.Errorf("no password on stdin")
+		case errors.Is(err, errStdinLineTooLong):
+			return "", fmt.Errorf("base64 password on stdin is too long (maximum %d characters)",
+				maxStdinBase64PasswordLen)
+		}
+		return "", err
+	}
+	return decodeBase64Password(line)
+}
+
+// decodeBase64Password accepts only canonical padded standard base64 and
+// returns the exact decoded bytes. Nothing is trimmed: spaces, CR, LF and
+// other non-alphabet bytes are malformed, and alternate spellings of the same
+// bytes are rejected so the framing is unambiguous.
+func decodeBase64Password(line string) (string, error) {
+	if line == "" {
+		return "", fmt.Errorf("base64 password on stdin is empty")
+	}
+	if len(line) > maxStdinBase64PasswordLen {
+		return "", fmt.Errorf("base64 password on stdin is too long: %d characters (maximum %d)",
+			len(line), maxStdinBase64PasswordLen)
+	}
+	for i := range line {
+		c := line[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '+', c == '/', c == '=':
+		default:
+			return "", fmt.Errorf("base64 password on stdin is malformed")
+		}
+	}
+	if len(line)%4 != 0 {
+		return "", fmt.Errorf("base64 password on stdin is malformed")
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(line)
+	if err != nil {
+		return "", fmt.Errorf("base64 password on stdin is malformed")
+	}
+	if len(raw) == 0 || len(raw) > maxAdminPasswordBytes {
+		return "", fmt.Errorf("base64 password on stdin decodes to %d bytes (want 1-%d)",
+			len(raw), maxAdminPasswordBytes)
+	}
+	if base64.StdEncoding.EncodeToString(raw) != line {
+		return "", fmt.Errorf("base64 password on stdin is not canonical")
+	}
+	return string(raw), nil
+}
+
+// readSecretFromStdin reads one secret line. On a terminal it reads in
+// non-canonical mode without echo, so a long encoded frame is not truncated by
+// the line discipline's canonical limit; elsewhere it reads a bounded line.
+func readSecretFromStdin(prompt string) (string, error) {
+	return readSecretLine(prompt, maxStdinSecretLine)
+}
+
+func readSecretLine(prompt string, max int) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		return readTerminalSecretLine(os.Stdin, prompt, max)
+	}
+	return readBoundedLine(os.Stdin, max)
 }
 
 // errNoStdinLine distinguishes an empty stream from an I/O failure so callers
 // can name the value they expected.
 var errNoStdinLine = errors.New("stdin has no line")
 
-// readStdinLine reads exactly one line. Scanner removes the newline; a trailing
-// carriage return from a CRLF stream is removed as well.
+// errStdinLineTooLong reports a line beyond the caller's framing bound. The
+// sentinel never carries the bytes, so terminal redaction stays independent of
+// newline placement.
+var errStdinLineTooLong = errors.New("stdin line is too long")
+
+// readStdinLine reads exactly one bounded line. Only one line ending is
+// removed: a single CRLF pair or a bare LF. A CR that is not part of CRLF is
+// payload, and EOF terminates a line without requiring a newline.
 func readStdinLine(r io.Reader) (string, error) {
-	sc := bufio.NewScanner(r)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return "", err
-		}
-		return "", errNoStdinLine
-	}
-	return strings.TrimSuffix(sc.Text(), "\r"), nil
+	return readBoundedLine(r, maxStdinSecretLine)
 }
 
-// readPassword reads without echo on a terminal, or from stdin when piped.
-func readPassword(prompt string) (string, error) {
+func readBoundedLine(r io.Reader, max int) (string, error) {
+	br := bufio.NewReader(r)
+	line := make([]byte, 0, min(max+2, 4096))
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(line) == 0 {
+					return "", errNoStdinLine
+				}
+				if len(line) > max {
+					return "", errStdinLineTooLong
+				}
+				return string(line), nil
+			}
+			return "", err
+		}
+		if b == '\n' {
+			if n := len(line); n > 0 && line[n-1] == '\r' {
+				line = line[:n-1]
+			}
+			if len(line) > max {
+				return "", errStdinLineTooLong
+			}
+			return string(line), nil
+		}
+		line = append(line, b)
+		if len(line) > max+1 {
+			return "", errStdinLineTooLong
+		}
+	}
+}
+
+// readTerminalSecretLine reads one line from a terminal in raw mode so the
+// canonical line buffer cannot cap the frame. Echo and signal generation are
+// off before the prompt is visible, so a client that answers the prompt cannot
+// have its secret echoed; the original settings are always restored, and the
+// secret is never written anywhere. CR or LF (Enter) terminates.
+func readTerminalSecretLine(f *os.File, prompt string, max int) (string, error) {
+	state, err := term.MakeRaw(int(f.Fd()))
+	if err != nil {
+		return "", err
+	}
 	fmt.Fprint(os.Stderr, prompt)
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	defer func() {
+		_ = term.Restore(int(f.Fd()), state)
 		fmt.Fprintln(os.Stderr)
-		return string(b), err
+	}()
+
+	var buf [1]byte
+	var line []byte
+	for {
+		n, readErr := f.Read(buf[:])
+		if n > 0 {
+			switch buf[0] {
+			case '\r', '\n':
+				return string(line), nil
+			case 0x7f, '\b':
+				if len(line) > 0 {
+					line = line[:len(line)-1]
+				}
+			case 0x03: // Ctrl-C is data in raw mode.
+				return "", fmt.Errorf("interrupted")
+			case 0x04: // Ctrl-D
+				if len(line) == 0 {
+					return "", errNoStdinLine
+				}
+				return string(line), nil
+			case 0x15: // Ctrl-U
+				line = line[:0]
+			default:
+				line = append(line, buf[0])
+				if len(line) > max {
+					return "", errStdinLineTooLong
+				}
+			}
+			continue
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if len(line) == 0 {
+					return "", errNoStdinLine
+				}
+				return string(line), nil
+			}
+			return "", readErr
+		}
 	}
-	sc := bufio.NewScanner(os.Stdin)
-	if !sc.Scan() {
-		return "", fmt.Errorf("no password on stdin")
-	}
-	return sc.Text(), nil
 }
 
 type stringList []string

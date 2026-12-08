@@ -616,7 +616,7 @@ func (sess *mcpSession) dropUpload(id string) *mcpUpload {
 // startMCPUpload begins one staged upload over a pipe. The sink starts reading
 // immediately, so the first chunk is consumed while later chunks are still in
 // flight.
-func (s *Server) startMCPUpload(sess *mcpSession, kind, path, filename string) (*mcpUpload, *mcpError) {
+func (s *Server) startMCPUpload(sess *mcpSession, kind, path, filename, confirmedSHA string) (*mcpUpload, *mcpError) {
 	if mcpUploadLimit(kind) <= 0 {
 		return nil, &mcpError{Code: mcpCodeInvalidParams, Message: `kind must be "asset" or "app"`}
 	}
@@ -638,7 +638,7 @@ func (s *Server) startMCPUpload(sess *mcpSession, kind, path, filename string) (
 	}
 	go func() {
 		defer close(u.done)
-		u.result, u.err = s.mcpUploadSink(ctx, kind, path, filename, pr)
+		u.result, u.err = s.mcpUploadSink(ctx, kind, path, filename, pr, confirmedSHA)
 		u.mu.Lock()
 		u.state = mcpUploadDone
 		if u.timer != nil {

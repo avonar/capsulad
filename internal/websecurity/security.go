@@ -1,11 +1,17 @@
 // Package websecurity implements the HTTPS Web UI's local security store:
-// a self-signed server certificate, an Argon2id admin password, static opaque
-// API keys, and server-side browser sessions.
+// a self-signed server certificate, a PBKDF2-HMAC-SHA-256 admin password,
+// static opaque API keys, and server-side browser sessions.
 //
 // This deliberately replaces the draft's mandatory client-certificate mTLS:
 // the HTTPS listener uses a self-signed certificate, browsers log in with the
 // admin password, and automation can present a static API key. Keys and
 // passwords are stored only as hashes; the plaintext API key is shown once.
+//
+// Records written before the PBKDF2 migration retain their Argon2id fields and
+// stay verifiable, but a browser login never rewrites them. `capsulad-cli auth
+// migrate-password` performs the explicit, atomic migration to a PBKDF2-only
+// record. Verification and failed attempts leave the old record untouched; the
+// committed migration is one-way, so a downgrade requires a password reset.
 package websecurity
 
 import (
@@ -21,6 +27,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -31,6 +38,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/pbkdf2"
 )
 
 const (
@@ -38,6 +47,46 @@ const (
 	maxSessions   = 128
 	maxAPIKeys    = 64
 )
+
+// Admin password hashing parameters. The persisted record carries the scheme
+// name and every work factor explicitly, so verification never has to infer
+// them from the record's shape.
+const (
+	// PasswordSchemePBKDF2 is the current admin password KDF.
+	PasswordSchemePBKDF2 = "pbkdf2-sha256"
+	// PasswordSchemeArgon2ID is the legacy scheme still accepted for records
+	// written before the migration. It is never used for a new password.
+	PasswordSchemeArgon2ID = "argon2id"
+
+	pbkdf2Iterations = 600000
+	pbkdf2SaltLen    = 16
+	pbkdf2KeyLen     = 32
+
+	// Legacy Argon2id bounds. A record outside them is rejected before any
+	// expensive work, including before a worker process is spawned.
+	legacyMaxTime    = 3
+	legacyMaxMemory  = 32 * 1024
+	legacyMaxThreads = 2
+	legacySaltLen    = 16
+	legacyKeyLen     = 32
+
+	maxPasswordLen = 1024
+)
+
+// ErrPasswordNotSet reports that the store has no administrator password.
+var ErrPasswordNotSet = errors.New("admin password is not set")
+
+// ErrPasswordMismatch reports that a candidate did not match the stored
+// credential. It never includes the candidate or the stored hash.
+var ErrPasswordMismatch = errors.New("admin password does not match")
+
+// ErrPasswordRecordChanged reports that another writer replaced the password
+// record between verification and the atomic update. Nothing was written.
+var ErrPasswordRecordChanged = errors.New("admin password record changed during migration; retry")
+
+// ErrPasswordSchemeUnsupported reports a record written by an unknown or newer
+// scheme. Migration leaves it untouched rather than guessing.
+var ErrPasswordSchemeUnsupported = errors.New("unsupported admin password scheme; record left unchanged")
 
 type Options struct {
 	SessionIdle     time.Duration
@@ -66,12 +115,32 @@ type persisted struct {
 }
 
 type passwordRecord struct {
-	Salt    string `json:"salt"`
-	Hash    string `json:"hash"`
-	Time    uint32 `json:"time"`
-	Memory  uint32 `json:"memory"`
-	Threads uint8  `json:"threads"`
-	KeyLen  uint32 `json:"key_len"`
+	// Legacy Argon2id fields. Old daemons read these directly, so an explicit
+	// migration keeps them intact and only adds the PBKDF2 record below. A
+	// password set on the new scheme writes a PBKDF2-only record.
+	Salt    string `json:"salt,omitempty"`
+	Hash    string `json:"hash,omitempty"`
+	Time    uint32 `json:"time,omitempty"`
+	Memory  uint32 `json:"memory,omitempty"`
+	Threads uint8  `json:"threads,omitempty"`
+	KeyLen  uint32 `json:"key_len,omitempty"`
+
+	// PBKDF2, when present, is authoritative for the new daemon. It is absent
+	// on a legacy record; plaintext verification then uses Argon2id and never
+	// rewrites the record.
+	PBKDF2 *pbkdf2Record `json:"pbkdf2,omitempty"`
+}
+
+// pbkdf2Record stores one PBKDF2-HMAC-SHA-256 derivation with its work factors
+// explicit. Verification requires the exact scheme, iteration count, salt
+// length and key length; anything else is an unsupported record, not a
+// different-cost verification.
+type pbkdf2Record struct {
+	Scheme     string `json:"scheme"`
+	Salt       string `json:"salt"`
+	Hash       string `json:"hash"`
+	Iterations uint32 `json:"iterations"`
+	KeyLen     uint32 `json:"key_len"`
 }
 
 type apiKeyRecord struct {
@@ -240,14 +309,8 @@ func (s *Store) Reload() (passwordChanged bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	before := ""
-	if s.doc.Password != nil {
-		before = s.doc.Password.Hash
-	}
-	after := ""
-	if doc.Password != nil {
-		after = doc.Password.Hash
-	}
+	before := passwordFingerprint(s.doc.Password)
+	after := passwordFingerprint(doc.Password)
 	s.doc = doc
 	if before != after {
 		s.sessions = map[string]session{}
@@ -303,29 +366,34 @@ func (s *Store) PasswordSet() bool {
 	return s.doc.Password != nil
 }
 
-// SetPassword hashes and stores the admin password, invalidating browser
-// sessions.
+// PasswordScheme reports the stored credential's explicit scheme: the PBKDF2
+// scheme name, PasswordSchemeArgon2ID for a still-unmigrated legacy record, or
+// an empty string when no password is set. It does not expose a hash.
+func (s *Store) PasswordScheme() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return passwordScheme(s.doc.Password)
+}
+
+// SetPassword hashes and stores the admin password with the current scheme,
+// invalidating browser sessions. It always writes a PBKDF2-only record; a
+// legacy record is only preserved by MigratePassword.
 func (s *Store) SetPassword(password string) error {
-	if len(password) < 8 {
-		return fmt.Errorf("admin password must be at least 8 characters")
+	if err := validatePasswordLength(password); err != nil {
+		return err
 	}
-	if len(password) > 1024 {
-		return fmt.Errorf("admin password is too long")
-	}
-	salt := make([]byte, 16)
+	salt := make([]byte, pbkdf2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return err
 	}
-	const t, memory, threads, keyLen = 3, 32 * 1024, 2, 32
-	hash, err := s.derivePassword(password, salt, t, memory, threads, keyLen)
-	if err != nil {
-		return err
-	}
-	rec := &passwordRecord{
-		Salt: base64.StdEncoding.EncodeToString(salt),
-		Hash: base64.StdEncoding.EncodeToString(hash),
-		Time: t, Memory: memory, Threads: threads, KeyLen: keyLen,
-	}
+	hash := derivePBKDF2(password, salt)
+	rec := &passwordRecord{PBKDF2: &pbkdf2Record{
+		Scheme:     PasswordSchemePBKDF2,
+		Salt:       base64.StdEncoding.EncodeToString(salt),
+		Hash:       base64.StdEncoding.EncodeToString(hash),
+		Iterations: pbkdf2Iterations,
+		KeyLen:     pbkdf2KeyLen,
+	}}
 	if err := s.updateCredentials(func(doc *persisted) (bool, error) {
 		doc.Password = rec
 		return true, nil
@@ -339,6 +407,90 @@ func (s *Store) SetPassword(password string) error {
 	return nil
 }
 
+// MigratePassword explicitly upgrades a legacy Argon2id record to PBKDF2 after
+// proving the current plaintext. The atomic write replaces the legacy record
+// with a PBKDF2-only record, so the migration commit is one-way: a downgrade
+// after it requires setting a new password on the older binary. Before the
+// commit, verification and a failed attempt leave the old record untouched.
+// It is idempotent on an already-migrated credential and writes nothing when
+// the candidate is wrong or the record changed underneath it.
+//
+// The first return value reports whether the record was rewritten.
+func (s *Store) MigratePassword(password string) (bool, error) {
+	if err := validatePasswordLength(password); err != nil {
+		return false, err
+	}
+	rec, ok := s.snapshotPassword()
+	if !ok {
+		return false, ErrPasswordNotSet
+	}
+	if rec.PBKDF2 != nil {
+		if rec.PBKDF2.Scheme != PasswordSchemePBKDF2 {
+			return false, fmt.Errorf("%w: %q", ErrPasswordSchemeUnsupported, rec.PBKDF2.Scheme)
+		}
+		if verifyPBKDF2(rec.PBKDF2, password) {
+			return false, nil
+		}
+		return false, ErrPasswordMismatch
+	}
+	valid, err := s.verifyLegacyPassword(&rec, password)
+	if err != nil {
+		return false, err
+	}
+	if !valid {
+		return false, ErrPasswordMismatch
+	}
+
+	// Derive only after the current plaintext is proven. The atomic update
+	// then re-checks the record under the cross-process lock so a concurrent
+	// password change cannot be overwritten with a stale derivation.
+	salt := make([]byte, pbkdf2SaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return false, err
+	}
+	hash := derivePBKDF2(password, salt)
+	upgraded := &passwordRecord{PBKDF2: &pbkdf2Record{
+		Scheme:     PasswordSchemePBKDF2,
+		Salt:       base64.StdEncoding.EncodeToString(salt),
+		Hash:       base64.StdEncoding.EncodeToString(hash),
+		Iterations: pbkdf2Iterations,
+		KeyLen:     pbkdf2KeyLen,
+	}}
+	changed := false
+	err = s.updateCredentials(func(doc *persisted) (bool, error) {
+		cur := doc.Password
+		if cur == nil {
+			return false, ErrPasswordNotSet
+		}
+		if cur.PBKDF2 != nil {
+			// Another process migrated while this one was verifying. Accept
+			// the same plaintext idempotently; a different credential is a
+			// stale result and must not be overwritten.
+			if cur.PBKDF2.Scheme == PasswordSchemePBKDF2 && verifyPBKDF2(cur.PBKDF2, password) {
+				return false, nil
+			}
+			return false, ErrPasswordRecordChanged
+		}
+		if !sameLegacyRecord(cur, &rec) {
+			return false, ErrPasswordRecordChanged
+		}
+		// Commit the migration as PBKDF2-only. The legacy Argon2id verifier
+		// does not stay durable; it is replaced in the same atomic write.
+		doc.Password = upgraded
+		changed = true
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		s.mu.Lock()
+		s.sessions = map[string]session{}
+		s.mu.Unlock()
+	}
+	return changed, nil
+}
+
 // VerifyPassword checks a candidate in constant time.
 func (s *Store) VerifyPassword(password string) bool {
 	valid, _ := s.CheckPassword(password)
@@ -347,17 +499,116 @@ func (s *Store) VerifyPassword(password string) bool {
 
 // CheckPassword distinguishes invalid credentials from a failed KDF worker.
 func (s *Store) CheckPassword(password string) (bool, error) {
-	s.mu.Lock()
-	rec := s.doc.Password
-	s.mu.Unlock()
-	if rec == nil || len(password) > 1024 {
+	rec, ok := s.snapshotPassword()
+	if !ok || len(password) > maxPasswordLen {
 		return false, nil
 	}
-	salt, err := base64.StdEncoding.DecodeString(rec.Salt)
+	if rec.PBKDF2 != nil {
+		return verifyPBKDF2(rec.PBKDF2, password), nil
+	}
+	return s.verifyLegacyPassword(&rec, password)
+}
+
+// snapshotPassword copies the current record so verification never reads a
+// document another goroutine is replacing.
+func (s *Store) snapshotPassword() (passwordRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.doc.Password == nil {
+		return passwordRecord{}, false
+	}
+	rec := *s.doc.Password
+	if s.doc.Password.PBKDF2 != nil {
+		p := *s.doc.Password.PBKDF2
+		rec.PBKDF2 = &p
+	}
+	return rec, true
+}
+
+func validatePasswordLength(password string) error {
+	if len(password) < 8 {
+		return fmt.Errorf("admin password must be at least 8 characters")
+	}
+	if len(password) > maxPasswordLen {
+		return fmt.Errorf("admin password is too long")
+	}
+	return nil
+}
+
+func passwordScheme(rec *passwordRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.PBKDF2 != nil {
+		return rec.PBKDF2.Scheme
+	}
+	if rec.Salt != "" || rec.Hash != "" || rec.Time != 0 || rec.Memory != 0 ||
+		rec.Threads != 0 || rec.KeyLen != 0 {
+		return PasswordSchemeArgon2ID
+	}
+	return ""
+}
+
+// sameLegacyRecord reports whether two legacy-only records name the same
+// credential. PBKDF2 presence is checked separately by the caller.
+func sameLegacyRecord(a, b *passwordRecord) bool {
+	return a.Salt == b.Salt && a.Hash == b.Hash && a.Time == b.Time &&
+		a.Memory == b.Memory && a.Threads == b.Threads && a.KeyLen == b.KeyLen
+}
+
+// passwordFingerprint covers every field that changes verification semantics,
+// so Reload notices both a scheme migration and an ordinary password change.
+func passwordFingerprint(rec *passwordRecord) string {
+	if rec == nil {
+		return ""
+	}
+	out := fmt.Sprintf("%s|%s|%d|%d|%d|%d", rec.Salt, rec.Hash, rec.Time, rec.Memory, rec.Threads, rec.KeyLen)
+	if rec.PBKDF2 != nil {
+		out += fmt.Sprintf("|%s|%s|%s|%d|%d", rec.PBKDF2.Scheme, rec.PBKDF2.Salt,
+			rec.PBKDF2.Hash, rec.PBKDF2.Iterations, rec.PBKDF2.KeyLen)
+	}
+	return out
+}
+
+// derivePBKDF2 runs the current scheme in-process. The cost is fixed by the
+// scheme constants, so a hostile record cannot make it unbounded.
+func derivePBKDF2(password string, salt []byte) []byte {
+	return pbkdf2.Key([]byte(password), salt, pbkdf2Iterations, pbkdf2KeyLen, sha256.New)
+}
+
+// verifyPBKDF2 enforces the exact scheme and bounds before deriving.
+func verifyPBKDF2(rec *pbkdf2Record, password string) bool {
+	if rec == nil || rec.Scheme != PasswordSchemePBKDF2 ||
+		rec.Iterations != pbkdf2Iterations || rec.KeyLen != pbkdf2KeyLen {
+		return false
+	}
+	salt, err := decodeExact(rec.Salt, pbkdf2SaltLen)
+	if err != nil {
+		return false
+	}
+	want, err := decodeExact(rec.Hash, pbkdf2KeyLen)
+	if err != nil {
+		return false
+	}
+	got := derivePBKDF2(password, salt)
+	return subtle.ConstantTimeCompare(want, got) == 1
+}
+
+// verifyLegacyPassword accepts an unmigrated Argon2id record. Work factors are
+// bounded strictly before the bounded worker runs; a malformed record fails
+// closed rather than attempting a different derivation.
+func (s *Store) verifyLegacyPassword(rec *passwordRecord, password string) (bool, error) {
+	if rec == nil || rec.Time == 0 || rec.Time > legacyMaxTime ||
+		rec.Memory == 0 || rec.Memory > legacyMaxMemory ||
+		rec.Threads == 0 || rec.Threads > legacyMaxThreads ||
+		rec.KeyLen != legacyKeyLen {
+		return false, nil
+	}
+	salt, err := decodeExact(rec.Salt, legacySaltLen)
 	if err != nil {
 		return false, nil
 	}
-	want, err := base64.StdEncoding.DecodeString(rec.Hash)
+	want, err := decodeExact(rec.Hash, legacyKeyLen)
 	if err != nil {
 		return false, nil
 	}
@@ -366,6 +617,17 @@ func (s *Store) CheckPassword(password string) (bool, error) {
 		return false, err
 	}
 	return subtle.ConstantTimeCompare(want, got) == 1, nil
+}
+
+func decodeExact(encoded string, want int) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != want {
+		return nil, fmt.Errorf("invalid credential field length")
+	}
+	return raw, nil
 }
 
 // --- API keys --------------------------------------------------------------

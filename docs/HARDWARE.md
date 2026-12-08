@@ -224,13 +224,13 @@ acts on its own edge with no delay. The gesture contract treats the pad as an in
 a Mini without coordinates, a crossing that reports only two opposite volume edges is ambiguous (a
 single step or a whole-pad swipe). The framework recognizes a two-contact swipe only with
 distinguishable evidence: a `center` contact released and followed by the opposite-direction edge
-inside the centre gate window (the usable one-key-at-a-time form); the documented
-`opposite -> center -> direction` chain; or a full-panel `volume_down` then `volume_up` close in time
-(or reverse) with no `center` between them. A bare volume edge with no qualifying second contact is
-a volume action; a leading volume edge that later resolves as a full-panel crossing is reverted to
-its pre-step level. This is a **software recognition gap, not a firmware defect to paper over with
-heuristics**. No hardware-claim is made here beyond the observed/reporting contract: device
-confirmation is still required for physical feel and on-device recognition behavior.
+inside the centre gate window (the usable one-key-at-a-time form), or the documented
+`opposite -> center -> direction` chain. A bare opposite-volume pair is not distinguishable
+evidence: whatever its order, overlap or press gap, it stays two deliberate volume steps, and a
+bare volume edge with no qualifying second contact is a volume action. This is a **software
+recognition gap, not a firmware defect to paper over with heuristics**. No hardware-claim is made
+here beyond the observed/reporting contract: device confirmation is still required for physical feel
+and on-device recognition behavior.
 
 Touch capture modes are explicit. Mini **partial gestures** (`TOUCH_PARTIAL_GESTURES`) retains
 framework volume and microphone handling; a winning swipe suppresses buffered app-owned
@@ -407,8 +407,8 @@ transport read on resync) becomes the framework master through the canonical mas
 persists it and applies the local gain, so moving the phone's slider moves the speaker. A change made
 on the speaker (dial, keys, Web UI, an app) is written back to the source's register so the source's
 own level display can follow it; the write is a display mirror, applied asynchronously and never on
-the key or render path, coalesced over about 100 ms so the leading step of a full-panel swipe and its
-revert produce one write. The native sink's only gain stage is the framework mixer's canonical 60 dB
+the key or render path, coalesced over about 100 ms so the intermediate levels of one gesture produce
+one write. The native sink's only gain stage is the framework mixer's canonical 60 dB
 logarithmic master taper, with no per-stream trim and no compensation for the source's share.
 BlueZ accepts the mirror write without refusal; whether a peer applies or displays it is the peer's
 decision. A peer that reports the written value back without attenuating the A2DP stream is not
@@ -587,8 +587,10 @@ liveness contract:
   inherited descriptor (fd 3) and writes a keepalive every 2 s **for at most 5 minutes**, so planned
   restarts and upgrades do not reset the board while a speaker whose framework never comes back
   still resets instead of running unmanaged. The next `capsulad` reclaims it through
-  `run/watchdog.handback`; `S99capsulad.sh start` and the deploy tool do the same, and `disable`
-  releases it before the vendor chain takes over. The feeder is a shell on purpose: a process
+  `run/watchdog.handback`; `S99capsulad.sh start` keeps the feeder running until that happens, and
+  `disable` releases it before the vendor chain takes over. Releasing the feeder before the daemon
+  starts would leave only the remaining hardware timeout to cover a cold start, which can reset the
+  board during a deployment restart. The feeder is a shell on purpose: a process
   running a copy of the daemon would keep the old binary's inode alive on `/data` after the daemon
   exits, which leaves no room to stage a 40 MiB replacement on the 78.5 MiB partition. Its pid file
   (`run/watchdog.feeder`) records `<pid> shell`; a feeder left by an older release is a daemon copy
@@ -599,9 +601,11 @@ liveness contract:
   timeout. That is the intended fail-safe: the supervisor owns the timer and its death returns the
   device to a known state.
 - Proof limits: the driver facts (21 s, ignored magic close, `ENOTTY` disable, no
-  `/sys/class/watchdog`) are probe results on the rev 4, and the health-gated reset itself has not
-  been observed on hardware. Host tests pin the supervisor's decisions, the feeder lifetime, the
-  handback path and the stale-pid cleanup, not a real reset.
+  `/sys/class/watchdog`) are probe results on the rev 4. A deployment restart was observed to
+  reset the board with `dw_wdt: keepalive missed, machine will reset` after the hook released the
+  feeder before the new daemon was ready; the corrected ordering has not yet been exercised on the
+  unit, and a stall-triggered health reset is still unobserved. Host tests pin the supervisor's
+  decisions, the feeder lifetime, the handback path and the stale-pid cleanup, not a real reset.
 
 Killing a vendor watchdog holder by hand without giving the timer a new owner resets the board after
 the 21 s timeout (`dw_wdt: keepalive missed, machine will reset`); handover is always the daemon's
@@ -824,7 +828,7 @@ and audio remain device gates.
 ## Unverified hardware facts
 
 Channel maps and key codes are measured, but emitted ring gamma (2.2) has no photometer result, the
-full-panel and circle gesture matrix has not been exercised with physical presses, and no Amlogic
+key-edge gesture and circle matrix has not been exercised with physical presses, and no Amlogic
 A113X unit has been probed. Those subsystems report `PARTIAL`/`UNVERIFIED` rather than inventing a
 result. The current gate list, with the evidence needed to close each one, is in
 [VERIFICATION.md](VERIFICATION.md#open-gates).

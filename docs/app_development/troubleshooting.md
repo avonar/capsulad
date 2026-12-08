@@ -36,6 +36,40 @@ a field.
 The same validation runs at packaging, install and launch. Fix the source tree; do not patch the
 installed copy. See [manifest.md](manifest.md#validation-summary).
 
+## Provenance not provided, unverified or failed
+
+**Symptom** — app details or `app provenance <id>` reports **Not provided**, **Unverified** or
+**Verification failed**, but the app installs and runs.
+
+- **Not provided** means no matching evidence was found, including an older first-party release
+  or core that predates attestation. It is not an error and does not imply tampering.
+- **Unverified** means the check could not complete: the built-in verifier is unreachable or
+  timed out, the response was invalid, or a first-party archive could not be read. An unreachable
+  verifier is not a negative verdict.
+- **Verification failed** means the package's evidence did not hold: an attestation did not match
+  the digest, repository, workflow or trusted root; `subject` is not the native entrypoint; or the
+  declared bundle is missing, unreadable or not Sigstore-shaped. For a third-party package,
+  confirm the manifest's `repository`, `workflow`, `subject` and `bundle` belong to the same build;
+  the bundle must cover the exact executable bytes you shipped.
+- A modified or repacked first-party archive no longer matches its canonical digest and loses
+  verification. Re-download the unmodified release asset.
+- Provenance does not block launch. A native package with no actually readable attached bundle
+  and no successful externally verified official evidence requires confirmation before installation. App-detail
+  snapshots are cache-only; use **Verify build provenance** or `app provenance <id>` to refresh.
+  An unreachable verifier is not a negative verdict. Audit independently with `gh attestation verify`
+  as shown in [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md#independent-audit).
+
+## Native install requires confirmation
+
+The Web UI or CLI displays a warning for a native package without an actually readable attached
+bundle and without successfully verified official evidence. Decline to leave the existing installation unchanged.
+To proceed, confirm explicitly; non-interactive CLI callers must opt in with
+`app install PATH -allow-unattested`. The acknowledgement applies only to the challenged
+canonical digest: if the package changes, review the new challenge instead of reusing the old one.
+API clients receive `FAILED_PRECONDITION` with `NATIVE_PROVENANCE_CONFIRMATION_REQUIRED`, or Web
+HTTP 409 with code `native_provenance_confirmation_required`; see the
+[wire contract](../ONLINE_PROVENANCE.md#wire-contract).
+
 ## App ID mismatch
 
 **Symptom** — a package appears under one name but is listed under another, or the app cannot be
@@ -325,7 +359,7 @@ device's sandbox or hardware backends.
 | `last message repeated N times` in the log | N identical consecutive records were collapsed into this count; nothing else was hidden. |
 | `capsulad-cli -data-dir $D settings app <id>` | Current app settings and revision (masked values redacted). |
 | `capsulad-cli -data-dir $D settings show` | Device settings, including default apps and microphone state. |
-| `capsulad-cli -data-dir $D app provenance <id>` | Computed native-binary provenance status and detail. |
+| `capsulad-cli -data-dir $D app provenance <id>` | Computed provenance status, detail, subject digest and, when verified, repository, workflow and commit; see [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md). |
 | `$D/capsulad.log` | Daemon `ERROR` records, each preceded by up to 20 records logged just before it — an app error's context holds that app's and the framework's records — bounded at 4 KiB per error and about 4 KiB of context per minute (`context omitted: budget exhausted` marks a withheld dump); absent with `-log-errors-to-disk=false`. Everything else, including most app output, is only in `capsulad-cli logs`, which reads the running daemon's memory and starts empty after a restart. |
 | `$D/app-settings/<app-id>/settings.json` | Stored settings and revision. |
 | `$D/apps/<app-id>` | Installed package tree. |

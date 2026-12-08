@@ -81,7 +81,7 @@ func TestInstallUsesOfflinePathOnlyWhenNoDaemonListens(t *testing.T) {
 	socket := shortSocketPath(t)
 	archive := writeCLITestPackage(t, "test.cli.offline")
 
-	if err := installAppPackage(archive, dataDir, socket, ""); err != nil {
+	if err := installAppPackage(archive, dataDir, socket, "", installOptions{allowUnattested: true}); err != nil {
 		t.Fatalf("offline install: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "apps", "test.cli.offline", "manifest.toml")); err != nil {

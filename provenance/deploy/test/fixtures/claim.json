@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "service": "capsulad-provenance",
+  "repository": "example/capsulad",
+  "repository_id": "123456",
+  "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "commit_ref": "refs/heads/master",
+  "commit_time_unix": 1700000000,
+  "workflow": ".github/workflows/provenance-deploy.yml",
+  "workflow_run_id": "4242",
+  "workflow_run_attempt": "1",
+  "workflow_run_url": "https://github.com/example/capsulad/actions/runs/4242",
+  "canonical_url": "https://capsulad-provenance.vercel.app",
+  "project": "capsulad-provenance",
+  "release_tag": "provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1",
+  "source_url": "https://github.com/example/capsulad/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/provenance",
+  "code_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "evidence": {
+    "release_url": "https://github.com/example/capsulad/releases/tag/provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1",
+    "archive_name": "deployment.tar",
+    "archive_url": "https://github.com/example/capsulad/releases/download/provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1/deployment.tar",
+    "checksums_name": "SHA256SUMS",
+    "checksums_url": "https://github.com/example/capsulad/releases/download/provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1/SHA256SUMS",
+    "receipt_name": "receipt.json",
+    "receipt_url": "https://github.com/example/capsulad/releases/download/provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1/receipt.json",
+    "claim_name": "deployment-claim.json",
+    "claim_url": "https://github.com/example/capsulad/releases/download/provenance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-run4242-a1/deployment-claim.json",
+    "attestations_url": "https://github.com/example/capsulad/attestations"
+  },
+  "toolchain": {
+    "node": "22.23.5",
+    "vercel_cli": "68.6.0",
+    "target": "nodejs22.x"
+  }
+}
