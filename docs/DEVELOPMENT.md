@@ -133,7 +133,7 @@ is outside the Go module and is tested separately with `cd provenance && npm ci 
 
 CI is split the same way:
 
-- `.github/workflows/ci.yml` runs on pull requests, `main` and as the release gate.
+- `.github/workflows/ci.yml` runs on pull requests, pushes to `master`, and as the release gate.
 - `.github/workflows/release-core.yml` runs on `v*` tags and publishes `release.json`
   plus the four platform bundles as the repository's latest stable release.
 - `.github/workflows/release-apps.yml` runs on `apps-*` tags and updates the rolling
