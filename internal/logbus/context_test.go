@@ -330,7 +330,7 @@ func TestRotationDoesNotSplitAnErrorFromItsContext(t *testing.T) {
 	}
 }
 
-func TestSyncFileFsyncsAfterQueuedRecords(t *testing.T) {
+func TestCriticalfWritesContextAndSyncs(t *testing.T) {
 	b, _, path := contextBus(t, Options{})
 	synced := make(chan string, 1)
 	b.file.afterSync = func() {
@@ -338,16 +338,72 @@ func TestSyncFileFsyncsAfterQueuedRecords(t *testing.T) {
 		synced <- string(data)
 	}
 	b.Infof("watchdog", "", "MARK 0001")
-	b.Errorf("watchdog", "", "MARK 0002 stopping keepalive")
-	b.SyncFile() // never blocks
+	b.Criticalf("watchdog", "", "MARK 0002 stopping keepalive")
 	select {
 	case data := <-synced:
 		if got := fmt.Sprint(markers(data)); got != fmt.Sprint([]int{1, 2}) {
-			t.Fatalf("fsync ran before the error was written: %q", data)
+			t.Fatalf("fsync ran before the critical record was written: %q", data)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("SyncFile did not fsync")
+		t.Fatal("Criticalf did not fsync")
 	}
 	closeBus(t, b)
-	b.SyncFile() // after Close: a no-op
+	// After Close the critical path is memory-only: it must not block or
+	// touch a closed file.
+	b.Criticalf("watchdog", "", "MARK 0003 after close")
+	if snap := b.Snapshot(""); len(snap) == 0 || !strings.Contains(snap[len(snap)-1].Message, "MARK 0003") {
+		t.Fatalf("post-Close critical record missing from the ring: %v", snap)
+	}
+}
+
+// A full ordinary queue must not drop or delay the watchdog's last record.
+// The writer is held inside the first ordinary record while the queue fills;
+// the critical record lands on its own bounded path, and once released the
+// writer must write every record accepted before it, then the critical record,
+// then fsync.
+func TestCriticalfBarrierOnFullOrdinaryQueue(t *testing.T) {
+	b, _, path := contextBus(t, Options{fileQueue: 4, ErrorContext: -1})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	b.file.beforeWrite = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	synced := make(chan string, 1)
+	b.file.afterSync = func() {
+		data, _ := os.ReadFile(path)
+		synced <- string(data)
+	}
+
+	b.Errorf("test", "", "MARK 0000 first")
+	<-entered
+	for i := 1; i <= cap(b.file.queue); i++ {
+		b.Errorf("test", "", "MARK %04d waiting", i)
+	}
+	if got, want := len(b.file.queue), cap(b.file.queue); got != want {
+		t.Fatalf("ordinary queue holds %d records, want it full with %d", got, want)
+	}
+	b.Criticalf("watchdog", "", "MARK 0005 stopping keepalive")
+	if got := len(b.file.critical); got != 1 {
+		t.Fatalf("critical queue holds %d records, want the watchdog record", got)
+	}
+	if got := b.file.dropped.Load(); got != 0 {
+		t.Fatalf("critical handoff counted %d ordinary drops", got)
+	}
+
+	// Release only after the critical record is queued: the writer's priority
+	// check must find it before draining the full ordinary queue.
+	close(release)
+	select {
+	case data := <-synced:
+		if got := fmt.Sprint(markers(data)); got != fmt.Sprint([]int{0, 1, 2, 3, 4, 5}) {
+			t.Fatalf("file at fsync = %s, want the accepted prefix then the critical record", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the critical record was never fsynced")
+	}
+	closeBus(t, b)
 }

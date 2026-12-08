@@ -128,6 +128,11 @@ const (
 	// of blocking the loggers on a slow or stuck flash write.
 	defaultFileQueue = 256
 
+	// criticalFileQueue bounds the separate path used by Criticalf. One slot
+	// is enough: the watchdog latches at most once, and the dedicated channel
+	// keeps that record out of the ordinary queue's drops.
+	criticalFileQueue = 1
+
 	// closeDrainTimeout bounds how long Close waits for queued records to
 	// reach the file. An orderly close normally drains in microseconds; a
 	// blocked disk must not hang daemon shutdown forever.
@@ -169,9 +174,9 @@ const (
 )
 
 // Bus is the daemon's log ring, subscriber fan-out and optional file mirror.
-// mu protects the ring, subscribers and repeat state only; file I/O happens on
-// a separate writer goroutine fed by a bounded queue in record order, so a
-// slow flash write never stalls a logger.
+// mu protects the ring, subscribers, repeat/context state and file-queue
+// admission only; file I/O happens on a separate writer goroutine fed by a
+// bounded queue in record order, so a slow flash write never stalls a logger.
 type Bus struct {
 	mu sync.Mutex
 	// ring is filled by append up to max entries and then used as a circular
@@ -216,20 +221,26 @@ type repeatState struct {
 }
 
 // fileWriter owns the log file. Records reach it through queue in the order
-// they entered the ring; one goroutine writes them, so rotation and its
-// one-shot failure notice run outside Bus.mu.
+// they entered the ring, plus the separate critical path, and one goroutine
+// writes them, so rotation and its one-shot failure notice run outside
+// Bus.mu.
 type fileWriter struct {
-	bus     *Bus
-	out     *logFile
-	queue   chan fileRecord
-	dropped atomic.Uint64
-	// syncWanted asks the writer to fsync after the records already queued;
-	// set by SyncFile when the queue had no room for a sync marker.
-	syncWanted atomic.Bool
+	bus      *Bus
+	out      *logFile
+	queue    chan fileRecord
+	critical chan fileRecord
+	dropped  atomic.Uint64
+	// nextSeq numbers records accepted under Bus.mu, so the writer can tell
+	// which ordinary records were accepted before a critical record even
+	// though the two arrive on different channels.
+	nextSeq uint64
 	// buf holds one group of formatted records so an error and its context
 	// reach the file in one write and a rotation cannot split them.
 	buf  []byte
 	done chan struct{}
+	// pending holds one ordinary record accepted after the critical record
+	// being written; writer goroutine only.
+	pending *fileRecord
 	// beforeWrite is a test seam called before each record is written;
 	// afterSync is called after each fsync.
 	beforeWrite func()
@@ -237,12 +248,12 @@ type fileWriter struct {
 }
 
 // fileRecord is one queued file write. more marks a record whose group
-// continues with the next record (context before its error); sync is a
-// marker asking for an fsync once everything before it is written.
+// continues with the next record (context before its error); seq orders it
+// against a critical record that may arrive on the other queue.
 type fileRecord struct {
 	e    Entry
 	more bool
-	sync bool
+	seq  uint64
 }
 
 // New creates a bus with the default rotation layout. It is shorthand for
@@ -294,7 +305,13 @@ func Open(opts Options) (*Bus, error) {
 	if queue <= 0 {
 		queue = defaultFileQueue
 	}
-	b.file = &fileWriter{bus: b, out: f, queue: make(chan fileRecord, queue), done: make(chan struct{})}
+	b.file = &fileWriter{
+		bus:      b,
+		out:      f,
+		queue:    make(chan fileRecord, queue),
+		critical: make(chan fileRecord, criticalFileQueue),
+		done:     make(chan struct{}),
+	}
 	go b.file.run()
 	return b, nil
 }
@@ -636,6 +653,7 @@ func (b *Bus) Close() error {
 	}
 	// No sender remains: every send happens under mu while !closed.
 	close(file.queue)
+	close(file.critical)
 	select {
 	case <-file.done:
 	case <-time.After(closeDrainTimeout):
@@ -671,7 +689,7 @@ func (b *Bus) Log(component, appID string, level Level, format string, args ...a
 func (b *Bus) emitLocked(e Entry, level Level, withContext bool) {
 	if b.file != nil && !b.closed && level >= b.outMin {
 		if withContext && b.ctxN > 0 && b.sinceFile > 0 {
-			b.queueContextLocked(e)
+			b.queueContextLocked(e, 1)
 		}
 		b.appendLocked(e)
 		b.sinceFile = 0
@@ -684,16 +702,18 @@ func (b *Bus) emitLocked(e Entry, level Level, withContext bool) {
 
 // queueContextLocked queues, oldest first, the newest ring records that were
 // appended since the last file record (never one already written), at most
-// ctxN of them, within ContextMaxBytesPerError and the context budget. The
-// queue keeps one slot for the error itself: context gives way to the error.
-// When the budget withholds all of it, one note says so per exhaustion
-// episode. This runs only on the mirrored (error) path.
-func (b *Bus) queueContextLocked(trigger Entry) {
+// ctxN of them, within ContextMaxBytesPerError and the context budget. reserve
+// is how many ordinary queue slots must stay free for the records that follow
+// the context: one for the error on the ordinary path, zero for a critical
+// record whose own bounded path already guarantees its slot. When the budget
+// withholds all of it, one note says so per exhaustion episode. This runs only
+// on the mirrored (error) path.
+func (b *Bus) queueContextLocked(trigger Entry, reserve int) {
 	// k bounds the walk to records newer than the last file record.
 	k := min(b.sinceFile, len(b.ring))
-	room := cap(b.file.queue) - len(b.file.queue) - 1 // the error's slot
+	room := cap(b.file.queue) - len(b.file.queue) - reserve
 	if room <= 0 {
-		// The writer is behind: the error alone gets the remaining slot.
+		// The writer is behind: the trigger alone gets the remaining slot.
 		return
 	}
 	now := b.clock.NowNS()
@@ -918,7 +938,11 @@ func (b *Bus) publishLocked(e Entry) {
 	}
 }
 
+// enqueue queues an ordinary record without blocking. nextSeq is maintained
+// under Bus.mu.
 func (w *fileWriter) enqueue(r fileRecord) {
+	w.nextSeq++
+	r.seq = w.nextSeq
 	select {
 	case w.queue <- r:
 	default:
@@ -926,85 +950,200 @@ func (w *fileWriter) enqueue(r fileRecord) {
 	}
 }
 
-// SyncFile asks the file writer to fsync the log file once every record
-// logged before this call has been written. It never blocks the caller and is
-// meant for the one moment a reset is known to be coming (the watchdog has
-// stopped feeding); routine records are never synced.
-func (b *Bus) SyncFile() {
+// enqueueCritical queues a record that must reach the file before the next
+// fsync. Its own bounded channel keeps a full ordinary queue from displacing
+// it; the writer drains the ordinary records accepted before it (lower seq)
+// and only then writes and syncs it. nextSeq is maintained under Bus.mu.
+func (w *fileWriter) enqueueCritical(r fileRecord) {
+	w.nextSeq++
+	r.seq = w.nextSeq
+	select {
+	case w.critical <- r:
+	default:
+		w.dropped.Add(1)
+	}
+}
+
+// Criticalf records an error that must reach the file before the machine is
+// reset. It is the watchdog's last record: it goes on a separate bounded path
+// so a full ordinary queue neither drops nor delays it, and the writer fsyncs
+// after it and every record accepted before it. The call never blocks; with no
+// file (or after Close) it is an ordinary in-memory record. Its preceding
+// context uses the ordinary queue only while that queue has room, so context
+// can never displace the critical record or an already accepted record.
+func (b *Bus) Criticalf(component, appID, format string, args ...any) {
+	now := time.Now()
+	e := Entry{
+		TimeNS:    b.clock.NowNS(),
+		Component: component,
+		AppID:     appID,
+		Severity:  Error.String(),
+		Message:   fmt.Sprintf(format, args...),
+		wall:      now,
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.file == nil || b.closed {
-		return
+	if b.file != nil && !b.closed {
+		if b.ctxN > 0 && b.sinceFile > 0 {
+			b.queueContextLocked(e, 0)
+		}
+		b.appendLocked(e)
+		b.sinceFile = 0
+		b.file.enqueueCritical(fileRecord{e: e})
+	} else {
+		b.appendLocked(e)
 	}
-	select {
-	case b.file.queue <- fileRecord{sync: true}:
-	default:
-		// The writer is busy with a full queue; it checks the flag after its
-		// next write, which comes after the records already queued.
-		b.file.syncWanted.Store(true)
-	}
+	b.publishLocked(e)
 }
 
 // run writes queued records in order. A context group (records with more
 // set, then the record that ends it) is formatted into one buffer and written
 // at once, so a rotation cannot separate an error from its context. It also
 // reports, in the file, records dropped because the queue was full, and
-// surfaces a rotation failure once in the file and the ring.
+// surfaces a rotation failure once in the file and the ring. A critical record
+// is written after the ordinary records accepted before it and then fsynced.
 func (w *fileWriter) run() {
 	defer close(w.done)
-	for r := range w.queue {
-		if r.sync {
-			w.flush()
-			w.sync()
+	queue, critical := w.queue, w.critical
+	for queue != nil || critical != nil || w.pending != nil {
+		if w.pending != nil {
+			r := *w.pending
+			w.pending = nil
+			w.write(r)
 			continue
 		}
-		if w.beforeWrite != nil {
-			w.beforeWrite()
-		}
-		w.buf = appendEntry(w.buf, r.e.wall, r.e)
-		if r.more {
-			continue
-		}
-		w.flush()
-		if n := w.dropped.Swap(0); n > 0 {
-			now := time.Now()
-			w.buf = appendEntry(w.buf, now, Entry{
-				TimeNS:    w.bus.clock.NowNS(),
-				Component: "logbus",
-				Severity:  Warn.String(),
-				Message:   fmt.Sprintf("%d log records were not written to this file because the writer fell behind", n),
-			})
-			w.flush()
-		}
-		if err := w.out.takeRotateError(); err != nil {
-			// Rotation failures are surfaced once in the ring so the Log RPC and
-			// the file both show why archives stopped; appending continues. The
-			// warning describes the file itself, so it is written there whatever
-			// FileMinLevel is: it is rare and explains an oversized file.
-			now := time.Now()
-			warn := Entry{
-				TimeNS:    w.bus.clock.NowNS(),
-				Component: "logbus",
-				Severity:  Warn.String(),
-				Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, w.out.path),
-				wall:      now,
+		// Give a critical record priority: the ordinary queue can be full,
+		// and the watchdog must not wait for a storm to drain.
+		if critical != nil {
+			select {
+			case r, ok := <-critical:
+				if !ok {
+					critical = nil
+					continue
+				}
+				if !w.drainAccepted(queue, r.seq) {
+					queue = nil
+				}
+				w.writeCritical(r)
+				continue
+			default:
 			}
-			w.buf = appendEntry(w.buf, now, warn)
-			w.flush()
-			w.bus.mu.Lock()
-			w.bus.appendLocked(warn)
-			// The warning is already in the file: it is not error context.
-			w.bus.sinceFile = 0
-			w.bus.publishLocked(warn)
-			w.bus.mu.Unlock()
 		}
-		if w.syncWanted.Swap(false) {
-			w.sync()
+		if queue == nil && critical == nil {
+			break
+		}
+		select {
+		case r, ok := <-critical:
+			if !ok {
+				critical = nil
+				continue
+			}
+			if !w.drainAccepted(queue, r.seq) {
+				queue = nil
+			}
+			w.writeCritical(r)
+		case r, ok := <-queue:
+			if !ok {
+				queue = nil
+				continue
+			}
+			w.write(r)
 		}
 	}
 	// A group cut short by Close (cannot happen: groups are queued under the
 	// bus lock with their error) would still be written.
 	w.flush()
+}
+
+// drainAccepted writes, in order, the ordinary records accepted before a
+// critical record. It stops at the first record accepted after it, holding it
+// pending so the critical record still fences the two streams. It reports
+// whether the ordinary queue is still open.
+func (w *fileWriter) drainAccepted(queue chan fileRecord, seq uint64) bool {
+	if queue == nil {
+		return true
+	}
+	for {
+		select {
+		case r, ok := <-queue:
+			if !ok {
+				return false
+			}
+			if r.seq > seq {
+				w.pending = &r
+				return true
+			}
+			w.write(r)
+		default:
+			return true
+		}
+	}
+}
+
+// write appends one ordinary record. A context group stays buffered until its
+// final record, then is written in one go; after a completed group the writer
+// reports drop and rotation conditions.
+func (w *fileWriter) write(r fileRecord) {
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
+	w.buf = appendEntry(w.buf, r.e.wall, r.e)
+	if r.more {
+		return
+	}
+	w.flush()
+	w.reportIssues()
+}
+
+// writeCritical writes the watchdog record after the ordinary records already
+// accepted before it and then fsyncs it. This runs even when the ordinary
+// queue is full because the record arrived on its own channel.
+func (w *fileWriter) writeCritical(r fileRecord) {
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
+	w.buf = appendEntry(w.buf, r.e.wall, r.e)
+	w.flush()
+	w.reportIssues()
+	w.sync()
+}
+
+// reportIssues reports, in the file, records dropped since the last completed
+// group and a pending rotation failure; the latter is also surfaced once in
+// the ring so the Log RPC shows why archives stopped.
+func (w *fileWriter) reportIssues() {
+	if n := w.dropped.Swap(0); n > 0 {
+		now := time.Now()
+		w.buf = appendEntry(w.buf, now, Entry{
+			TimeNS:    w.bus.clock.NowNS(),
+			Component: "logbus",
+			Severity:  Warn.String(),
+			Message:   fmt.Sprintf("%d log records were not written to this file because the writer fell behind", n),
+		})
+		w.flush()
+	}
+	if err := w.out.takeRotateError(); err != nil {
+		// Rotation failures are surfaced once in the ring so the Log RPC and
+		// the file both show why archives stopped; appending continues. The
+		// warning describes the file itself, so it is written there whatever
+		// FileMinLevel is: it is rare and explains an oversized file.
+		now := time.Now()
+		warn := Entry{
+			TimeNS:    w.bus.clock.NowNS(),
+			Component: "logbus",
+			Severity:  Warn.String(),
+			Message:   fmt.Sprintf("log rotation failed: %v; appending to %s without rotating", err, w.out.path),
+			wall:      now,
+		}
+		w.buf = appendEntry(w.buf, now, warn)
+		w.flush()
+		w.bus.mu.Lock()
+		w.bus.appendLocked(warn)
+		// The warning is already in the file: it is not error context.
+		w.bus.sinceFile = 0
+		w.bus.publishLocked(warn)
+		w.bus.mu.Unlock()
+	}
 }
 
 func (w *fileWriter) flush() {

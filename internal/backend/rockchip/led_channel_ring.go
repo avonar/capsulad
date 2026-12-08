@@ -22,10 +22,12 @@ import (
 // written only when its value differs from the one it last accepted. That
 // turns an animated frame from 36 open/write/close triples into a handful of
 // pwrites. The cache is dropped on any write error (and the failing channel
-// reopened on the next write), on Close, and at least every
-// channelRingResync, so a value changed behind the daemon's back — another
-// writer, a trigger or a driver reset — is overwritten within that bound
-// instead of persisting until the frame changes that channel.
+// reopened on the next write), on Close, and, once channelRingResync has
+// elapsed, on the next backend write. That last refresh happens only when a
+// write is submitted: an animated stream reasserts every channel once a second
+// has gone by, but an unchanged or static frame that produces no write is not
+// periodically repaired, so a value changed behind the daemon's back — another
+// writer, a trigger or a driver reset — persists until the next backend write.
 type channelRing struct {
 	mu    sync.Mutex
 	paths [36]string
@@ -50,7 +52,8 @@ func openChannelFile(path string) (channelFile, error) {
 	return os.OpenFile(path, os.O_WRONLY, 0)
 }
 
-// channelRingResync bounds how long a cached channel value is trusted.
+// channelRingResync is how long a cached channel value stays trusted between
+// backend writes; expiry is checked only on a subsequent write.
 const channelRingResync = time.Second
 
 func openChannelRing(cfg Config) (*channelRing, error) {

@@ -872,11 +872,14 @@ framework records and that app's own records only; a framework error carries eve
 including app output, since an app's activity is often the cause. An error and its context are
 one write, so rotation never separates them, and context gives way to the error when the writer
 queue is short of room. `-log-error-context=0` writes error lines only. When the hardware
-watchdog stops being fed, the daemon asks the writer to `fsync` the file once (asynchronously)
-so the last error and its context survive the reset. `-log-errors-to-disk=false` opens no log
-file or archive at all. File writes happen on one writer goroutine, in record order, outside the
-lock every logger takes; at most 256 records wait for it, and if the flash stalls beyond that the
-writer appends a `logbus` WARN line with the number of records it could not write. An orderly
+watchdog stops being fed, the reason is recorded on a separate bounded critical path: the writer
+writes it after the records accepted before it, then `fsync`s the file once, so the watchdog record
+survives the reset even if the ordinary queue is full; its context is included when the ordinary
+queue has room, and the supervisor never waits for the disk. `-log-errors-to-disk=false` opens no
+log file or archive at all. File writes happen on one writer goroutine, in record order, outside the
+lock every logger takes; at most 256 ordinary records wait for it (plus one critical record on its
+own slot), and if the flash stalls beyond that the writer appends a `logbus` WARN line with the
+number of records it could not write. An orderly
 shutdown drains the queue (bounded at 5 s). Each app run's `stdout` and `stderr` together are
 limited to a burst of 200 lines and 20 lines/s, with one `supervisor` WARN summary of the
 suppressed lines at most every 10 s, so a print loop cannot cycle the ring in seconds; identical

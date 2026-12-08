@@ -201,12 +201,14 @@ Observed on the rev 4 hardware; these are integrated device outcomes, not host o
 - A sampled idle state reported 72 % CPU idle, daemon RSS 77 MiB, assistant 8.9 MiB and 17.8 MiB
   free on `/data`. The daemon log is capped at 500 KiB with older logs rotating to
   `/tmp/capsulad-logs` up to 2 MiB; wakeword recording and training refuse below 2 MiB free.
-  Since then the daemon writes only `ERROR` records to that file by default
-  (`-log-errors-to-disk`; `false` writes no file), each with up to 20 preceding records under a
-  4 KiB-per-error and 4 KiB-per-minute context budget (`-log-error-context`), and keeps the full
-  log in memory; that change is verified by host unit tests and one simulator run only, not yet
-  observed on the device. The watchdog's one-shot `fsync` before a reset is host-tested for
-  ordering only; whether it reaches NAND before the timer fires is unmeasured.
+  The daemon mirrors `ERROR` records by default (`-log-errors-to-disk`; `false` disables the
+  file), with up to 20 preceding records under a 4 KiB-per-error and 4 KiB-per-minute context
+  budget (`-log-error-context`). On the Mini and Fat Capsula running `6df438a`, the production
+  logs stayed byte-identical across managed restarts while `capsulad-cli logs` showed routine
+  records; the selected built-in clock on Mini and ring on Fat returned to `APP_READY`. On each
+  unit an isolated simulator using the same installed binary logged a deliberate Web UI listen
+  failure, with seven preceding records in the temporary disk log. This is file-content
+  evidence, not proof of persistence through a watchdog reset or power cut.
 
 ## Verified only on the simulator or host
 
@@ -222,6 +224,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   evicting framework records or blocking the app's pipe; identical consecutive records collapse
   into exact `last message repeated N times` counts, flushed on Close; a slow `WatchLogs` reader
   is told how many records it lost.
+  The watchdog latch has a bounded, ordered path that keeps its critical record when the
+  ordinary file queue is full and requests a sync after writing it. A host test fills the
+  ordinary queue and checks the order; whether the record reaches NAND before a real reset
+  remains unmeasured.
 - Clean shutdown of the built-in clock and ring (host daemon test and one simulator SIGTERM run):
   their loopback streams ending because the daemon context was cancelled no longer count as stream
   failures, so both runs end with EXITED "stopped" terminal events, no recovery is scheduled and
@@ -422,10 +428,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   against a unit running this build has not been checked.
 - The Fat channel ring (host, fake sysfs tree, `-race`) keeps its 36 descriptors open, writes
   only channels whose value changed with `pwrite` at offset 0, leaves a value changed behind its
-  back until its 1 s resync rewrites every channel, and after an injected write error, `Close` or
-  a removed channel rewrites every channel (reopening the failed descriptor). Visibility is still
-  reported for the whole frame. The vendor kernel's handling of repeated `pwrite` on these
-  attributes and the resulting syscall rate are not observed on a unit.
+  back until another backend frame write at or after cache expiry. That write replays the
+  whole frame. Expiry is not a timer: a static frame does not independently trigger a repair.
+  An injected write error, `Close` or a removed channel also forces a rewrite (reopening the
+  failed descriptor). Visibility is still reported for the whole frame. The Fat Capsula
+  operator reported normal ring behavior with `6df438a`; syscall rate and out-of-band repair
+  were not measured on the unit.
 
 ## Environmental limits and unavailable paths
 
@@ -464,9 +472,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   restored a browser volume change from 60% to 61% after restarting the daemon. A settings-store
   test held the disk writer during a volume burst, then checked that the final revision was
   written and that an unrelated settings save retained the latest volume.
-- Settings files are replaced with a synced temporary file and a rename, and the containing
-  directory is synced after the rename (host: the settings suite passes with the directory sync;
-  durability across a power cut on the unit's file system is not tested).
+- Settings files are replaced with a synced temporary file and a rename, then the containing
+  directory is synced. A directory-sync failure after the rename does not roll back the file:
+  the live settings revision follows what was installed on disk, but power-cut durability is
+  uncertain. Host tests inject that failure; durability across a power cut on the unit is not
+  tested.
 - A host sink test observed no device open without PCM, the complete submitted tail at idle,
   and a fresh sink for the next stream. A real child pipe test checked that EOF drains submitted
   bytes. Simulator output tests checked blank restoration, static content updates and brightness.

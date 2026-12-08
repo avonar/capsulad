@@ -1,38 +1,45 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/binary"
 	"io"
 	"os"
 	"testing"
 
 	"capsulad/internal/wakeword"
+	"capsulad/internal/wakeword/oww"
 )
 
-// The probe must score exactly what the package's own fixture says the
-// frontend produces for pcm16.bin: 25 hops, warm-up zeros, then one full
-// context of the 16 checked-in embeddings scored by the bundled word.
-func TestProbeMatchesStoredEmbeddings(t *testing.T) {
+// Score the fixture with the local frontend and standalone classifier, without
+// the probe or runner. ARM64 and AMD64 have separate embedding goldens because
+// their floating-point kernels can round differently.
+func TestProbeMatchesFrontendScore(t *testing.T) {
 	raw, err := os.ReadFile("../../internal/wakeword/oww/testdata/pcm16.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc struct {
-		Embeddings [][]float32 `json:"embeddings"`
+	pcm := make([]int16, len(raw)/2)
+	for i := range pcm {
+		pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2:]))
 	}
-	fixture, err := os.ReadFile("../../internal/wakeword/testdata/embeddings.json")
+	assets, err := oww.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(fixture, &doc); err != nil {
+	frontend, err := oww.NewFrontend(assets)
+	if err != nil {
 		t.Fatal(err)
+	}
+	embeddings := frontend.Feed(pcm)
+	if len(embeddings) != wakeword.ContextFrames {
+		t.Fatalf("fixture produced %d embeddings, want %d", len(embeddings), wakeword.ContextFrames)
 	}
 	clfs, err := loadClassifiers("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var window []float32
-	for _, emb := range doc.Embeddings {
+	window := make([]float32, 0, wakeword.ContextFrames*oww.EmbeddingDim)
+	for _, emb := range embeddings {
 		window = append(window, emb...)
 	}
 	want := clfs[0].Score(window)
@@ -41,7 +48,7 @@ func TestProbeMatchesStoredEmbeddings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var scores []float64
+	scores := make([]float64, 0, 25)
 	for off := 0; off < len(raw); off += hopBytes {
 		end := min(off+hopBytes, len(raw))
 		if err := p.feed(raw[off:end]); err != nil {
@@ -49,8 +56,8 @@ func TestProbeMatchesStoredEmbeddings(t *testing.T) {
 		}
 		scores = append(scores, p.engine.last[0])
 	}
-	if p.hops != 25 || len(doc.Embeddings) != wakeword.ContextFrames {
-		t.Fatalf("hops = %d, embeddings = %d", p.hops, len(doc.Embeddings))
+	if p.hops != 25 || len(scores) != 25 {
+		t.Fatalf("probe scored %d hops across %d chunks, want 25 each", p.hops, len(scores))
 	}
 	for i, s := range scores[:24] {
 		if s != 0 {
@@ -58,6 +65,6 @@ func TestProbeMatchesStoredEmbeddings(t *testing.T) {
 		}
 	}
 	if scores[24] != want {
-		t.Fatalf("last hop = %v, stored embeddings score %v", scores[24], want)
+		t.Fatalf("last hop = %v, standalone frontend score = %v", scores[24], want)
 	}
 }
