@@ -47,6 +47,11 @@ type TensorInfo struct {
 type Assets struct {
 	Manifest Manifest
 	tensors  map[string][]float32
+	// packed holds the weights of the convolutions that run on the packed
+	// kernels (conv.go), already in the blocked layout. Those tensors are
+	// repacked once at load time and are not also kept in tensors, so the
+	// weights exist in memory only once.
+	packed map[string][]float32
 }
 
 var loaded *Assets
@@ -80,11 +85,57 @@ func Load() (*Assets, error) {
 	if _, ok := a.tensors["melW"]; !ok {
 		return nil, fmt.Errorf("oww: mel filterbank missing")
 	}
+	a.packWeights()
 	loaded = a
 	return a, nil
 }
 
-// Tensor returns a named float32 tensor.
+// packWeights moves the weights of every convolution the packed kernels can
+// evaluate exactly into the blocked layout. A weight tensor is packed only when
+// exactly one layer names it.
+func (a *Assets) packWeights() {
+	type use struct {
+		kind    packedKind
+		in, out int
+		bias    string
+	}
+	uses := map[string][]use{}
+	for _, spec := range a.Manifest.Layers {
+		if op, _ := spec["op"].(string); op != "conv" {
+			continue
+		}
+		wName, _ := spec["w"].(string)
+		bName, hasBias := spec["b"].(string)
+		in, out := intOf(spec["in"]), intOf(spec["out"])
+		kind := packableShape(intOf(spec["kh"]), intOf(spec["kw"]), intOf(spec["pt"]), intOf(spec["pb"]),
+			intOf(spec["pl"]), intOf(spec["pr"]), in, out, hasBias)
+		uses[wName] = append(uses[wName], use{kind, in, out, bName})
+	}
+	a.packed = make(map[string][]float32)
+	for wName, us := range uses {
+		u := us[0]
+		if len(us) != 1 || u.kind == packedNone {
+			continue
+		}
+		weights, ok := a.tensors[wName]
+		bias, okB := a.tensors[u.bias]
+		if !ok || !okB {
+			continue
+		}
+		if p := packConv(u.kind, weights, bias, u.in, u.out); p != nil {
+			a.packed[wName] = p
+			delete(a.tensors, wName)
+		}
+	}
+}
+
+// packedLen is the length of a packed weight tensor.
+func packedLen(in, out int) int {
+	return (out + convBlock - 1) / convBlock * in * 3 * convBlock
+}
+
+// Tensor returns a named float32 tensor in its exported layout. Weights of the
+// packed convolutions are held only in packed form and are not returned.
 func (a *Assets) Tensor(name string) ([]float32, bool) {
 	v, ok := a.tensors[name]
 	return v, ok

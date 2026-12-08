@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 // the internal clock/ring baseline state.
 func (d *Daemon) applyRouting(resourceID string) {
 	d.wakeOutput(resourceID)
+	d.routingChanged.notify(resourceID)
 	sel := d.router.Current(resourceID)
 	d.selMu.Lock()
 	prev := d.lastSel[resourceID]
@@ -35,6 +37,39 @@ func (d *Daemon) applyRouting(resourceID string) {
 	}
 	if resourceID == "role.voice_assistant" {
 		d.audio.RevokeDefaultAssistantCaptures("configured assistant role changed")
+	}
+}
+
+// changeSignal is a per-key broadcast: wait returns a channel closed by the
+// next notify for that key. Callers take the channel before reading state, so
+// a change between the read and the wait is never missed, and any number of
+// notifications coalesce into one wake-up; nothing is queued, so nothing can
+// be dropped.
+type changeSignal struct {
+	mu sync.Mutex
+	ch map[string]chan struct{}
+}
+
+func (s *changeSignal) wait(key string) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch == nil {
+		s.ch = map[string]chan struct{}{}
+	}
+	ch := s.ch[key]
+	if ch == nil {
+		ch = make(chan struct{})
+		s.ch[key] = ch
+	}
+	return ch
+}
+
+func (s *changeSignal) notify(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch := s.ch[key]; ch != nil {
+		close(ch)
+		delete(s.ch, key)
 	}
 }
 

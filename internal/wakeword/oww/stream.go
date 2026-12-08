@@ -18,6 +18,11 @@ type streamStage struct {
 	pos   int         // output positions in one embedding window
 	c, w  int         // output channels and frequency bins
 	buf   []float32
+
+	// fused is set when post is exactly leaky-relu then clamp (every activated
+	// layer of the bundled model): one branch-free pass, see act.go.
+	fused        bool
+	alpha, floor float32
 }
 
 // streamNet is the sliding-window embedding network. It owns one reusable
@@ -25,6 +30,7 @@ type streamStage struct {
 type streamNet struct {
 	stages  []streamStage
 	mel     []float32 // WindowFrames * MelBins
+	scratch []float32 // padded rows for the frequency convolutions
 	started bool
 }
 
@@ -49,6 +55,7 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 			continue
 		}
 		st := streamStage{spec: l}
+		inW := w // this layer's input width
 		switch l.op {
 		case "conv":
 			rf += (l.kh - 1) * stride
@@ -70,6 +77,9 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 		st.pos = span/stride + 1
 		st.c, st.w = c, w
 		st.buf = make([]float32, st.pos*c*w)
+		if need := l.scratchLen(inW); need > len(n.scratch) {
+			n.scratch = make([]float32, need)
+		}
 		if len(n.stages) > 0 {
 			prev := &n.stages[len(n.stages)-1]
 			if (st.pos-1)*st.ratio+l.kh > prev.pos {
@@ -77,6 +87,10 @@ func newStreamNet(a *Assets) (*streamNet, error) {
 			}
 		}
 		n.stages = append(n.stages, st)
+	}
+	for i := range n.stages {
+		st := &n.stages[i]
+		st.alpha, st.floor, st.fused = fusesLeakyClamp(st.post)
 	}
 	if rf != WindowFrames {
 		return nil, fmt.Errorf("oww: receptive field %d does not cover the %d-frame window", rf, WindowFrames)
@@ -138,12 +152,20 @@ func (n *streamNet) compute(i, from, to int) {
 		dst := st.buf[pos:]
 		switch l.op {
 		case "conv":
-			l.convPosition(dst, src, inW, st.w, p*st.ratio-l.pt)
-			for _, post := range st.post {
-				post.applyElementwise(dst[:st.c*st.w])
+			l.convPosition(dst, src, n.scratch, inW, st.w, p*st.ratio-l.pt)
+			if !st.fused {
+				for _, post := range st.post {
+					post.applyElementwise(dst[:st.c*st.w])
+				}
 			}
 		case "maxpool":
 			l.poolPosition(dst, src, inW, st.w, p*st.ratio, st.c)
 		}
+	}
+	// Positions in [from, to) are contiguous and no position of this stage
+	// reads another, so the activation runs once over the whole run.
+	if st.fused {
+		size := st.c * st.w
+		leakyClamp(st.buf[from*size:to*size], st.alpha, st.floor)
 	}
 }

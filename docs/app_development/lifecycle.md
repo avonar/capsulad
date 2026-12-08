@@ -322,14 +322,24 @@ while the app is still alive.
 The framework collects the app's `stdout` and `stderr` as structured log records:
 
 - component `app.stdout` or `app.stderr`, severity `info`, `app_id` set to the app;
-- one record per line, each line truncated to 8000 characters;
-- a single line longer than 64 KiB is a hard failure, not a split: the reader stops at that
-  point and the rest of that stream (stdout or stderr, independently) is dropped for the life
-  of the run. Once the pipe buffer fills, further writes by the app block.
+- one record per line (a trailing `\r` is removed); a line longer than 8000 bytes keeps its first
+  8000 bytes, cut at a UTF-8 character boundary, followed by `… [line truncated]`, and the rest
+  of that line is discarded. The framework always keeps reading both pipes, so a long line or a
+  flood never blocks the app's writes;
+- output is rate limited per run, `stdout` and `stderr` together: a burst of 200 lines, then 20
+  lines per second sustained. That covers a startup banner, a crash trace and per-event debug
+  prints. Lines beyond it are dropped, never queued, and the framework records one `warn`
+  record from component `supervisor` with the app's `app_id`, `N output lines suppressed from
+  <app> in the last <duration> (limit 20 lines/s, burst 200)`, at most every 10 seconds while
+  lines are being dropped and once more when the run's output ends;
+- identical consecutive records (same component, app, severity and message) within 10 seconds
+  are collapsed: the first is kept and a `last message repeated N times: <message>` record with
+  the same fields follows when a different record arrives, when the 10-second window ends, or at
+  shutdown. This applies to framework records too.
 
 Emit short lines ending in `\n`; never log one large blob. Chunk long payloads yourself (for
-example every 1000 characters on separate lines) and write diagnostics to the stream you still
-need.
+example every 1000 characters on separate lines) and keep sustained output well under 20 lines
+per second so the lines that matter are not suppressed.
 
 `capsulad.log(message)` (Go: `log.Print`/`fmt.Fprintln`) writes to `stderr` with the prefix
 `capsulad-script:`, so it appears as an `app.stderr` record. The Go and Rust bindings' log
@@ -338,7 +348,15 @@ callbacks are local hooks; they do not forward to the daemon.
 An app can read **its own** records through `DiagnosticsService.WatchLogs` (pass its own
 `app_id` or leave it empty). Any other app ID is `PERMISSION_DENIED`, and framework records stay
 administrator-only. Administrators read the same stream with
-`capsulad-cli logs -app ID -n N`.
+`capsulad-cli logs -app ID -n N`. A reader that falls more than 128 records behind loses
+records; its next delivered record is then a `warn` record from component `logbus`, with the
+reader's `app_id` filter, saying how many records were dropped.
+
+App records are kept only in the daemon's in-memory ring (6000 records, shared with framework
+records) and are lost when the daemon restarts. The daemon's on-disk log holds `ERROR` records
+with up to 20 preceding records as context. Your `stdout`/`stderr` lines are `info`, so they reach
+the device's flash only as that context: before an error attributed to your app, or before a
+framework error. Another app's error never carries your output. Do not print secrets.
 
 ## Assistant and provider lifecycle rules
 

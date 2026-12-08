@@ -137,6 +137,13 @@ func newRunner(m *Manager, engine ScoreEngine, specs []DetectionSpec, opts Runne
 		opts:    opts,
 		streaks: make([]int, len(specs)),
 		peaks:   make([]float64, len(specs)),
+		// A new runner holds no audio, so it belongs to the manager's current
+		// mute/enablement generation. Starting from zero instead would make the
+		// first frame see a "transition" (any earlier SetEnabled/SetMuted has
+		// already advanced the counter) and reset an engine that never scored
+		// anything. Only a transition observed after construction discards
+		// state.
+		muteGeneration: m.currentMuteGeneration(),
 	}
 }
 

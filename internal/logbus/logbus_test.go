@@ -18,6 +18,11 @@ func openTestBus(t *testing.T, opts Options) *Bus {
 	t.Helper()
 	opts.Clock = ids.NewClock()
 	opts.MaxEntries = 64
+	if opts.fileQueue == 0 {
+		// Rotation tests mirror thousands of records in a tight loop; keep
+		// them lossless whatever the writer's scheduling.
+		opts.fileQueue = 1 << 14
+	}
 	b, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -454,4 +459,110 @@ func archiveNames(files []archiveFileInfo) []string {
 		names = append(names, f.name)
 	}
 	return names
+}
+
+func TestFileMinLevelKeepsRingAndSubscribersComplete(t *testing.T) {
+	base := t.TempDir()
+	active := filepath.Join(base, testLogName)
+	b := openTestBus(t, Options{Path: active, ArchiveDir: filepath.Join(base, "archives"), FileMinLevel: Error})
+	sub := b.Subscribe("", 16)
+	b.Debugf("test", "", "MARK 0001 debug")
+	b.Infof("app.stdout", "org.example", "MARK 0002 info")
+	b.Warnf("test", "", "MARK 0003 warn")
+	b.Errorf("test", "", "MARK 0004 error")
+	var delivered []int
+	for range 4 {
+		delivered = append(delivered, markers((<-sub.C).Message)...)
+	}
+	sub.Close()
+	closeBus(t, b)
+
+	var ring []int
+	for _, e := range b.Snapshot("") {
+		ring = append(ring, markers(e.Message)...)
+	}
+	want := fmt.Sprint([]int{1, 2, 3, 4})
+	if got := fmt.Sprint(ring); got != want {
+		t.Fatalf("ring markers = %s, want %s", got, want)
+	}
+	if got := fmt.Sprint(delivered); got != want {
+		t.Fatalf("subscriber markers = %s, want %s", got, want)
+	}
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(markers(string(data))); got != fmt.Sprint([]int{4}) {
+		t.Fatalf("file markers = %s, want only the ERROR record: %q", got, data)
+	}
+	if !strings.Contains(string(data), "ERROR") {
+		t.Fatalf("file record lost its severity: %q", data)
+	}
+}
+
+func TestFileMinLevelZeroMirrorsEveryLevel(t *testing.T) {
+	// Existing callers that leave FileMinLevel unset keep the full mirror.
+	active := filepath.Join(t.TempDir(), testLogName)
+	b := openTestBus(t, Options{Path: active, ArchiveDir: t.TempDir()})
+	b.Debugf("test", "", "MARK 0001")
+	b.Infof("test", "", "MARK 0002")
+	b.Warnf("test", "", "MARK 0003")
+	b.Errorf("test", "", "MARK 0004")
+	closeBus(t, b)
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(markers(string(data))); got != fmt.Sprint([]int{1, 2, 3, 4}) {
+		t.Fatalf("file markers = %s, want every level", got)
+	}
+}
+
+func TestFileMinLevelStillReportsRotationFailureInFile(t *testing.T) {
+	base := t.TempDir()
+	active := filepath.Join(base, testLogName)
+	archivesDir := filepath.Join(base, "archives")
+	b := openTestBus(t, Options{
+		Path:            active,
+		ArchiveDir:      archivesDir,
+		MaxBytes:        256,
+		ArchiveMaxBytes: 1024,
+		FileMinLevel:    Error,
+	})
+	if err := os.Remove(archivesDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archivesDir, []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	padding := strings.Repeat("f", 100)
+	for i := range 6 {
+		b.Errorf("test", "", "MARK %04d %s", i, padding)
+	}
+	closeBus(t, b)
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "WARN  logbus") || !strings.Contains(string(data), "rotation failed") {
+		t.Fatalf("rotation failure missing from an error-only file: %q", data)
+	}
+}
+
+func TestNoPathCreatesNothing(t *testing.T) {
+	base := t.TempDir()
+	b := openTestBus(t, Options{ArchiveDir: filepath.Join(base, "archives"), FileMinLevel: Error})
+	b.Infof("test", "", "MARK 0001")
+	b.Errorf("test", "", "MARK 0002")
+	if got := len(b.Snapshot("")); got != 2 {
+		t.Fatalf("ring holds %d records, want 2", got)
+	}
+	closeBus(t, b)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("memory-only bus created %d entries on disk", len(entries))
+	}
 }

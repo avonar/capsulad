@@ -19,6 +19,7 @@ import (
 	"capsulad/internal/backend/syswatchdog"
 	"capsulad/internal/bootrestart"
 	"capsulad/internal/daemon"
+	"capsulad/internal/logbus"
 	"capsulad/internal/provenance"
 	"capsulad/internal/sandbox"
 	"capsulad/internal/version"
@@ -90,7 +91,9 @@ func main() {
 	fs.StringVar(&cfg.SandboxMode, "sandbox", "auto", "sandbox mode: auto, namespaces, mountns, uid, none")
 	fs.IntVar(&cfg.SandboxUIDBase, "sandbox-uid-base", 20000, "first host UID assigned to sandboxed apps")
 	fs.StringVar(&cfg.WakewordTrainer, "wakeword-trainer", "", "wakeword training worker executable (default: lib/capsulad-waketrain under data-dir)")
-	fs.StringVar(&cfg.LogFile, "log-file", "", "daemon log file (default <data-dir>/capsulad.log)")
+	fs.StringVar(&cfg.LogFile, "log-file", "", "daemon log file for -log-errors-to-disk (default <data-dir>/capsulad.log)")
+	fs.BoolVar(&cfg.LogErrorsToDisk, "log-errors-to-disk", true, "write ERROR records to -log-file; false keeps the log in memory only (read it with capsulad-cli logs)")
+	fs.IntVar(&cfg.LogErrorContext, "log-error-context", logbus.DefaultErrorContext, "with -log-errors-to-disk, write up to this many preceding in-memory records before each ERROR (byte-budgeted); 0 writes error lines only")
 	fs.StringVar(&cfg.LogArchiveDir, "log-archive-dir", filepath.Join(os.TempDir(), "capsulad-logs"), "directory for rotated daemon logs")
 	fs.StringVar(&cfg.DevAdminSocket, "dev-admin", "", "development-only admin Unix socket (simulator); empty disables")
 	fs.IntVar(&cfg.MemLimitMB, "mem-limit-mb", rk.Memory.HeapLimitMB, "soft Go heap limit in MiB (0 disables); keeps the OOM killer away on a 240-256 MiB board")

@@ -134,6 +134,12 @@ Error mapping:
 | Cross-app access by a supervised app | `PERMISSION_DENIED` |
 | Unknown app | `NOT_FOUND` |
 
+A write that fails before the atomic rename is a storage failure with no revision change. Once
+the rename has replaced the settings file, the update is committed: if only the directory
+metadata could not be synced, the caller still receives the new revision and snapshot, and the
+remaining power-loss risk is logged rather than reported as a failed write. Retrying such an
+update with the old revision is therefore stale, not the way to recover.
+
 ### What is and is not enforced
 
 The framework enforces the stored **type**, key declaration and masked-clear rule. It publishes

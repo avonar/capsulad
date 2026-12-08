@@ -153,7 +153,7 @@ other fields saves the whole settings snapshot before returning.
 | RPC | Shape | Access | Purpose |
 |---|---|---|---|
 | `GetRouting` | unary `RoutingState` | any local caller | Selection and captures for one resource. |
-| `WatchRouting` | server stream `RoutingState` | any local caller | Revisions as they change. |
+| `WatchRouting` | server stream `RoutingState` | any local caller | The current state, then each new revision as it changes; a slow reader is sent the latest state, not every intermediate revision. |
 | `Capture` | request then server stream `CaptureEvent` | app identity | Acquire a temporary routing selection. |
 | `ReleaseCapture` | unary `ReleaseCaptureResponse` | app identity, own capture | Release explicitly. |
 | `ForceRelease` | unary `ForceReleaseResponse` | administrator | Release another owner's capture. |
@@ -655,7 +655,10 @@ of `Command`: explicit `PLAY`, `PAUSE`, `NEXT` and `PREVIOUS` are applied as sen
 `observed_playing` answers the different question "is audio actually playing". It follows the
 resolved direction only when that direction is backed by this sink's packet receipts, the observed
 transport state, or `MediaPlayer1.Status`; for a backend that publishes only its exact state it
-follows `playing`. It is false when the only evidence is command memory (the daemon sent a command
+follows `playing`. Packet receipts are evidence only while the transport this sink acquired is
+still present and `active`: after the source suspends its stream, or resumes it on a new transport
+object, the published status decides until the new transport is acquired and its packets arrive,
+so a resumed source is reported as playing again rather than as paused by a transport it left. It is false when the only evidence is command memory (the daemon sent a command
 the source has not acted on) and whenever `present` is false. In particular, a stale cached
 `playing=true` after this daemon paused the source is not observed playback.
 A Now Playing surface uses this field: the Web UI overview and the MCP overview snapshot list the
@@ -708,7 +711,11 @@ no connected source is `FAILED_PRECONDITION`.
 `WatchLogsRequest` = `{app_id}`. An app may pass its own ID or empty (which is treated as its
 own); any other ID is `PERMISSION_DENIED`, and framework records stay administrator-only.
 
-`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`.
+`LogRecord` = `{monotonic_time_ns, component, app_id, severity, message}`. The stream first
+replays the retained ring, then follows live records through a 128-record buffer; a reader that
+falls further behind loses records and is told so by a `logbus` `warn` record carrying the count.
+App output is rate limited and identical consecutive records are collapsed; see
+[lifecycle.md](lifecycle.md#what-the-app-sees-as-logs).
 `DiagnosticsSnapshot` = `{routed_resources[] (RoutingState), runs[] (AppRun),
 audio_streams[] ({stream_id, app_id, endpoint_id, input, indication_active,
 opened_monotonic_ns}), monotonic_time_ns}`.

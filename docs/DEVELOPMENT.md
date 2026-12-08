@@ -195,7 +195,7 @@ readelf --version-info build/lib/libcapsulad.so.1.0.0 | grep -o 'GLIBC_[0-9.]*' 
 ## Web UI
 
 ```sh
-make web        # npm ci && npm run build into internal/webui/dist
+make web        # npm ci && npm run build into internal/webui/dist, then go generate ./internal/webui
 make capsulad   # re-embed the new assets
 ```
 
@@ -214,8 +214,18 @@ the `capsulad` (light) and `capsulad-dark` themes are byte-for-byte the same tok
 outputs; add a class used by a settings document to the config's safelist when the checked-in
 build must keep emitting it.
 
-The checked-in `internal/webui/dist` is embedded with `go:embed`, so an ordinary Go build
-needs no Node toolchain. For frontend work, run Vite against a live simulator daemon; Vite
+The checked-in `internal/webui/dist` is the reviewable bundle; the daemon embeds its
+compressed copy `internal/webui/distgz` (also checked in), so an ordinary Go build needs no Node
+toolchain. `go generate ./internal/webui` (the last step of `make web`) derives `distgz` with
+Go alone: each file gzip-compressed at the best level with an empty header, or copied unchanged
+when gzip saves less than 10% (the icon font). The output is deterministic for a Go release, and
+`TestEmbeddedDistMatchesSource` fails when `distgz` does not decode to exactly `dist`, so a
+rebuilt bundle that was not regenerated is caught by `make test`. The 1,255,369-byte bundle
+embeds as 421,065 bytes. The daemon sends a stored-gzip file as-is with `Content-Encoding: gzip`
+and `Vary: Accept-Encoding` when the request accepts gzip, and decodes it while streaming for a
+client that does not; status, `Content-Type`, `Cache-Control`, the `/index.html` redirect, the
+SPA fallback and the security headers are unchanged. A `Range` request applies to the encoded
+bytes when gzip is accepted and to the decoded bytes otherwise. For frontend work, run Vite against a live simulator daemon; Vite
 serves sources and proxies `/api`, `/healthz` and `/ws` to the daemon's real HTTPS surface.
 Every user-visible string lives in `web/src/locales/en-GB.json` (the source catalogue) and
 `ru-RU.json`; add a locale by importing its catalogue, adding it to the `MESSAGES` map in
@@ -839,7 +849,7 @@ Operating consequences:
 /data/capsulad/assets/
 /data/capsulad/run/hal.sock
 /data/capsulad/security/
-/data/capsulad/capsulad.log       active daemon log (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
+/data/capsulad/capsulad.log       ERROR records with their preceding context (500 KiB cap; older logs rotate to /tmp/capsulad-logs, 2 MiB total)
 /etc/init.d/S99capsulad.sh
 /etc/init.d/S99sysmon.sh          pre-listed dispatcher
 ```
@@ -876,8 +886,33 @@ simulator accepts no injected input.
 
 Useful `capsulad` flags: `-platform`, `-data-dir`, `-socket`, `-web-addr` (empty
 disables the UI), `-native-lib-dir`, `-sandbox auto|namespaces|mountns|uid|none`,
-`-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default
-80 MiB soft heap), `-output-trace`, `-wakeword-trace`, `-watchdog`.
+`-single-app <app-id>`, `-dev-admin`, `-mem-limit-mb` (default 80 MiB soft heap), `-output-trace`,
+`-wakeword-trace`, `-watchdog`, `-log-file`, `-log-archive-dir`, `-log-errors-to-disk`,
+`-log-error-context N` (default 20; 0 writes error lines only).
+
+The daemon keeps every log record (all severities, including app `stdout`/`stderr`) in a
+6000-record in-memory ring and writes only `ERROR` records to `<data-dir>/capsulad.log` (or
+`-log-file`), so routine records do not wear the flash, each preceded by up to 20 of the in-memory records logged just before it that are not already in the file (original order, timestamps and severity; at most 4 KiB per error, and a 16 KiB budget refilled at 4 KiB per minute, so at most about 5.6 MiB of context per day under a continuous error storm; when the budget is spent the file says `context omitted: budget exhausted` once and error lines continue alone). An error from an app carries
+framework records and that app's own records only; a framework error carries everything,
+including app output, since an app's activity is often the cause. An error and its context are
+one write, so rotation never separates them, and context gives way to the error when the writer
+queue is short of room. `-log-error-context=0` writes error lines only. When the hardware
+watchdog stops being fed, the reason is recorded on a separate bounded critical path: the writer
+writes it after the records accepted before it, then requests one `fsync`, even if the ordinary
+queue is full. Context is included when that queue has room. The supervisor never waits for the
+disk, so persistence before the hardware reset is not guaranteed. `-log-errors-to-disk=false` opens no
+log file or archive at all. File writes happen on one writer goroutine, in record order, outside the
+lock every logger takes; at most 256 ordinary records wait for it (plus one critical record on its
+own slot), and if the flash stalls beyond that the writer appends a `logbus` WARN line with the
+number of records it could not write. An orderly
+shutdown drains the queue (bounded at 5 s). Each app run's `stdout` and `stderr` together are
+limited to a burst of 200 lines and 20 lines/s, with one `supervisor` WARN summary of the
+suppressed lines at most every 10 s, so a print loop cannot cycle the ring in seconds; identical
+consecutive records within 10 s are collapsed into `last message repeated N times: …` (the summary
+keeps the record's severity, so a collapsed run of `ERROR`s leaves the first record and the count
+in the file). Read the full log from the running daemon with
+`capsulad-cli -data-dir DIR logs [-app ID] [-n N] [-timeout D]` (the `DiagnosticsService.WatchLogs`
+stream, which the Web UI log view also uses); it does not survive a daemon restart.
 
 Build provenance verification always uses the fixed HTTPS origin
 `https://capsulad-provenance.vercel.app`; there is no flag, environment variable or data-directory

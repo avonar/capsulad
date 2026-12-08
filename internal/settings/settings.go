@@ -8,12 +8,14 @@ package settings
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"capsulad/internal/discovery"
@@ -445,11 +447,21 @@ func (s *UserStore) commitLocked(next UserSettings, fields []string) (UserSnapsh
 	if err := s.checkUser(next, fields); err != nil {
 		return UserSnapshot{}, err
 	}
-	if err := s.persistLocked(next, s.rev+1); err != nil {
+	err := s.persistLocked(next, s.rev+1)
+	if err != nil && !isDurabilityError(err) {
 		return UserSnapshot{}, err
 	}
-	s.durableRev = s.rev + 1
-	s.stopVolumeTimerLocked()
+	if err != nil {
+		// The rename already replaced the file: publish the matching revision
+		// so memory and read-back agree, but keep durableRev honest and leave
+		// any pending volume flush free to retry the directory sync.
+		if s.logs != nil {
+			s.logs.Warnf("settings", "", "settings saved but directory sync failed: %v", err)
+		}
+	} else {
+		s.durableRev = s.rev + 1
+		s.stopVolumeTimerLocked()
+	}
 	return s.publishLocked(next), nil
 }
 
@@ -600,6 +612,40 @@ func (s *UserStore) Watch() (UserSnapshot, <-chan UserSnapshot, func()) {
 	}
 }
 
+// durabilityError reports a settings file that was already replaced but whose
+// directory could not be synced. The rename made the new document visible, so
+// callers must publish the matching revision and read-back value; only the
+// power-loss guarantee is uncertain. Rolling back or returning a stale
+// revision here would contradict the file on disk.
+type durabilityError struct{ Err error }
+
+func (e *durabilityError) Error() string {
+	return fmt.Sprintf("settings file replaced but its directory sync failed: %v", e.Err)
+}
+
+func (e *durabilityError) Unwrap() error { return e.Err }
+
+func isDurabilityError(err error) bool {
+	var de *durabilityError
+	return errors.As(err, &de)
+}
+
+// The filesystem steps are indirections so tests can fail the rename and
+// directory-sync boundaries deterministically. Production code never replaces
+// them.
+var (
+	renameSettingFile = os.Rename
+	syncSettingDir    = syncDir
+)
+
+// writeAtomic replaces path with data so that a crash leaves either the old or
+// the new complete document. The temporary file is synced before the rename
+// (no empty or partial file after power loss), and the directory is synced
+// after it: without that the rename itself may not survive a power cut, and a
+// commit already reported as successful (a provider "none" choice, a host
+// name, a saved volume) could silently revert at the next boot. A failure
+// after the rename is a durabilityError: the new document is already in place,
+// so it is a logical commit even though the caller may log the residual risk.
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -626,7 +672,29 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := renameSettingFile(name, path); err != nil {
+		return err
+	}
+	if err := syncSettingDir(dir); err != nil {
+		return &durabilityError{Err: err}
+	}
+	return nil
+}
+
+// syncDir makes a completed rename in dir durable. A file system that cannot
+// sync a directory descriptor (EINVAL/ENOTSUP) has nothing more to offer, so
+// that is not an error; any other failure is.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	cerr := d.Close()
+	if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
+	}
+	return cerr
 }
 
 // --- per-application settings ---------------------------------------------
@@ -881,7 +949,15 @@ func (a *AppStore) Update(appID string, expected uint64, changes []Change) (AppS
 			return AppSnapshot{}, 0, nil, err
 		}
 		if err := writeAtomic(path, data); err != nil {
-			return AppSnapshot{}, 0, nil, err
+			if !isDurabilityError(err) {
+				return AppSnapshot{}, 0, nil, err
+			}
+			// The rename already installed this revision. Returning an error
+			// would make callers retry a stale expected revision even though
+			// the file and the snapshot below both advance.
+			if a.logs != nil {
+				a.logs.Warnf("settings", appID, "app settings saved but directory sync failed: %v", err)
+			}
 		}
 	}
 	st.rev = newRev

@@ -208,6 +208,12 @@ func (d *Daemon) startSystemAppWithPolicy(appID string, recovery bool) (string, 
 	}
 	starting.Unlock()
 	if err != nil {
+		if d.systemRunEnding(nil) {
+			// A start racing shutdown ends as a normal stop: no FAILED run,
+			// no ERROR record and no restart for a daemon that is going away.
+			d.sup.Stop(runID)
+			return "", err
+		}
 		if d.sup.FailBuiltin(runID, err.Error()) {
 			d.scheduleSystemRestart(appID)
 		}
@@ -238,12 +244,32 @@ func (d *Daemon) recoverSystemApp(appID, runID string) {
 	// FailBuiltin removes its supervisor record before calling the teardown
 	// hook. Serialize that whole interval with replacement startup.
 	d.systemRunMu.Lock()
+	if d.systemRunEnding(nil) {
+		// Shutdown stops every built-in run normally; failing one now would
+		// publish a FAILED terminal event and schedule a restart for a run
+		// the daemon itself is ending.
+		d.systemRunMu.Unlock()
+		return
+	}
 	failed := d.sup.FailBuiltin(runID, "internal output stream failed")
 	d.systemRunMu.Unlock()
 	if !failed {
 		return
 	}
 	d.scheduleSystemRestart(appID)
+}
+
+// systemRunEnding reports whether a built-in run's internal stream ended
+// because its owner asked it to: runCtx, the run generation's context, is
+// cancelled by the runtime's stop and by daemon shutdown (it derives from the
+// daemon context), and shutdown also closes d.closing before stopping the
+// gRPC server. Only a stream that ends while its run is still wanted is a
+// failure to log and recover. A nil runCtx checks the daemon alone.
+func (d *Daemon) systemRunEnding(runCtx context.Context) bool {
+	if runCtx != nil && runCtx.Err() != nil {
+		return true
+	}
+	return d.shuttingDown() || d.ctx.Err() != nil
 }
 
 func (d *Daemon) systemAppRecoveryAllowed(appID string, app *SystemApp) bool {
@@ -292,6 +318,10 @@ func (d *Daemon) scheduleSystemRestart(appID string) {
 			return
 		}
 		if _, err := d.startSystemAppWithPolicy(appID, true); err != nil {
+			if d.systemRunEnding(nil) {
+				d.logs.Infof(appID, "", "system app restart abandoned: the daemon is shutting down")
+				return
+			}
 			d.logs.Errorf(appID, "", "system app restart failed: %v", err)
 		}
 	})

@@ -81,7 +81,9 @@ func TestStreamingChunkingInvariance(t *testing.T) {
 	ref := loadReference(t)
 	pcm := loadPCM16(t, ref.PCM16Samples)
 	base, _ := loadFixtureFrontend(t, pcm, 320)
-	for _, chunk := range []int{1, 3, 157, 512, 4096} {
+	// The last size hands over the whole recording in one call, so several
+	// windows complete (and the history is trimmed) within one Feed.
+	for _, chunk := range []int{1, 3, 157, 512, 4096, len(pcm)} {
 		got, _ := loadFixtureFrontend(t, pcm, chunk)
 		if len(got) != len(base) {
 			t.Fatalf("chunk %d: %d embeddings, want %d", chunk, len(got), len(base))
@@ -231,7 +233,7 @@ func TestConvPositionMatchesNaive(t *testing.T) {
 	outN := inN + l.pt + l.pb - l.kh + 1
 	for p := range outN {
 		got := make([]float32, l.out*outW)
-		l.convPosition(got, src, inW, outW, p-l.pt)
+		l.convPosition(got, src, nil, inW, outW, p-l.pt)
 		for oc := range l.out {
 			for x := range outW {
 				acc := l.bias[oc]

@@ -371,7 +371,11 @@ func (s *watchdogSupervisor) stopFeeding(detail string) {
 	s.state.healthy = false
 	s.state.detail = detail
 	s.mu.Unlock()
-	s.logs.Errorf("watchdog", "", "%s: %s", s.path, detail)
+	// The SoC resets when the timer runs out and nothing else syncs the log:
+	// record the reason on the critical path, which the writer fsyncs after
+	// it and the records accepted before it even when the ordinary queue is
+	// full. It never blocks here; the reset is the hardware timer's, not ours.
+	s.logs.Criticalf("watchdog", "", "%s: %s", s.path, detail)
 }
 
 // disarm releases the timer and is the barrier before the process may exit.

@@ -96,6 +96,18 @@ prove that writes succeed.
 Treat the ring and top indicator as separate surfaces. The ring uses the public LED class
 interface; the private AW2013 ioctl ABI remains unverified and no top output is exposed.
 
+The framework opens the 36 `brightness` attributes once, after the ownership check, and rewrites
+each in place with `pwrite` at offset 0 (`<value>\n`, as `echo` would). It writes a channel only
+when its value differs from the one that channel last accepted, so an animated frame costs a few
+writes instead of 36 open/write/close triples. That cache is dropped after any write error (the
+failing descriptor is reopened on the next write), on close, and, once a second has elapsed, on
+the next backend write — but only when a write is actually submitted. An animated stream
+reasserts every channel each time a second has gone by since the last refresh, whereas an
+unchanged or static frame that produces no write is not periodically repaired, so a value
+changed by another writer persists until the next backend write. A successful frame still reports
+its visibility from all 36 values. Host tests cover this against a fake sysfs tree; the vendor
+kernel's handling of repeated `pwrite` on these attributes has not been observed on the unit.
+
 Reproducible probes:
 
 ```sh
@@ -257,4 +269,6 @@ alongside the vendor process.
 
 The original probes above were read-only: device tree, sysfs, procfs, `/dev` metadata, process
 FD symlinks, and vendor asset files. No audio capture was performed during those probes.
-The later operator observations are separate physical evidence, not proof of framework output.
+The later operator observations are separate physical evidence, not proof of framework output,
+resync behavior or driver timing; an operator reporting that the ring "works like before" is a
+visual observation, not a validated resync or timing measurement.

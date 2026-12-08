@@ -601,3 +601,67 @@ func TestRunnerFeedsDeclaredProcessedFrameAndRejectsRaw(t *testing.T) {
 		t.Fatalf("processed samples did not produce an activation: fired=%d", fired)
 	}
 }
+
+// contextEngine models a detector that needs `need` windows of contiguous
+// context after a reset before it can score high, like the real head's ~2 s
+// embedding context.
+type contextEngine struct {
+	need, since, resets, windows int
+}
+
+func (e *contextEngine) Process([]int16) float64 {
+	e.windows++
+	e.since++
+	if e.since >= e.need {
+		return 0.9
+	}
+	return 0.1
+}
+
+func (e *contextEngine) Reset() { e.since = 0; e.resets++ }
+
+// A runner discards context only across a transition it observed. A manager
+// whose enablement (or mute) changed before the runner existed — the daemon's
+// normal order — must not cost the runner a reset, while an unmute after
+// construction costs exactly one. Every Engine.Reset is a discard event: the
+// head needs ~2 s of fresh context afterwards, so a spurious one on a live
+// engine delays the earliest possible detection by that much.
+func TestRunnerDiscardsContextOnlyAcrossObservedTransitions(t *testing.T) {
+	const need = 3
+	m := newTestManager(t, true) // SetEnabled(true) has advanced the generation
+	m.SetMuted(true)
+	m.SetMuted(false) // and so have older transitions
+	fired := 0
+	m.SetOnFire(func(Activation) { fired++ })
+	engine := &contextEngine{need: need}
+	r := NewRunner(m, engine, "test.word", RunnerOptions{
+		Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap, Cooldown: time.Nanosecond,
+	})
+	hopsToFire := func(phase string) int {
+		t.Helper()
+		start := fired
+		for hop := 1; hop <= 20; hop++ {
+			r.HandleFrame(frameWithSamples(1280))
+			if fired != start {
+				return hop
+			}
+		}
+		t.Fatalf("%s: no detection within 20 hops", phase)
+		return 0
+	}
+	if hop := hopsToFire("start"); hop != need+1 {
+		t.Fatalf("first detection after start on hop %d, want %d", hop, need+1)
+	}
+	if engine.resets != 1 {
+		t.Fatalf("resets through the first detection = %d, want 1 (the activation only)", engine.resets)
+	}
+	r.HandleFrame(frameWithSamples(1280)) // context the mute must discard
+	m.SetMuted(true)
+	m.SetMuted(false)
+	if hop := hopsToFire("unmute"); hop != need+1 {
+		t.Fatalf("first detection after unmute on hop %d, want %d", hop, need+1)
+	}
+	if engine.resets != 3 {
+		t.Fatalf("resets = %d, want 3 (activation, unmute, activation)", engine.resets)
+	}
+}

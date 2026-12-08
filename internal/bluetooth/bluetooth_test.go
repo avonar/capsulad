@@ -173,14 +173,14 @@ func TestTransportVolumeAndUsableTransport(t *testing.T) {
 	if volume, ok := volumeVia(b, objects("pending", true), "AA:BB:CC:DD:EE:FF"); ok || volume != 0 {
 		t.Fatalf("foreign source volume = %d, ok=%v; want no transport", volume, ok)
 	}
-	if key := usableTransportKey(objects("pending", true)); key == "" {
+	if key := usableTransportKey(objects("pending", true), ""); key == "" {
 		t.Fatal("pending transport was not reported as usable")
 	}
-	if key := usableTransportKey(objects("active", true)); key == "" {
+	if key := usableTransportKey(objects("active", true), ""); key == "" {
 		t.Fatal("active transport was not reported as usable")
 	}
 	// An idle transport exists before playback but acquiring it blocks forever.
-	if key := usableTransportKey(objects("idle", true)); key != "" {
+	if key := usableTransportKey(objects("idle", true), ""); key != "" {
 		t.Fatalf("idle transport reported usable: %q", key)
 	}
 	if _, ok := volumeVia(b, map[dbus.ObjectPath]map[string]map[string]dbus.Variant{

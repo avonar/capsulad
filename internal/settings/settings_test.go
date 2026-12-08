@@ -24,6 +24,35 @@ func testLogs(t *testing.T) *logbus.Bus {
 	return logs
 }
 
+func logContains(logs *logbus.Bus, substr string) bool {
+	for _, entry := range logs.Snapshot("") {
+		if strings.Contains(entry.Message, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func failSettingDirSync(t *testing.T) func() {
+	t.Helper()
+	orig := syncSettingDir
+	syncSettingDir = func(string) error {
+		return errors.New("injected directory sync failure")
+	}
+	restore := func() { syncSettingDir = orig }
+	t.Cleanup(restore)
+	return restore
+}
+
+func failSettingRename(t *testing.T) {
+	t.Helper()
+	orig := renameSettingFile
+	renameSettingFile = func(string, string) error {
+		return errors.New("injected rename failure")
+	}
+	t.Cleanup(func() { renameSettingFile = orig })
+}
+
 func TestUserSettingsCASAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenUser(filepath.Join(dir, "settings.json"), testLogs(t), nil)
@@ -57,6 +86,114 @@ func TestUserSettingsCASAndValidation(t *testing.T) {
 	}
 	if got := reopened.Get(); got.Values.MasterVolume != 0.42 || got.Revision != next.Revision {
 		t.Fatalf("persistence failed: %+v", got)
+	}
+}
+
+func TestUserSettingsRenameFailureKeepsOldRevisionAndFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	store, err := OpenUser(path, testLogs(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := store.Get()
+	patch := base.Values
+	patch.Hostname = "durable-name"
+	current, err := store.Update(base.Revision, patch, []string{"hostname"})
+	if err != nil {
+		t.Fatalf("seed update: %v", err)
+	}
+
+	failSettingRename(t)
+	patch = current.Values
+	patch.Hostname = "must-not-land"
+	if _, err := store.Update(current.Revision, patch, []string{"hostname"}); err == nil {
+		t.Fatal("pre-rename failure was reported as success")
+	}
+	got := store.Get()
+	if got.Revision != current.Revision || got.Values.Hostname != "durable-name" {
+		t.Fatalf("pre-rename failure changed memory: %+v", got)
+	}
+	if store.durableRev != current.Revision {
+		t.Fatalf("durableRev = %d, want %d", store.durableRev, current.Revision)
+	}
+	disk, err := OpenUser(path, testLogs(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := disk.Get(); got.Revision != current.Revision || got.Values.Hostname != "durable-name" {
+		t.Fatalf("pre-rename failure changed the file: %+v", got)
+	}
+}
+
+// Trigger: the atomic rename replaced the file but the directory fsync failed.
+// Feedback: the update returns success and watchers advance while a warning
+// names the residual power-loss risk. Ownership: the store commits the
+// in-memory revision and keeps durableRev at the last confirmed-durable one so
+// an orderly flush can retry. Endpoint state: read-back already has the new
+// revision; only crash durability is uncertain.
+func TestUserSettingsDirectorySyncFailureKeepsCommittedRevision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	logs := testLogs(t)
+	store, err := OpenUser(path, logs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := store.Get()
+	initial, changes, cancel := store.Watch()
+	defer cancel()
+	if initial.Revision != base.Revision {
+		t.Fatalf("initial watch = %+v", initial)
+	}
+	<-changes // consume the initial snapshot
+	restoreSync := failSettingDirSync(t)
+
+	patch := base.Values
+	patch.Hostname = "committed-despite-sync"
+	next, err := store.Update(base.Revision, patch, []string{"hostname"})
+	if err != nil {
+		t.Fatalf("post-rename sync failure rolled back the update: %v", err)
+	}
+	if next.Revision != base.Revision+1 || next.Values.Hostname != "committed-despite-sync" {
+		t.Fatalf("published snapshot = %+v", next)
+	}
+	select {
+	case got := <-changes:
+		if got.Revision != next.Revision || got.Values.Hostname != "committed-despite-sync" {
+			t.Fatalf("watcher snapshot = %+v", got)
+		}
+	default:
+		t.Fatal("watcher did not receive the committed revision")
+	}
+	if got := store.Get(); got.Revision != next.Revision || got.Values.Hostname != "committed-despite-sync" {
+		t.Fatalf("store did not keep the committed revision: %+v", got)
+	}
+	if store.durableRev != base.Revision {
+		t.Fatalf("durableRev = %d, want the pre-commit revision %d", store.durableRev, base.Revision)
+	}
+	if !logContains(logs, "directory sync failed") {
+		t.Fatal("durability problem was not logged")
+	}
+
+	disk, err := OpenUser(path, testLogs(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := disk.Get(); got.Revision != next.Revision || got.Values.Hostname != "committed-despite-sync" {
+		t.Fatalf("replaced file did not read back the new revision: %+v", got)
+	}
+
+	if err := store.FlushMasterVolume(); err == nil {
+		t.Fatal("orderly flush claimed success while the directory sync still failed")
+	}
+	if store.durableRev != base.Revision {
+		t.Fatalf("failed flush changed durableRev to %d", store.durableRev)
+	}
+	restoreSync()
+	if err := store.FlushMasterVolume(); err != nil {
+		t.Fatalf("retry flush after sync recovery: %v", err)
+	}
+	if store.durableRev != next.Revision {
+		t.Fatalf("durableRev = %d after flush, want %d", store.durableRev, next.Revision)
 	}
 }
 
@@ -142,6 +279,116 @@ func TestAppSettingsMaskedRedactionAndClear(t *testing.T) {
 		if v.Key == "city" && v.Value != `"Moscow"` {
 			t.Fatalf("city not persisted: %s", v.Value)
 		}
+	}
+}
+
+func TestAppSettingsRenameFailureKeepsOldRevisionAndFile(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "apps")
+	lookup := func(appID string) (*ManifestSchema, bool) {
+		if appID != "test.rename" {
+			return nil, false
+		}
+		return &ManifestSchema{AppID: appID, Settings: []SchemaSetting{
+			{Key: "city", Type: "text", DefaultJSON: `"Kazan"`},
+		}}, true
+	}
+	store, err := OpenApps(root, testLogs(t), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rev, _, err := store.Update("test.rename", 1, []Change{{Key: "city", Value: "Moscow"}}); err != nil || rev != 2 {
+		t.Fatalf("seed update = rev %d, err %v", rev, err)
+	}
+
+	failSettingRename(t)
+	if _, _, _, err := store.Update("test.rename", 2, []Change{{Key: "city", Value: "Omsk"}}); err == nil {
+		t.Fatal("pre-rename failure was reported as success")
+	}
+	snap, err := store.Snapshot("test.rename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Revision != 2 || snap.Values[0].Value != `"Moscow"` {
+		t.Fatalf("pre-rename failure changed memory: %+v", snap)
+	}
+	reopened, err := OpenApps(root, testLogs(t), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err = reopened.Snapshot("test.rename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Revision != 2 || snap.Values[0].Value != `"Moscow"` {
+		t.Fatalf("pre-rename failure changed the file: %+v", snap)
+	}
+}
+
+// Trigger: the app settings rename succeeded but its directory fsync failed.
+// Feedback: Update returns the new revision/private values and WatchApp
+// advances; the residual power-loss risk is logged. Ownership: AppStore owns
+// the committed revision. Endpoint state: read-back and snapshots carry the
+// new revision, so a retry with the old expected revision is correctly stale.
+func TestAppSettingsDirectorySyncFailureKeepsCommittedRevision(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "apps")
+	logs := testLogs(t)
+	lookup := func(appID string) (*ManifestSchema, bool) {
+		if appID != "test.sync" {
+			return nil, false
+		}
+		return &ManifestSchema{AppID: appID, Settings: []SchemaSetting{
+			{Key: "city", Type: "text", DefaultJSON: `"Kazan"`},
+		}}, true
+	}
+	store, err := OpenApps(root, logs, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, changes, cancel, err := store.WatchApp("test.sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if initial.Revision != 1 {
+		t.Fatalf("initial watch = %+v", initial)
+	}
+	<-changes // consume the initial snapshot
+	failSettingDirSync(t)
+
+	snap, rev, private, err := store.Update("test.sync", 1, []Change{{Key: "city", Value: "Moscow"}})
+	if err != nil {
+		t.Fatalf("post-rename sync failure rolled back the update: %v", err)
+	}
+	if rev != 2 || snap.Revision != 2 {
+		t.Fatalf("published revision = %d/%d, want 2", rev, snap.Revision)
+	}
+	select {
+	case got := <-changes:
+		if got.Revision != 2 || len(got.Values) != 1 || got.Values[0].Value != `"Moscow"` {
+			t.Fatalf("watcher snapshot = %+v", got)
+		}
+	default:
+		t.Fatal("watcher did not receive the committed revision")
+	}
+	if len(snap.Values) != 1 || snap.Values[0].Value != `"Moscow"` {
+		t.Fatalf("published snapshot = %+v", snap)
+	}
+	if string(private["city"]) != `"Moscow"` {
+		t.Fatalf("private values = %s", private["city"])
+	}
+	if !logContains(logs, "app settings saved but directory sync failed") {
+		t.Fatal("durability problem was not logged")
+	}
+	reopened, err := OpenApps(root, testLogs(t), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err = reopened.Snapshot("test.sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Revision != 2 || snap.Values[0].Value != `"Moscow"` {
+		t.Fatalf("replaced file did not read back the new revision: %+v", snap)
 	}
 }
 

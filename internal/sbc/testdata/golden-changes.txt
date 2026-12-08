@@ -1,0 +1,32 @@
+Deliberate changes to golden.txt since it was recorded from the original
+decoder (commit 61af60a). Every entry not listed here is byte-for-byte the
+original decoder's output. To re-derive the original's output for a key, run
+golden_test.go against that commit's sbc.go/synthesis.go with
+SBC_GOLDEN_ORIGINAL=1 SBC_GOLDEN_DEBUG=<key prefix>.
+
+1. Bitpool validation (frames must have 2 <= bitpool <= 16*subbands for mono
+   and dual channel, <= 32*subbands for stereo and joint stereo).
+   - added fixture-hang/* (9 keys) and garbage-hang/* (250 keys): inputs on
+     which the original decoder looped forever (mono/dual channel, 8
+     subbands, bitpool > 128). They were skipped before; they now record a
+     prompt "bitpool ... invalid" error after any valid frames before them.
+   - changed garbage/460: a corrupted 8-subband mono frame with bitpool 0,
+     which the original decoded (256 bytes of PCM), is now rejected.
+   - changed garbage/461: only its shared-decoder record, whose synthesis
+     history came from garbage/460's frame.
+   All fmt/*, full/*, switch, trunc/* and fixture/* entries are unchanged.
+
+2. Four-subband decoding (frames with 4 subbands were rejected with "only
+   8-subband frames are supported"; they now decode).
+   - changed: every fmt/*-s0-* entry (1280), switch (it contains a
+     4-subband mono frame), trunc/frame/4 and trunc/stream/4 (a 4-subband
+     spec), fixture/chunk120, chunk121 and chunk240 (misaligned packets
+     whose sample bytes read as a 4-subband header), 37 garbage/* and 125
+     garbage-hang/* entries (random or corrupted input containing such a
+     header).
+   - proof of scope: with the 4-subband rejection temporarily restored, the
+     decoder reproduces the previous golden.txt exactly (all 3202 entries),
+     so nothing else changed. All fmt/*-s1-* (8-subband) and full/* entries
+     are unchanged.
+   - the 4-subband output itself is checked against FFmpeg's decoder
+     (reference_test.go, testdata/reference).

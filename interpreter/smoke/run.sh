@@ -22,6 +22,7 @@ LOG="$DATA/smoke.log"
 PROBE_RUN=""
 TARGET_RUN=""
 DAEMON_PID=""
+TAIL_PID=""
 DAEMON="$BIN/capsulad"
 CLI="$BIN/capsulad-cli"
 SKIP_INTERPRETER_BUILD=${SKIP_INTERPRETER_BUILD:-1}
@@ -33,6 +34,7 @@ cleanup() {
   "$CLI" -data-dir "$DATA" app stop "${PROBE_RUN:-}" >/dev/null 2>&1 || true
   "$CLI" -data-dir "$DATA" app stop "${TARGET_RUN:-}" >/dev/null 2>&1 || true
   kill "${DAEMON_PID:-0}" >/dev/null 2>&1 || true
+  kill "${TAIL_PID:-0}" >/dev/null 2>&1 || true
   sleep 1
   pkill -f "$LIB/capsulad-quickjs" >/dev/null 2>&1 || true
   pkill -f "$LIB/capsulad-micropython" >/dev/null 2>&1 || true
@@ -65,7 +67,7 @@ mkdir -p "$DATA"
 "$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app install "$ROOT/interpreter/smoke/apps/quickjs-probe" -allow-unattested >/dev/null
 
 "$DAEMON" -platform simulator -data-dir "$DATA" -native-lib-dir "$LIB" \
-  -dev-admin "$DATA/dev.sock" -log-file "$LOG" >"$OUT/daemon.out" 2>&1 &
+  -dev-admin "$DATA/dev.sock" >"$OUT/daemon.out" 2>&1 &
 DAEMON_PID=$!
 tries=0
 while ! "$DAEMON" -data-dir "$DATA" -health >/dev/null 2>&1; do
@@ -73,6 +75,10 @@ while ! "$DAEMON" -data-dir "$DATA" -health >/dev/null 2>&1; do
   [ "$tries" -lt 100 ] || die "daemon did not become healthy"
   sleep 0.1
 done
+# The daemon file keeps only ERROR records; app markers are INFO app.stderr
+# lines, so follow the in-memory log through the CLI instead.
+"$CLI" -data-dir "$DATA" logs -n 1000000 -timeout 1h >"$LOG" 2>&1 &
+TAIL_PID=$!
 
 start() { "$CLI" -data-dir "$DATA" -native-lib-dir "$LIB" app start "$1"; }
 run_of() { start "$1" | sed -n 's/.*run=\([^ ]*\).*/\1/p'; }

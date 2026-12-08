@@ -3,47 +3,86 @@ package sbc
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 )
 
-// DecodeFrame decodes one complete SBC frame into S16LE PCM.
+// DecodeFrame decodes one complete SBC frame into S16LE PCM. The returned
+// slice is newly allocated and owned by the caller.
 func (d *Decoder) DecodeFrame(frame []byte) ([]byte, int, int, error) {
-	fi, err := parseHeader(frame)
+	pcm, rate, channels, err := d.decodeFrame(nil, frame)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	if fi.subbands != 8 {
-		return nil, 0, 0, errors.New("sbc: only 8-subband frames are supported")
+	return pcm, rate, channels, nil
+}
+
+// decodeFrame decodes one complete SBC frame and appends its S16LE PCM to
+// dst. On error dst is returned unchanged; every error is detected before any
+// PCM is written. Scratch state lives in d, so a frame allocates only when
+// dst must grow.
+func (d *Decoder) decodeFrame(dst, frame []byte) ([]byte, int, int, error) {
+	fi, err := parseHeader(frame)
+	if err != nil {
+		return dst, 0, 0, err
 	}
 	if fi.frameLen == 0 || len(frame) < fi.frameLen {
-		return nil, 0, 0, errors.New("sbc: short frame")
+		return dst, 0, 0, errors.New("sbc: short frame")
+	}
+	if err := d.checkBitpool(fi); err != nil {
+		return dst, 0, 0, err
 	}
 	if !d.started || d.rate != fi.rate || d.channels != fi.channels || d.subbands != fi.subbands {
 		d.reset(fi.rate, fi.channels, fi.subbands)
 	}
 	n := fi.subbands
 	ch := fi.channels
-	sf := make([]int8, ch*n)
-	pos := 4
-	if fi.mode == 3 {
-		fi.join = frame[pos]
-		pos++
-	}
-	scaleBytes := ch * n / 2
-	if pos+scaleBytes > fi.frameLen {
-		return nil, 0, 0, errors.New("sbc: short scale factors")
-	}
-	for i := 0; i < scaleBytes; i++ {
-		b := frame[pos]
-		pos++
-		sf[2*i] = int8(b >> 4)
-		sf[2*i+1] = int8(b & 0x0f)
+	sf := d.sf[:ch*n]
+	var br bitReader
+	if n == 8 {
+		// The join field and scale factors are octet-aligned.
+		pos := 4
+		if fi.mode == 3 {
+			fi.join = frame[pos]
+			pos++
+		}
+		scaleBytes := ch * n / 2
+		if pos+scaleBytes > fi.frameLen {
+			return dst, 0, 0, errors.New("sbc: short scale factors")
+		}
+		for i := 0; i < scaleBytes; i++ {
+			b := frame[pos]
+			pos++
+			sf[2*i] = int8(b >> 4)
+			sf[2*i+1] = int8(b & 0x0f)
+		}
+		br = newBitReader(frame[pos:fi.frameLen])
+	} else {
+		// Four subbands: a 4-bit join field puts the scale factors
+		// on nibble boundaries, so read the side information as bits.
+		joinBits := 0
+		if fi.mode == 3 {
+			joinBits = n
+		}
+		if 32+joinBits+4*len(sf) > 8*fi.frameLen {
+			return dst, 0, 0, errors.New("sbc: short scale factors")
+		}
+		br = newBitReader(frame[4:fi.frameLen])
+		if joinBits > 0 {
+			// Subband 0 in bit 7, as for 8 subbands.
+			j, _ := br.read(uint(joinBits))
+			fi.join = byte(j << (8 - joinBits))
+		}
+		for i := range sf {
+			v, _ := br.read(4)
+			sf[i] = int8(v)
+		}
 	}
 	bits, err := d.bitAllocation(fi, sf)
 	if err != nil {
-		return nil, 0, 0, err
+		return dst, 0, 0, err
 	}
-	br := bitReader{data: frame[pos:fi.frameLen]}
-	sub := make([]int32, fi.blocks*ch*n)
+	// Every element is written below before the synthesis reads it.
+	sub := d.sub[:fi.blocks*ch*n]
 	if fi.mode == 3 {
 		for blk := 0; blk < fi.blocks; blk++ {
 			base := blk * ch * n
@@ -51,14 +90,14 @@ func (d *Decoder) DecodeFrame(frame []byte) ([]byte, int, int, error) {
 			for sb := 0; sb < n; sb++ {
 				v, err := readDequant(&br, bits[sb], int(sf[sb]))
 				if err != nil {
-					return nil, 0, 0, err
+					return dst, 0, 0, err
 				}
 				sub[base+sb] = v
 			}
 			for sb := 0; sb < n; sb++ {
 				v, err := readDequant(&br, bits[n+sb], int(sf[n+sb]))
 				if err != nil {
-					return nil, 0, 0, err
+					return dst, 0, 0, err
 				}
 				if joint&0x80 != 0 {
 					mid := sub[base+sb]
@@ -76,17 +115,23 @@ func (d *Decoder) DecodeFrame(frame []byte) ([]byte, int, int, error) {
 			for i := 0; i < iter; i++ {
 				v, err := readDequant(&br, bits[i], int(sf[i]))
 				if err != nil {
-					return nil, 0, 0, err
+					return dst, 0, 0, err
 				}
 				sub[base+i] = v
 			}
 		}
 	}
-	pcm := make([]int16, fi.blocks*n*ch)
-	strideShift := uint(0)
-	if ch == 2 {
-		strideShift = 1
+	// All errors are behind us: append the frame's PCM to dst and synthesize
+	// straight into it, interleaving channels as S16LE.
+	start := len(dst)
+	size := fi.blocks * n * ch * 2
+	dst = slices.Grow(dst, size)[:start+size]
+	raw := dst[start:]
+	if n == 4 {
+		d.synthesize4(raw, sub, fi.blocks, ch)
+		return dst, fi.rate, ch, nil
 	}
+	var out [8]int16
 	for blk := 0; blk < fi.blocks; blk++ {
 		if d.offset == 0 {
 			n := len(d.filter[0])
@@ -99,21 +144,25 @@ func (d *Decoder) DecodeFrame(frame []byte) ([]byte, int, int, error) {
 			d.offset -= 8
 		}
 		for c := 0; c < ch; c++ {
-			src := sub[blk*ch*n+c*n : blk*ch*n+(c+1)*n]
-			in := d.filter[c][d.offset : d.offset+8]
-			dct2_8(in, src)
-			out := pcm[(blk*n)<<strideShift:]
-			if c == 1 {
-				out = out[1:]
+			src := (*[8]int32)(sub[(blk*ch+c)*n:])
+			// d.offset never exceeds len(filter)-80, so the window fits.
+			win := (*[80]int16)(d.filter[c][d.offset:])
+			dct2_8((*[8]int16)(win[:8]), src)
+			synthWindow80(&out, win)
+			if ch == 1 {
+				o := raw[blk*16:][:16]
+				for k, v := range out {
+					binary.LittleEndian.PutUint16(o[2*k:], uint16(v))
+				}
+			} else {
+				o := raw[blk*32+2*c:][:30]
+				for k, v := range out {
+					binary.LittleEndian.PutUint16(o[4*k:], uint16(v))
+				}
 			}
-			synthWindow80(out, d.filter[c][d.offset:], strideShift)
 		}
 	}
-	raw := make([]byte, len(pcm)*2)
-	for i, v := range pcm {
-		binary.LittleEndian.PutUint16(raw[i*2:], uint16(v))
-	}
-	return raw, fi.rate, ch, nil
+	return dst, fi.rate, ch, nil
 }
 
 func readDequant(br *bitReader, bits uint8, sf int) (int32, error) {
@@ -149,7 +198,7 @@ func scale32(x int32, n uint) int32 {
 
 func fixMul(k, x int32) int32 { return mul32hi(k, x) << 2 }
 
-func dct2_8(out []int16, in []int32) {
+func dct2_8(out *[8]int16, in *[8]int32) {
 	in0, in1, in2, in3 := in[0], in[1], in[2], in[3]
 	in4, in5, in6, in7 := in[4], in[5], in[6], in[7]
 	l00 := in0 + in7
@@ -200,19 +249,17 @@ func dct2_8(out []int16, in []int32) {
 	out[1] = int16(scale32(l07, 15))
 }
 
+// clip16 saturates to the int16 range. min/max compile to conditional
+// selects, so heavily clipped audio costs no branch mispredictions.
 func clip16(x int32) int32 {
-	if x > 32767 {
-		return 32767
-	}
-	if x < -32768 {
-		return -32768
-	}
-	return x
+	return min(max(x, -32768), 32767)
 }
 
 // synthWindow80 is the generated 80-tap synthesis window. The constants are
 // the A2DP prototype filter folded with the DCT scaling (Apache-2.0 Android).
-func synthWindow80(out []int16, buf []int16, strideShift uint) {
+// It writes the block's eight samples of one channel in output order; the
+// fixed-size arrays let the compiler drop every bounds check.
+func synthWindow80(out *[8]int16, buf *[80]int16) {
 	var a, b int32
 	b = 0
 	b += (int32(8235) * int32(buf[12])) >> 3
@@ -225,7 +272,7 @@ func synthWindow80(out []int16, buf []int16, strideShift uint) {
 	b += (int32(23167) * int32(buf[68])) >> 3
 	b += (int32(8235) * int32(buf[76])) >> 3
 	b /= 32768
-	out[0<<strideShift] = int16(clip16(b))
+	out[0] = int16(clip16(b))
 
 	a = 0
 	b = 0
@@ -250,9 +297,9 @@ func synthWindow80(out []int16, buf []int16, strideShift uint) {
 	a += (int32(12419) * int32(buf[75])) >> 4
 	b += (int32(8721) * int32(buf[75])) >> 7
 	a /= 32768
-	out[1<<strideShift] = int16(clip16(a))
+	out[1] = int16(clip16(a))
 	b /= 32768
-	out[7<<strideShift] = int16(clip16(b))
+	out[7] = int16(clip16(b))
 
 	a = 0
 	b = 0
@@ -277,9 +324,9 @@ func synthWindow80(out []int16, buf []int16, strideShift uint) {
 	a += (int32(9251) * int32(buf[74])) >> 4
 	b += (int32(8603) * int32(buf[74])) >> 6
 	a /= 32768
-	out[2<<strideShift] = int16(clip16(a))
+	out[2] = int16(clip16(a))
 	b /= 32768
-	out[6<<strideShift] = int16(clip16(b))
+	out[6] = int16(clip16(b))
 
 	a = 0
 	b = 0
@@ -304,9 +351,9 @@ func synthWindow80(out []int16, buf []int16, strideShift uint) {
 	a += (int32(26913) * int32(buf[73])) >> 6
 	b += (int32(26189) * int32(buf[73])) >> 7
 	a /= 32768
-	out[3<<strideShift] = int16(clip16(a))
+	out[3] = int16(clip16(a))
 	b /= 32768
-	out[5<<strideShift] = int16(clip16(b))
+	out[5] = int16(clip16(b))
 
 	a = 0
 	a += (int32(10445) * int32(buf[8])) >> 4
@@ -315,5 +362,5 @@ func synthWindow80(out []int16, buf []int16, strideShift uint) {
 	a += int32(10603) * int32(buf[56])
 	a += (int32(9539) * int32(buf[72])) >> 4
 	a /= 32768
-	out[4<<strideShift] = int16(clip16(a))
+	out[4] = int16(clip16(a))
 }

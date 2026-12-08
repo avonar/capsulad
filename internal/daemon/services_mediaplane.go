@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -409,10 +408,14 @@ func (s *routingService) WatchRouting(req *frameworkv1.WatchRoutingRequest, stre
 	if _, ok := s.d.resources[req.ResourceId]; !ok {
 		return status.Error(codes.NotFound, "unknown resource")
 	}
+	// Every router recompute of this resource closes the channel taken here.
+	// Taking it before reading the state means a change between the read
+	// and the wait is never missed; any burst of changes coalesces into one
+	// re-read of the current state, so a slow stream converges on the latest
+	// revision instead of replaying intermediate ones.
 	last := uint64(0)
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
 	for {
+		changed := s.d.routingChanged.wait(req.ResourceId)
 		sel, caps := s.d.router.State(req.ResourceId)
 		state := routingStateProto(sel, caps)
 		if state.Revision != last {
@@ -424,7 +427,7 @@ func (s *routingService) WatchRouting(req *frameworkv1.WatchRoutingRequest, stre
 		select {
 		case <-stream.Context().Done():
 			return nil
-		case <-ticker.C:
+		case <-changed:
 		}
 	}
 }
