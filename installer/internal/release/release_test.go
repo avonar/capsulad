@@ -1,6 +1,9 @@
 package release
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,6 +33,30 @@ func writeArtifact(t *testing.T, dir, rel string, data []byte) File {
 
 func marshalManifest(m *Manifest) ([]byte, error) {
 	return json.Marshal(m)
+}
+
+// writeAppArtifact writes a minimal but valid app package: a gzipped tar with
+// a root manifest.toml, which is what staging extracts presentation data from.
+func writeAppArtifact(t *testing.T, dir, rel, id, name, description string) File {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	body := []byte(fmt.Sprintf("id = %q\nname = %q\ndescription = %q\n", id, name, description))
+	hdr := &tar.Header{Name: "manifest.toml", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return writeArtifact(t, dir, rel, buf.Bytes())
 }
 
 func TestManifestParseAndValidate(t *testing.T) {
@@ -202,8 +229,8 @@ func TestFetchRejectsOversizeAndHashMismatch(t *testing.T) {
 func TestStageReleaseMergesPlatforms(t *testing.T) {
 	out := t.TempDir()
 	bundleRel := writeArtifact(t, out, "src/deploy-bundle.tar.gz", []byte("bundle"))
-	appARel := writeArtifact(t, out, "src/apps/org.capsulad.simon-0.1.0.tar.gz", []byte("simon"))
-	appBRel := writeArtifact(t, out, "src/apps/org.capsulad.radio-0.2.0.tar.gz", []byte("radio"))
+	appARel := writeAppArtifact(t, out, "src/apps/org.capsulad.simon-0.1.0.tar.gz", "org.capsulad.simon", "Simon Says", "A small game for the speaker")
+	appBRel := writeAppArtifact(t, out, "src/apps/org.capsulad.radio-0.2.0.tar.gz", "org.capsulad.radio", "Internet Radio", "Play internet radio stations")
 	bundle := filepath.Join(out, filepath.FromSlash(bundleRel.Path))
 	appA := filepath.Join(out, filepath.FromSlash(appARel.Path))
 	appB := filepath.Join(out, filepath.FromSlash(appBRel.Path))
@@ -251,7 +278,7 @@ func TestStageReleaseMergesPlatforms(t *testing.T) {
 func TestStageReleaseFlatAssets(t *testing.T) {
 	out := t.TempDir()
 	bundleRel := writeArtifact(t, out, "src/deploy-bundle.tar.gz", []byte("bundle"))
-	appRel := writeArtifact(t, out, "src/apps/org.capsulad.simon-0.1.0.tar.gz", []byte("simon"))
+	appRel := writeAppArtifact(t, out, "src/apps/org.capsulad.simon-0.1.0.tar.gz", "org.capsulad.simon", "Simon Says", "A small game for the speaker")
 	bundle := filepath.Join(out, filepath.FromSlash(bundleRel.Path))
 	app := filepath.Join(out, filepath.FromSlash(appRel.Path))
 
@@ -290,7 +317,7 @@ func TestStageReleaseFlatAssets(t *testing.T) {
 
 func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 	out := t.TempDir()
-	appRel := writeArtifact(t, out, "src/org.capsulad.simon-0.1.0.tar.gz", []byte("simon"))
+	appRel := writeAppArtifact(t, out, "src/org.capsulad.simon-0.1.0.tar.gz", "org.capsulad.simon", "Simon Says", "A small game for the speaker")
 	app := filepath.Join(out, filepath.FromSlash(appRel.Path))
 
 	m, err := StageApps(StageAppsOptions{
@@ -332,6 +359,107 @@ func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "rockchip-stock")); !os.IsNotExist(err) {
 		t.Fatalf("flat stage created a directory: %v", err)
+	}
+}
+
+func TestStageExtractsPackageMetadata(t *testing.T) {
+	out := t.TempDir()
+	bundleRel := writeArtifact(t, out, "src/deploy-bundle.tar.gz", []byte("bundle"))
+	appRel := writeAppArtifact(t, out, "src/apps/org.capsulad.simon-0.1.0.tar.gz",
+		"org.capsulad.simon", "Simon Says", "Repeat the growing sequence with the four side keys.")
+	bundle := filepath.Join(out, filepath.FromSlash(bundleRel.Path))
+	app := filepath.Join(out, filepath.FromSlash(appRel.Path))
+
+	if _, err := Stage(StageOptions{
+		Out: out, Version: "1.0.0", Platform: "rockchip-stock",
+		Bundle: bundle, Apps: []string{app},
+	}); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	meta, err := LoadAppsMetaFile(filepath.Join(out, AppsMetaFile))
+	if err != nil {
+		t.Fatalf("metadata: %v", err)
+	}
+	got, ok := meta.Lookup("org.capsulad.simon")
+	if !ok {
+		t.Fatalf("simon metadata missing: %+v", meta.Apps)
+	}
+	if got.Name != "Simon Says" || got.Description != "Repeat the growing sequence with the four side keys." {
+		t.Fatalf("simon metadata = %+v", got)
+	}
+
+	// A later flat staging run for another app merges without dropping it.
+	radioRel := writeAppArtifact(t, out, "src2/org.capsulad.radio-0.2.0.tar.gz",
+		"org.capsulad.radio", "Internet Radio", "Play internet radio stations.")
+	radio := filepath.Join(out, filepath.FromSlash(radioRel.Path))
+	if _, err := StageApps(StageAppsOptions{
+		Out: out, Version: "apps-1", Platform: "amlogic-stock", Libc: "gnu",
+		Apps: []string{radio}, Flat: true,
+	}); err != nil {
+		t.Fatalf("StageApps: %v", err)
+	}
+	meta, err = LoadAppsMetaFile(filepath.Join(out, AppsMetaFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := meta.Lookup("org.capsulad.simon"); !ok {
+		t.Fatalf("simon metadata was dropped: %+v", meta.Apps)
+	}
+	if got, ok := meta.Lookup("org.capsulad.radio"); !ok || got.Name != "Internet Radio" {
+		t.Fatalf("radio metadata = %+v (ok=%v)", got, ok)
+	}
+}
+
+func TestReadPackageMetaRejectsMalformedPackages(t *testing.T) {
+	dir := t.TempDir()
+	good := writeAppArtifact(t, dir, "src/org.capsulad.simon-0.1.0.tar.gz",
+		"org.capsulad.simon", "Simon Says", "Game")
+	if _, err := ReadPackageMeta(filepath.Join(dir, filepath.FromSlash(good.Path)), "org.capsulad.simon"); err != nil {
+		t.Fatalf("good package: %v", err)
+	}
+
+	plain := filepath.Join(dir, "org.capsulad.simon-0.1.0.tar.gz")
+	if err := os.WriteFile(plain, []byte("not a tarball"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPackageMeta(plain, "org.capsulad.simon"); err == nil {
+		t.Fatal("expected a non-archive error")
+	}
+
+	empty := writeAppArtifact(t, dir, "src/org.capsulad.radio-0.1.0.tar.gz",
+		"org.capsulad.radio", "Radio", "Stations")
+	if _, err := ReadPackageMeta(filepath.Join(dir, filepath.FromSlash(empty.Path)), "org.capsulad.simon"); err == nil {
+		t.Fatal("expected an ID mismatch error")
+	}
+}
+
+func TestFetchAppsMetaOptional(t *testing.T) {
+	payload := []byte(`{"schema":1,"apps":{"org.capsulad.simon":{"name":"Simon Says","description":"Game"}}}`)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/apps-meta.json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(payload)
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(srv.URL+"/", t.TempDir())
+	f.Client = srv.Client()
+	meta, found, err := f.FetchAppsMeta(context.Background())
+	if err != nil || !found {
+		t.Fatalf("FetchAppsMeta = %+v, %v, %v", meta, found, err)
+	}
+	if got, ok := meta.Lookup("org.capsulad.simon"); !ok || got.Name != "Simon Says" {
+		t.Fatalf("metadata = %+v (ok=%v)", got, ok)
+	}
+
+	missing := httptest.NewTLSServer(http.HandlerFunc(http.NotFound))
+	defer missing.Close()
+	g := NewFetcher(missing.URL+"/", t.TempDir())
+	g.Client = missing.Client()
+	if meta, found, err := g.FetchAppsMeta(context.Background()); err != nil || found || meta != nil {
+		t.Fatalf("missing sidecar = %+v, %v, %v", meta, found, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
@@ -238,13 +239,40 @@ func (m *model) syncSelects() {
 	}
 	m.wifiSelect.setItems(wifiItems, wifiIndex)
 
+	m.buildAppItems()
+}
+
+const (
+	appNameWidth = 18
+	appDescWidth = 56
+)
+
+// clipText keeps one menu row bounded. Package descriptions are full prose;
+// the selection screen only has room for a preview.
+func clipText(s string, width int) string {
+	s = cleanLine(s)
+	if width <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= width {
+		return s
+	}
+	cut := strings.TrimRight(ansi.Truncate(s, width-1, ""), " ")
+	if i := strings.LastIndex(cut, " "); i > 0 {
+		cut = cut[:i]
+	}
+	return cut + "…"
+}
+
+func (m *model) buildAppItems() {
 	appItems := make([]selectItem, len(install.Catalogue))
 	for i, a := range install.Catalogue {
+		name := clipText(m.appName(a), appNameWidth)
+		desc := clipText(m.appDescription(a), appDescWidth)
 		appItems[i] = selectItem{
-			title:   fmt.Sprintf("%-18s %s", a.Name, m.appDescription(a)),
+			title:   fmt.Sprintf("%-*s %s", appNameWidth, name, desc),
 			checked: m.appSelected[a.ID],
 		}
 	}
 	m.appsSelect.setItems(appItems, m.appIx)
-
 }

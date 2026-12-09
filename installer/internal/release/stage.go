@@ -67,6 +67,7 @@ func Stage(opts StageOptions) (*Manifest, error) {
 	}
 
 	entry := Platform{Label: Labels[opts.Platform], Bundle: bundle, Apps: []App{}}
+	meta := map[string]AppMeta{}
 	seen := map[string]bool{}
 	for _, src := range opts.Apps {
 		name := filepath.Base(src)
@@ -79,6 +80,11 @@ func Stage(opts StageOptions) (*Manifest, error) {
 			return nil, fmt.Errorf("stage-release: app %s supplied twice", id)
 		}
 		seen[id] = true
+		pm, err := ReadPackageMeta(src, id)
+		if err != nil {
+			return nil, fmt.Errorf("stage-release: app %s: %w", id, err)
+		}
+		meta[id] = pm
 		destName := name
 		destPath := opts.Platform + "/apps/" + name
 		if opts.Flat {
@@ -115,6 +121,9 @@ func Stage(opts StageOptions) (*Manifest, error) {
 	}
 	if err := writeManifest(manifestPath, m); err != nil {
 		return nil, err
+	}
+	if err := MergeAppsMetaFile(filepath.Join(root, AppsMetaFile), meta); err != nil {
+		return nil, fmt.Errorf("stage-release: metadata: %w", err)
 	}
 	return m, nil
 }

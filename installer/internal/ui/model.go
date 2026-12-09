@@ -18,6 +18,7 @@ import (
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
+	"capsulad/installer/internal/release"
 )
 
 // Options are the host-side flags. Empty values select the online defaults.
@@ -153,6 +154,7 @@ type opDoneMsg struct {
 	appsOff  []install.AppState
 	host     string
 	identity device.Identity
+	appMeta  map[string]release.AppMeta
 
 	deploy           *install.DeployResult
 	fingerprint      string
@@ -274,6 +276,7 @@ type model struct {
 
 	appSelected map[string]bool
 	appIx       int
+	appMeta     map[string]release.AppMeta
 	appResults  []install.AppResult
 	appError    string
 

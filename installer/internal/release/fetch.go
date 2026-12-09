@@ -72,6 +72,11 @@ func (f *Fetcher) AppsURL() string {
 	return strings.TrimRight(f.BaseURL, "/") + "/" + AppsFile
 }
 
+// AppsMetaURL is the optional package-metadata sidecar location.
+func (f *Fetcher) AppsMetaURL() string {
+	return strings.TrimRight(f.BaseURL, "/") + "/" + AppsMetaFile
+}
+
 // FetchManifest downloads release.json. Release manifests are small.
 func (f *Fetcher) FetchManifest(ctx context.Context) (*Manifest, error) {
 	data, err := f.fetchJSON(ctx, f.ManifestURL(), "release manifest")
@@ -89,6 +94,40 @@ func (f *Fetcher) FetchAppsManifest(ctx context.Context) (*AppsManifest, error) 
 		return nil, err
 	}
 	return LoadApps(data)
+}
+
+// FetchAppsMeta downloads the optional package-metadata sidecar. A channel that
+// predates the sidecar reports found=false with no error, so the caller keeps
+// its built-in descriptions instead of failing the installation.
+func (f *Fetcher) FetchAppsMeta(ctx context.Context) (*AppsMeta, bool, error) {
+	if err := f.checkScheme(); err != nil {
+		return nil, false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.AppsMetaURL(), nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("fetch app metadata: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("fetch app metadata: HTTP %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, false, fmt.Errorf("fetch app metadata: %w", err)
+	}
+	m, err := LoadAppsMeta(data)
+	if err != nil {
+		return nil, false, err
+	}
+	return m, true, nil
 }
 
 func (f *Fetcher) fetchJSON(ctx context.Context, url, label string) ([]byte, error) {

@@ -802,7 +802,7 @@ func (m *model) viewSummary(width int) string {
 	if len(m.appResults) > 0 {
 		b.WriteString("\n" + titleStyle.Render(m.cat.appsSectionHeading) + "\n")
 		for _, r := range m.appResults {
-			line := cleanLine(r.Name)
+			line := cleanLine(m.appResultName(r))
 			if r.Status == "installed" {
 				b.WriteString("  " + okStyle.Render("✓ ") + line + subtitleStyle.Render(" "+cleanLine(r.Version)) + "\n")
 			} else {

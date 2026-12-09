@@ -507,6 +507,7 @@ and app archives named by libc. Both gnu stock platforms share the gnu assets:
 ```text
 apps.json
 apps-<version>.json
+apps-meta.json
 gnu__org.capsulad.simon-1.1.0.tar.gz
 musl__org.capsulad.simon-1.1.0.tar.gz
 ```
@@ -542,11 +543,34 @@ malformed hashes and unsafe paths before fetching anything. The app archive is
 downloaded only after the core bundle; a missing app channel falls back to the
 core manifest's app list for compatibility.
 
+`apps-meta.json` is an optional sidecar beside `apps.json`. Staging extracts
+the `name` and `description` from each package's root `manifest.toml` into it,
+so the installer displays package text instead of a hardcoded catalogue. It is
+kept out of `apps.json` because shipped installers reject unknown fields there;
+an installer that predates the sidecar never requests it.
+
+```json
+{
+  "schema": 1,
+  "apps": {
+    "org.capsulad.simon": {
+      "name": "Simon Says",
+      "description": "Colour-and-tone memory game on the Capsula Mini: repeat the growing LED-ring sequence with the four side keys."
+    }
+  }
+}
+```
+
+The sidecar is advisory: a missing or invalid file leaves the installer's
+built-in labels in place, and the Russian catalogue remains a translation
+overlay because package manifests carry only one language.
+
 ### Offline trees
 
 With `-artifacts DIR`, a `release.json` at the root is used and every artifact is
 re-hashed before use. If `apps.json` is present beside it, that app channel is
-used; otherwise the core manifest's apps are used. If `release.json` is absent
+used; otherwise the core manifest's apps are used. `apps-meta.json` beside it
+supplies package labels when present. If `release.json` is absent
 the installer discovers the nested tree: each known platform directory must
 hold `deploy-bundle.tar.gz` (or exactly one other tarball) and may hold
 `apps/<id>-<version>.tar.gz`. Sizes and SHA-256 digests are computed locally;
@@ -577,6 +601,12 @@ credentials) `-password-stdin-base64`; build the bundle from the matching CLI
 revision. `stage-release`
 copies files; it never compiles or packages an app. `-apps` may be omitted for a
 bundle-only platform; the manifest then carries an empty app list.
+
+Both staging tools read each app archive's root `manifest.toml` and merge its
+`name` and `description` into `OUT/apps-meta.json`. An archive without a root
+manifest, with an ID that disagrees with its filename, or with a blank name
+fails staging instead of publishing an unlabelled app. A bundle-only staging
+run leaves the sidecar untouched.
 
 ## Security model
 

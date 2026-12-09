@@ -137,7 +137,7 @@ CI is split the same way:
 - `.github/workflows/release-core.yml` runs on `v*` tags and publishes `release.json`
   plus the four platform bundles as the repository's latest stable release.
 - `.github/workflows/release-apps.yml` runs on `apps-*` tags and updates the rolling
-  `apps` prerelease with `apps.json` and the libc-prefixed app archives.
+  `apps` prerelease with `apps.json`, `apps-meta.json` and the libc-prefixed app archives.
 - `.github/workflows/provenance-ci.yml` tests the Node verifier and deployment tooling, checks
   pins, and reproduces the prebuilt deployment archive.
 - `.github/workflows/provenance-deploy.yml` deploys the attested prebuilt verifier from the

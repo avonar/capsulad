@@ -113,6 +113,10 @@ jobs:
               case "$path" in */*) echo "nested asset: $path" >&2; exit 1;; esac
               test -f "dist/$path"
             done
+          jq -e '.schema == 1 and ([.apps[] | .name | length > 0] | all)' dist/apps-meta.json
+          jq -r '.apps | keys[]' dist/apps-meta.json | sort -u > /tmp/apps-meta.ids
+          jq -r '[.firmwares[].apps[].id] | unique[]' dist/apps.json | sort -u > /tmp/apps.ids
+          diff -u /tmp/apps.ids /tmp/apps-meta.ids
           cp dist/apps.json "dist/apps-$VERSION.json"
           tools/release.sh checksums --out dist
       - uses: actions/attest-build-provenance@v2
@@ -139,5 +143,6 @@ jobs:
           done
           gh release upload apps "dist/apps-$VERSION.json" --clobber
           gh release upload apps dist/apps.json --clobber
+          gh release upload apps dist/apps-meta.json --clobber
           gh release upload apps dist/SHA256SUMS --clobber
           test "$(gh release view apps --json isPrerelease --jq .isPrerelease)" = "true"

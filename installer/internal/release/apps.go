@@ -161,6 +161,7 @@ func StageApps(opts StageAppsOptions) (*AppsManifest, error) {
 	}
 
 	entry := AppPlatform{Label: Labels[opts.Platform], Apps: []App{}}
+	meta := map[string]AppMeta{}
 	seen := map[string]bool{}
 	for _, src := range opts.Apps {
 		name := filepath.Base(src)
@@ -173,6 +174,11 @@ func StageApps(opts StageAppsOptions) (*AppsManifest, error) {
 			return nil, fmt.Errorf("stage-apps: app %s supplied twice", id)
 		}
 		seen[id] = true
+		pm, err := ReadPackageMeta(src, id)
+		if err != nil {
+			return nil, fmt.Errorf("stage-apps: app %s: %w", id, err)
+		}
+		meta[id] = pm
 		destName := name
 		destPath := assetPrefix + name
 		if opts.Flat {
@@ -216,6 +222,9 @@ func StageApps(opts StageAppsOptions) (*AppsManifest, error) {
 	}
 	if err := writeAppsManifest(manifestPath, m); err != nil {
 		return nil, err
+	}
+	if err := MergeAppsMetaFile(filepath.Join(root, AppsMetaFile), meta); err != nil {
+		return nil, fmt.Errorf("stage-apps: metadata: %w", err)
 	}
 	return m, nil
 }

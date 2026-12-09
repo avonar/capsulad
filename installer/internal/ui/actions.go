@@ -769,11 +769,35 @@ func (m *model) platformLabel(p device.Platform) string {
 	return p.Label()
 }
 
+func (m *model) appName(a install.App) string {
+	if meta, ok := m.appMeta[a.ID]; ok && strings.TrimSpace(meta.Name) != "" {
+		return meta.Name
+	}
+	return a.Name
+}
+
 func (m *model) appDescription(a install.App) string {
+	// Package metadata is single-language; the Russian catalogue is a
+	// translation overlay on top of it. English uses the package text first.
+	if m.lang == langRU {
+		if s, ok := m.cat.appDescriptions[a.ID]; ok && s != "" {
+			return s
+		}
+	}
+	if meta, ok := m.appMeta[a.ID]; ok && strings.TrimSpace(meta.Description) != "" {
+		return meta.Description
+	}
 	if s, ok := m.cat.appDescriptions[a.ID]; ok {
 		return s
 	}
 	return a.Description
+}
+
+func (m *model) appResultName(r install.AppResult) string {
+	if meta, ok := m.appMeta[r.ID]; ok && strings.TrimSpace(meta.Name) != "" {
+		return meta.Name
+	}
+	return r.Name
 }
 
 func (m *model) recoveryAdvice(address, apSSID, apHint string) string {
@@ -1047,6 +1071,11 @@ func (m *model) prepareCmd() tea.Cmd {
 				res.err = err
 				return res
 			}
+			if meta, err := release.LoadAppsMetaFile(filepath.Join(opts.ArtifactsDir, release.AppsMetaFile)); err == nil {
+				res.appMeta = meta.Apps
+			} else if !os.IsNotExist(err) {
+				logf("app metadata unavailable (%v); using built-in descriptions", err)
+			}
 		} else {
 			f := release.NewFetcher(releaseBase(opts), opts.CacheDir)
 			f.Log = logf
@@ -1073,6 +1102,11 @@ func (m *model) prepareCmd() tea.Cmd {
 			if appErr == nil {
 				logf("app channel %s", appManifest.Version)
 				appProvider = release.NewRemoteAppsProvider(appFetcher, appManifest)
+				if meta, found, err := appFetcher.FetchAppsMeta(ctx); err != nil {
+					logf("app metadata unavailable (%v); using built-in descriptions", err)
+				} else if found {
+					res.appMeta = meta.Apps
+				}
 			}
 			provider, err = selectAppProvider(coreProvider, appProvider, appErr, opts.AppsURL != "" || opts.AppsTag != "")
 			if err != nil {
@@ -1648,6 +1682,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.passEditing = false
 		m.formIx = 0
 		m.forceInstall = false
+		m.appMeta = msg.appMeta
 		m.appResults = nil
 		m.appError = ""
 		m.marusia = install.MarusiaResult{}

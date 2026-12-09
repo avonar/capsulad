@@ -1395,6 +1395,59 @@ func TestCatalogsComplete(t *testing.T) {
 	}
 }
 
+func TestAppMetadataOverridesCatalogueText(t *testing.T) {
+	m := newModel(Options{})
+	radio, ok := install.AppByID("org.capsulad.radio")
+	if !ok {
+		t.Fatal("radio missing from catalogue")
+	}
+	m.appMeta = map[string]release.AppMeta{
+		"org.capsulad.radio": {Name: "Radio From Package", Description: "Full package description."},
+	}
+
+	if got := m.appName(radio); got != "Radio From Package" {
+		t.Fatalf("English name = %q", got)
+	}
+	if got := m.appDescription(radio); got != "Full package description." {
+		t.Fatalf("English description = %q", got)
+	}
+
+	m.lang = langRU
+	m.cat = catalogFor(langRU)
+	if got := m.appDescription(radio); got != "Воспроизведение интернет-радио" {
+		t.Fatalf("Russian description = %q", got)
+	}
+
+	// With no package metadata, the built-in catalogue remains the fallback.
+	m.appMeta = nil
+	if got := m.appDescription(radio); got != "Воспроизведение интернет-радио" {
+		t.Fatalf("Russian fallback = %q", got)
+	}
+	m.lang = langEN
+	m.cat = catalogFor(langEN)
+	if got := m.appDescription(radio); got != "Play internet radio stations" {
+		t.Fatalf("English fallback = %q", got)
+	}
+}
+
+func TestAppMenuRowsStayBounded(t *testing.T) {
+	m := newModel(Options{})
+	m.appMeta = map[string]release.AppMeta{
+		"org.capsulad.radio": {
+			Name:        "Internet Radio",
+			Description: "Internet radio player: keeps a station list, fetches and decodes one MP3 stream in-process through the shared capsulad network stack.",
+		},
+	}
+	radio, _ := install.AppByID("org.capsulad.radio")
+	got := clipText(m.appDescription(radio), appDescWidth)
+	if ansi.StringWidth(got) > appDescWidth {
+		t.Fatalf("menu description = %q (%d cells)", got, ansi.StringWidth(got))
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("long description was not clipped: %q", got)
+	}
+}
+
 func TestRussianRenderingAndInputPreserved(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 80, 30
