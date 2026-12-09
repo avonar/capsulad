@@ -38,7 +38,7 @@ installed copy. See [manifest.md](manifest.md#validation-summary).
 
 ## Provenance not provided, unverified or failed
 
-**Symptom** — app details or `app provenance <id>` reports **Not provided**, **Unverified** or
+**Symptom** — app details reports **Not provided**, **Unverified** or
 **Verification failed**, but the app installs and runs.
 
 - **Not provided** means no matching evidence was found, including an older first-party release
@@ -54,9 +54,10 @@ installed copy. See [manifest.md](manifest.md#validation-summary).
 - A modified or repacked first-party archive no longer matches its canonical digest and loses
   verification. Re-download the unmodified release asset.
 - Provenance does not block launch. A native package with no actually readable attached bundle
-  and no successful externally verified official evidence requires confirmation before installation. App-detail
-  snapshots are cache-only; use **Verify build provenance** or `app provenance <id>` to refresh.
-  An unreachable verifier is not a negative verdict. Audit independently with `gh attestation verify`
+  and no successful externally verified official evidence requires confirmation before installation.
+  App details only read the persisted install record; there is no manual recheck. Reinstall the
+  package to record a new outcome. An unreachable verifier is not a negative verdict. Audit
+  independently with `gh attestation verify`
   as shown in [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md#independent-audit).
 
 ## Native install requires confirmation
@@ -359,7 +360,6 @@ device's sandbox or hardware backends.
 | `last message repeated N times` in the log | N identical consecutive records were collapsed into this count; nothing else was hidden. |
 | `capsulad-cli -data-dir $D settings app <id>` | Current app settings and revision (masked values redacted). |
 | `capsulad-cli -data-dir $D settings show` | Device settings, including default apps and microphone state. |
-| `capsulad-cli -data-dir $D app provenance <id>` | Computed provenance status, detail, subject digest and, when verified, repository, workflow and commit; see [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md). |
 | `$D/capsulad.log` | Daemon `ERROR` records, each preceded by up to 20 records logged just before it — an app error's context holds that app's and the framework's records — bounded at 4 KiB per error and about 4 KiB of context per minute (`context omitted: budget exhausted` marks a withheld dump); absent with `-log-errors-to-disk=false`. Everything else, including most app output, is only in `capsulad-cli logs`, which reads the running daemon's memory and starts empty after a restart. |
 | `$D/app-settings/<app-id>/settings.json` | Stored settings and revision. |
 | `$D/apps/<app-id>` | Installed package tree. |

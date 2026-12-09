@@ -56,6 +56,7 @@ test('protocol statuses normalise to the catalogue mapping keys', () => {
   assert.equal(status('PROVENANCE_VERIFIED'), 'verified')
   assert.equal(status('PROVENANCE_VERIFICATION_FAILED'), 'verification failed')
   assert.equal(status('PROVENANCE_UNSUPPORTED_RUNTIME'), 'unsupported runtime')
+  assert.equal(status('PROVENANCE_BUILT_IN'), 'built in')
 })
 
 test('switching locale changes messages and locale-sensitive formatting', () => {
@@ -72,6 +73,7 @@ test('switching locale changes messages and locale-sensitive formatting', () => 
     assert.equal(i18n.global.t('diagnostics.runStates.failed'), 'Сбой')
     assert.equal(i18n.global.t('application.provenanceStatuses.verified'), 'Проверено')
     assert.equal(i18n.global.t('application.provenanceStatuses.verificationFailed'), 'Проверка не пройдена')
+    assert.equal(i18n.global.t('application.provenanceStatuses.builtIn'), 'Встроенное')
     // one / few / many, selected by vue-i18n's plural rule.
     assert.equal(i18n.global.t('training.missingWord', { count: 1 }, 1), 'ещё 1 запись слова активации')
     assert.equal(i18n.global.t('training.missingWord', { count: 3 }, 3), 'ещё 3 записи слова активации')

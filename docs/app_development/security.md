@@ -353,20 +353,21 @@ workflow = ".github/workflows/release.yml"
 ```
 
 The manifest only **declares** evidence; it is not a permission and never changes what an app may
-do. On an explicit App Details check or `capsulad-cli app provenance ID`,
-`ApplicationService.GetBinaryProvenance` computes the subject digest locally and asks the
-built-in online verifier to validate the attached bundle against the digest, `repository` and,
-when set, the exact `workflow`. Snapshot and watcher rebuilds are cache-only. The executable and
-package contents are never uploaded. The verifier origin is fixed at
-`https://capsulad-provenance.vercel.app` and compiled into the daemon and CLI; there is no flag,
-environment variable or data-directory file that changes or disables it. Official first-party
+do. While a package is staged for installation, the daemon computes the subject digest locally and
+asks the built-in online verifier to validate the attached bundle against the digest, `repository`
+and, when set, the exact `workflow`. The executable and package contents are never uploaded. The
+verdict is persisted with the installed identity; `ApplicationService.GetBinaryProvenance`,
+snapshots and watcher rebuilds only read that record and never recheck. The verifier origin is
+fixed at `https://capsulad-provenance.vercel.app` and compiled into the daemon and CLI; there is no
+flag, environment variable or data-directory file that changes or disables it. Official first-party
 packages need no declaration: their canonical archive digest is checked against evidence published
-by the official release workflow. Built-in Clock and Ring are checked against the core executable's
-attestation.
+by the official release workflow. Built-in Clock and Ring are compiled into the daemon and report
+the distinct `PROVENANCE_BUILT_IN` status instead of an online check.
 
 The daemon accepts an online verdict only if it is signed by the pinned verifier key and bound
 to the current request. Unsigned or unauthenticated responses are treated as unavailable;
-changing the signing policy invalidates the verified status of older receipts until rechecked.
+changing the signing policy invalidates the verified status of older receipts; reinstall the
+package to record a new outcome.
 
 The verifier verifies public-repository evidence against the Sigstore public-good root and
 private-repository evidence against GitHub's pinned private TUF root with an RFC 3161 timestamp.

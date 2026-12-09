@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
@@ -15,8 +16,10 @@ import (
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
-	"capsulad/internal/artifact"
 	"capsulad/internal/provenance"
 	"capsulad/internal/provenance/provenancetest"
 )
@@ -115,16 +118,6 @@ func writeOutcome(w http.ResponseWriter, req provenance.Request, status string, 
 	_ = provenancetest.WriteSignedJSON(w, daemonTestSigningKey, w.Header().Get(testNonceHeader), code, map[string]any{"status": status, "sha256": req.SHA256, "detail": "outcome " + status})
 }
 
-func shaFile(t *testing.T, path string) string {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
 func enableVerifier(t *testing.T, d *Daemon, rawURL string) {
 	t.Helper()
 	client, err := provenance.NewClientWithResponseKeyForTest(rawURL, &daemonTestSigningKey.PublicKey)
@@ -134,13 +127,23 @@ func enableVerifier(t *testing.T, d *Daemon, rawURL string) {
 	d.prov = client
 }
 
+func installForProvenance(t *testing.T, d *Daemon, id, version, marker string) string {
+	t.Helper()
+	dir := packageDirForTest(t, id, version, marker)
+	if _, err := installPackageDirForTest(t, d, context.Background(), dir); err != nil {
+		t.Fatalf("install %s: %v", id, err)
+	}
+	return dir
+}
+
 func TestBinaryProvenanceFirstPartyPackageUsesCanonicalDigest(t *testing.T) {
 	srv, rec := newVerifyServer(t)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
+	dir := installForProvenance(t, d, "test.probe", "2.0.0", "provenance")
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
 
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,11 +153,7 @@ func TestBinaryProvenanceFirstPartyPackageUsesCanonicalDigest(t *testing.T) {
 	if res.GetVerifiedRepository() != "m4l3vich/capsulad" || res.GetVerifiedCommitSha() == "" {
 		t.Fatalf("verified identity = %+v", res)
 	}
-	app, _ := d.reg.Get("test.probe")
-	want, err := artifact.Digest(app.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := packageDigestForTest(t, dir)
 	if got := rec.last(); got.Kind != provenance.KindFirstPartyApp || got.SHA256 != want ||
 		got.Repository != "" || got.Workflow != "" || got.Bundle != "" {
 		t.Fatalf("request = %+v, want first_party_app digest %s only", got, want)
@@ -163,7 +162,7 @@ func TestBinaryProvenanceFirstPartyPackageUsesCanonicalDigest(t *testing.T) {
 		t.Fatalf("subject = %s, want %s", res.GetSubjectSha256Hex(), want)
 	}
 
-	// A later watcher rebuild (refresh=false) must answer from cache.
+	// Snapshots are a read of the install record only: no new verifier traffic.
 	before := rec.count()
 	for range 3 {
 		if _, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"}); err != nil {
@@ -171,39 +170,28 @@ func TestBinaryProvenanceFirstPartyPackageUsesCanonicalDigest(t *testing.T) {
 		}
 	}
 	if rec.count() != before {
-		t.Fatalf("cache-only watcher issued %d network requests", rec.count()-before)
+		t.Fatalf("provenance read issued %d verifier requests", rec.count()-before)
 	}
 }
 
-func TestBinaryProvenanceBuiltinUsesRunningCoreDigest(t *testing.T) {
-	srv, rec := newVerifyServer(t, func(w http.ResponseWriter, req provenance.Request) {
-		writeVerified(w, req, "m4l3vich/capsulad", ".github/workflows/release-core.yml")
-	})
-	corePath := filepath.Join(t.TempDir(), "capsulad")
-	if err := os.WriteFile(corePath, []byte("running core image bytes"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) {
-		enableVerifier(t, d, srv.URL)
-		d.coreExecutable = corePath
-	})
+func TestBinaryProvenanceBuiltinIsSpecialStatus(t *testing.T) {
+	srv, rec := newVerifyServer(t)
+	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
 
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: clockAppID, Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: clockAppID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("status = %v, want VERIFIED (%s)", res.GetStatus(), res.GetDetail())
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_BUILT_IN {
+		t.Fatalf("builtin status = %v, want BUILT_IN (%s)", res.GetStatus(), res.GetDetail())
 	}
-	want := shaFile(t, corePath)
-	got := rec.last()
-	if got.Kind != provenance.KindFirstPartyCore || got.SHA256 != want || got.Repository != "" || got.Bundle != "" {
-		t.Fatalf("request = %+v, want first_party_core %s only", got, want)
+	if res.GetSubjectSha256Hex() != "" || res.GetVerifiedRepository() != "" {
+		t.Fatalf("builtin result claimed package evidence: %+v", res)
 	}
-	if res.GetSubjectSha256Hex() != want {
-		t.Fatalf("subject = %s, want %s", res.GetSubjectSha256Hex(), want)
+	if rec.count() != 0 {
+		t.Fatalf("builtin provenance contacted the verifier %d times", rec.count())
 	}
 }
 
@@ -234,8 +222,12 @@ workflow = ".github/workflows/release.yml"
 			files: map[string][]byte{"provenance/bundle.json": []byte(bundle)}})
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
+	dir := filepath.Join(d.cfg.AppsDir, "test.thirdparty")
+	if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir)); err != nil {
+		t.Fatal(err)
+	}
 
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.thirdparty", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.thirdparty"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +235,7 @@ workflow = ".github/workflows/release.yml"
 		t.Fatalf("status = %v, want VERIFIED (%s)", res.GetStatus(), res.GetDetail())
 	}
 	app, _ := d.reg.Get("test.thirdparty")
-	want := shaFile(t, filepath.Join(app.Dir, "app"))
+	want := sha256File(t, filepath.Join(app.Dir, "app"))
 	got := rec.last()
 	if got.Kind != provenance.KindGitHubAttestation || got.SHA256 != want || got.Repository != "owner/repo" ||
 		got.Workflow != ".github/workflows/release.yml" || got.Bundle != bundle {
@@ -292,12 +284,15 @@ repository = %q
 		t.Run(tc.name, func(t *testing.T) {
 			srv, rec := newVerifyServer(t)
 			manifest := []byte(fmt.Sprintf(base, tc.subject, tc.bundle, tc.repo))
-			files := tc.files
 			d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) },
-				appInstall{id: "test.bad", binaryName: "app", binaryPath: probe, manifest: manifest, files: files})
+				appInstall{id: "test.bad", binaryName: "app", binaryPath: probe, manifest: manifest, files: tc.files})
 			ctx := context.Background()
 			client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-			res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.bad", Refresh: true})
+			dir := filepath.Join(d.cfg.AppsDir, "test.bad")
+			if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir)); err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.bad"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -314,15 +309,13 @@ repository = %q
 func TestBinaryProvenanceNoEvidenceAndFailure(t *testing.T) {
 	srv, _ := newVerifyServer(t,
 		func(w http.ResponseWriter, req provenance.Request) { writeOutcome(w, req, "not_found", http.StatusOK) },
-		func(w http.ResponseWriter, req provenance.Request) {
-			writeOutcome(w, req, "verification_failed", http.StatusOK)
-		},
 	)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
+	installForProvenance(t, d, "test.probe", "2.0.0", "no evidence")
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
 
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,14 +323,13 @@ func TestBinaryProvenanceNoEvidenceAndFailure(t *testing.T) {
 		t.Fatalf("not_found mapped to %v, want NOT_PROVIDED", res.GetStatus())
 	}
 
-	// A replacement identity gets its own lookup; the scripted/declaration-free
-	// path still reports a completed failed verdict as a failure.
 	srv2, _ := newVerifyServer(t, func(w http.ResponseWriter, req provenance.Request) {
 		writeOutcome(w, req, "verification_failed", http.StatusOK)
 	})
 	d2, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv2.URL) })
+	installForProvenance(t, d2, "test.probe2", "1.0.0", "failure")
 	client2 := frameworkv1.NewApplicationServiceClient(dialTest(t, d2.cfg.SocketPath))
-	res2, err := client2.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res2, err := client2.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,29 +338,16 @@ func TestBinaryProvenanceNoEvidenceAndFailure(t *testing.T) {
 	}
 }
 
-func TestBinaryProvenanceOutageIsUnverifiedAndRefreshes(t *testing.T) {
-	var requests int
-	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req provenance.Request
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set(testNonceHeader, r.Header.Get(provenance.NonceHeader))
-		mu.Lock()
-		requests++
-		n := requests
-		mu.Unlock()
-		if n == 1 {
-			writeOutcome(w, req, "unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		writeVerified(w, req, "m4l3vich/capsulad", ".github/workflows/release-apps.yml")
-	}))
-	defer srv.Close()
+func TestBinaryProvenanceOutageIsUnverifiedAndPersisted(t *testing.T) {
+	srv, _ := newVerifyServer(t, func(w http.ResponseWriter, req provenance.Request) {
+		writeOutcome(w, req, "unavailable", http.StatusServiceUnavailable)
+	})
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
+	installForProvenance(t, d, "test.probe", "2.0.0", "outage")
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
 
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,110 +357,50 @@ func TestBinaryProvenanceOutageIsUnverifiedAndRefreshes(t *testing.T) {
 	if res.GetSubjectSha256Hex() == "" {
 		t.Fatal("outage result lost the computed subject digest")
 	}
-	mu.Lock()
-	afterFirst := requests
-	mu.Unlock()
-
-	// Watcher rebuilds use the cached outage and must not issue traffic.
-	for range 3 {
-		if _, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mu.Lock()
-	if requests != afterFirst {
-		t.Fatalf("cached unavailable result caused %d extra requests", requests-afterFirst)
-	}
-	mu.Unlock()
-
-	// An explicit refresh retries after the cached outage and can recover.
-	res, err = client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	store, err := provenance.OpenReceiptStore(d.cfg.DataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("refresh after outage = %v (%s), want VERIFIED", res.GetStatus(), res.GetDetail())
+	if r, ok := store.Get("test.probe"); !ok || r.Status != provenance.InstallUnavailable {
+		t.Fatalf("outage receipt = %+v ok=%v, want a persisted unavailable outcome", r, ok)
 	}
 }
 
-func TestBinaryProvenanceReplacementCannotReuseEvidence(t *testing.T) {
+func TestBinaryProvenanceReplacementUsesNewInstallRecord(t *testing.T) {
 	srv, rec := newVerifyServer(t)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
+	first := installForProvenance(t, d, "test.probe", "2.0.0", "first")
+	firstDigest := rec.last().SHA256
+	if firstDigest != packageDigestForTest(t, first) {
+		t.Fatalf("first request digest = %s", firstDigest)
+	}
+	second := installForProvenance(t, d, "test.probe", "3.0.0", "second")
+	secondDigest := packageDigestForTest(t, second)
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("initial status = %v", res.GetStatus())
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetSubjectSha256Hex() != secondDigest {
+		t.Fatalf("replacement result = %v subject=%s, want verified %s", res, res.GetSubjectSha256Hex(), secondDigest)
 	}
-	firstDigest := rec.last().SHA256
-
-	dir := packageDirForTest(t, "test.probe", "2.0.0", "replacement bytes")
-	if _, err := installPackageDirForTest(t, d, ctx, dir); err != nil {
-		t.Fatal(err)
-	}
-
-	// A watcher rebuild must not return the old verified verdict or hash the
-	// replacement implicitly; it reports that this identity is unchecked.
-	res, err = client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	appNow, ok := d.reg.Get("test.probe")
-	if !ok {
-		t.Fatal("replacement missing")
-	}
-	wantNow, derr := artifact.Digest(appNow.Dir)
-	if derr != nil {
-		t.Fatal(derr)
-	}
-	if res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED && res.GetSubjectSha256Hex() != wantNow {
-		t.Fatal("stale verified result survived a package replacement")
-	}
-	if res.GetSubjectSha256Hex() != wantNow {
-		t.Fatalf("replacement result subject %s, want fresh digest %s", res.GetSubjectSha256Hex(), wantNow)
-	}
-
-	res, err = client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("replacement refresh = %v (%s)", res.GetStatus(), res.GetDetail())
-	}
-	app, _ := d.reg.Get("test.probe")
-	want, err := artifact.Digest(app.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec.last().SHA256 != want || rec.last().SHA256 == firstDigest {
-		t.Fatalf("replacement request digest = %s, want new %s (old %s)", rec.last().SHA256, want, firstDigest)
+	if rec.last().SHA256 != secondDigest || secondDigest == firstDigest {
+		t.Fatalf("replacement request digest = %s, want new %s (old %s)", rec.last().SHA256, secondDigest, firstDigest)
 	}
 }
 
-func TestBinaryProvenanceWithoutVerifierIsVisibleToCacheOnlyRead(t *testing.T) {
+func TestBinaryProvenanceWithoutVerifierIsPersistedUnverified(t *testing.T) {
 	d, _, _ := newTestDaemon(t)
+	installForProvenance(t, d, "test.probe", "2.0.0", "no verifier")
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe", Refresh: true})
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "unavailable") {
-		t.Fatalf("explicit check = %v (%s)", res.GetStatus(), res.GetDetail())
-	}
-	// The Web UI follows the explicit command with a cache-only snapshot. That
-	// read must show the same reason instead of the "not checked yet"
-	// placeholder, or the button appears to do nothing.
-	cached, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cached.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || cached.GetDetail() != res.GetDetail() {
-		t.Fatalf("cache-only read = %v (%s), want %q", cached.GetStatus(), cached.GetDetail(), res.GetDetail())
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || res.GetDetail() == "" {
+		t.Fatalf("install without verifier = %v (%s)", res.GetStatus(), res.GetDetail())
 	}
 }
 
@@ -517,7 +436,11 @@ path = "main.js"
 				appInstall{id: "test.script", binaryName: "main.js", binaryPath: script, manifest: manifest})
 			ctx := context.Background()
 			client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-			res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.script", Refresh: true})
+			dir := filepath.Join(d.cfg.AppsDir, "test.script")
+			if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir)); err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.script"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -558,7 +481,11 @@ repository = "owner/repo"
 			files: map[string][]byte{"bundle.json": []byte(bundle)}})
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.identity", Refresh: true})
+	dir := filepath.Join(d.cfg.AppsDir, "test.identity")
+	if _, err := d.InstallPackageStream(ctx, bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.identity"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,19 +497,38 @@ repository = "owner/repo"
 	}
 }
 
-func TestBinaryProvenanceWatcherWithoutCacheDoesNotContactVerifier(t *testing.T) {
+func TestBinaryProvenanceMissingRecordDoesNotContactVerifier(t *testing.T) {
 	srv, rec := newVerifyServer(t)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
 	ctx := context.Background()
 	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
+	// A package that was never installed through the daemon has no receipt.
 	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "not been checked") {
-		t.Fatalf("cache-only miss = %v (%s)", res.GetStatus(), res.GetDetail())
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "no install provenance record") {
+		t.Fatalf("missing record = %v (%s)", res.GetStatus(), res.GetDetail())
 	}
 	if rec.count() != 0 {
-		t.Fatalf("cache-only miss issued %d verifier requests", rec.count())
+		t.Fatalf("missing record issued %d verifier requests", rec.count())
 	}
+}
+
+func TestBinaryProvenanceUnknownApp(t *testing.T) {
+	d, _, _ := newTestDaemon(t)
+	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
+	if _, err := client.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.absent"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("unknown application = %v, want NotFound", err)
+	}
+}
+
+func sha256File(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

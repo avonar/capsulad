@@ -30,13 +30,14 @@ It does **not** prove that:
 - the device actually received or executed the bytes the attestation covers;
 - the verifier host ran the code, or that it cannot selectively withhold a valid result.
 
-First-party app archives, built-in Clock/Ring, and third-party native binaries are covered
-differently:
+First-party app archives and third-party native binaries are covered differently. Built-in
+applications are not installed packages and report a separate `PROVENANCE_BUILT_IN` status instead
+of an online check:
 
 | Kind | What the digest covers | Evidence source |
 |---|---|---|
 | `first_party_app` | The canonical `.tar.gz` package archive published in the official app channel. | Build attestations published by this repository's app release workflow. |
-| `first_party_core` | The exact `capsulad` core executable; built-in Clock and Ring run inside it. | Build attestations published by this repository's core release workflow. |
+| `first_party_core` | The exact `capsulad` core executable. Supported by the verifier protocol but no longer requested by the daemon. | Build attestations published by this repository's core release workflow. |
 | `github_attestation` | A native executable declared by a third-party package. | The Sigstore bundle attached to the request by the package. |
 
 Official first-party packages are identified by the canonical archive hash, not by a filename,
@@ -281,26 +282,17 @@ unavailability, never as a verdict. The fixed origin selects where requests go; 
 or override the trusted key. The client constructor still accepts plain HTTP only for a loopback
 test verifier; the production origin is never plain HTTP.
 
-All Web `TOPIC_APPLICATION` snapshots and their watcher rebuilds are cache-only: they read the
-identity-bound result and never contact the verifier. App Details exposes a **Verify build
-provenance** button that sends the allowlisted `verify_provenance` WebSocket command, shows a
-cancellable pending state, and requests one bounded fresh check. A successful check returns the
-`provenance_checked` view, which the client announces directly, and then refreshes a cache-only
-snapshot so the badge follows the installed identity. An explicit check always commits its verdict
-to the identity-bound cache, including an unavailable or defensive no-verifier verdict, so the
-snapshot shows the result instead of the previous placeholder. If the installed identity is
-replaced or a newer check supersedes it before commit, the RPC returns `Aborted` and commits no
-verdict; the caller checks again. A caller that joins an in-flight check gets that check's
-committed verdict, or `Aborted` if it committed none. Watcher rebuilds carry ordered revisions, so
-a stale rebuild cannot replace a newer snapshot in the browser.
-`capsulad-cli app provenance ID` is the other explicit check. `refresh=true` always requests a
-fresh bounded check, with a singleflight shared by concurrent callers; `refresh=false` never waits
-on an in-flight verifier. A
-supervised app calling `GetBinaryProvenance` is served from cache even if it sets `refresh`. App
-launch and other lifecycle actions never wait for the public verifier; the bounded install-time
-check described below is the one exception.
+Provenance is checked once, while a package is staged for installation, and the verdict is
+persisted with the installed identity. There is no manual verification action: App Details,
+`TOPIC_APPLICATION` snapshots and their watcher rebuilds read the persisted install record only
+and never contact the verifier. The framework `GetBinaryProvenance` RPC is a read-only accessor
+with no refresh control, and `capsulad-cli` exposes no provenance command. A package that has no
+record (for example, one installed by copying files into the apps directory outside the daemon)
+reads as unverified; reinstall it through the normal install path to record evidence. App launch
+and other lifecycle actions never wait for the public verifier; the bounded install-time check
+described below is the only online check.
 
-The status vocabulary is unchanged, and the mapping from the verifier response is:
+The install-time mapping from the verifier response is:
 
 | Verifier result | Reported status |
 |---|---|
@@ -309,8 +301,8 @@ The status vocabulary is unchanged, and the mapping from the verifier response i
 | `verification_failed` | `PROVENANCE_VERIFICATION_FAILED` |
 | `unavailable`, timeout, invalid response | `PROVENANCE_UNVERIFIED` |
 | verifier unavailable in this build | `PROVENANCE_UNVERIFIED` |
-| first-party subject or archive unreadable | `PROVENANCE_UNVERIFIED` |
 | declared third-party subject or bundle unreadable | `PROVENANCE_VERIFICATION_FAILED` |
+| compiled-in application | `PROVENANCE_BUILT_IN` |
 
 A native package that declares evidence commits to it: if its declared bundle is missing,
 unreadable or not Sigstore-shaped, or its `subject` is not the native entrypoint the launcher
@@ -319,10 +311,9 @@ declaration is still checked as an official first-party archive, so an unofficia
 not provided. `PROVENANCE_UNSUPPORTED_RUNTIME` remains reserved for a runtime to which no evidence
 rule applies; the current first-party archive check covers released script packages too.
 
-Built-in Clock and Ring report against the exact core executable that contains them. Their
-evidence exists only for releases built after the core workflow added core-binary attestations.
-An older core, or one with no published matching subject, reports `PROVENANCE_NOT_PROVIDED`; the
-built-ins still run.
+Built-in Clock and Ring are compiled into `capsulad`. They have no package install record and
+report `PROVENANCE_BUILT_IN`, identifying them as covered by the running core binary rather than
+by per-app evidence. No verifier lookup is made for them, and the built-ins still run.
 
 For a third-party native app, the daemon reads the executable only to compute its SHA-256 locally.
 It sends the digest, the declared repository and workflow, and the bundle text declared in
@@ -368,7 +359,7 @@ restart the app ID, version and canonical digest are checked locally in the back
 installed tree before display; startup does not contact the verifier.
 Stored verified evidence is bound to the verifier origin and the pinned response signing policy.
 Changing that origin or signing key, or upgrading from unsigned receipts, downgrades the saved
-verdict to unverified. Run a fresh check to replace it.
+verdict to unverified. Reinstalling the package records a fresh outcome.
 Deploy the signed API before rolling out clients that require it. A signing-key rotation must
 be coordinated with a client release that pins the replacement key.
 The record survives a daemon restart and a device reboot and is never reused for different bytes:
@@ -376,8 +367,6 @@ The record survives a daemon restart and a device reboot and is never reused for
 - replacing an app, including reinstalling the same ID and version with different bytes,
   invalidates the previous record;
 - uninstalling removes it with the app.
-
-An explicit manual refresh can recheck the currently installed identity.
 
 App-details snapshots and watcher rebuilds read the record for the currently installed identity
 and never contact the verifier. Evidence cannot move to a package that was installed later under
@@ -477,7 +466,7 @@ A verifier timeout or outage yields unverified, not a negative verdict. Cancelli
 install before commit leaves the previous installation untouched. Only the missing-evidence
 condition above requires confirmation.
 
-Remote evidence remains limited in the same way as a manual check. A successful attestation binds
+Remote evidence is limited. A successful attestation binds
 a digest to a GitHub build identity; it does not audit the source for safety, prove the build
 workflow is honest, or say what the program does when launched. The install-time record is
 evidence about the artifact that was installed, not a runtime proof or a sandbox decision.
@@ -652,14 +641,11 @@ fields are the deployment's own record.
   from a validated attestation. The daemon accepts at most 768 KiB of raw bundle, hashes at most
   256 MiB of executable and bounds one internal hash-plus-HTTP check at 12 s, with two checks
   globally and one in flight per app. Both the daemon and the public handler cap each POST body at
-  1 MiB, and the daemon caps its response read at 256 KiB. The explicit Web command uses a 20 s
-  timeout and the CLI uses a 25 s gRPC deadline; the unrelated 15 s Web snapshot request timeout
-  is not a verification budget. The install-time check is bounded by its install call and the
-  verifier client's request timeout, not by those manual-check deadlines. A caller that goes away
-  ends the check without a verdict; if the internal budget expires while the caller is still
-  there, the result is `PROVENANCE_UNVERIFIED`, never a negative verdict. Cache-only snapshots
-  return the latest cached result and never retry it; an explicit check always re-evaluates and
-  replaces that result.
+  1 MiB, and the daemon caps its response read at 256 KiB. The install-time check is bounded by
+  its install call and the verifier client's request timeout. A caller that goes away ends the
+  check without a verdict; if the internal budget expires while the caller is still there, the
+  result is `PROVENANCE_UNVERIFIED`, never a negative verdict. Snapshots return the persisted
+  result and never retry it; reinstalling the package is the only way to produce a new outcome.
 - GitHub and Sigstore availability, rate limits and trusted-root rotation can make a check
   `unavailable`. The device treats that as unverified, never as verified and never as a hard
   failure.

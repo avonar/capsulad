@@ -263,16 +263,14 @@ type Daemon struct {
 	websec      *websecurity.Store
 
 	// prov is nil when no verifier origin is configured. provCache binds each
-	// result to the registry's current *App, so a replacement can never reuse
-	// evidence computed for different bytes, and provSem bounds concurrent
-	// hashing/online work across all callers (apps can read this RPC).
-	provReceipts   *provenance.ReceiptStore
-	prov           *provenance.Client
-	provSem        chan struct{}
-	provMu         sync.Mutex
-	provCache      map[string]*provCacheEntry
-	provTimeout    time.Duration
-	coreExecutable string
+	// install-time result to the registry's current *App, so a replacement can
+	// never reuse evidence computed for different bytes, and provSem bounds
+	// concurrent install-time hashing/online work across all callers.
+	provReceipts *provenance.ReceiptStore
+	prov         *provenance.Client
+	provSem      chan struct{}
+	provMu       sync.Mutex
+	provCache    map[string]*provCacheEntry
 
 	// pkgMu serialises starting an application against replacing or removing
 	// its package. One lock, not one per app: the registry rescan a package
@@ -542,7 +540,6 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		physicalMicKnown: !cfg.Profile.Input.PhysicalMicSwitch,
 		provSem:          make(chan struct{}, provenanceConcurrency),
 		provCache:        map[string]*provCacheEntry{},
-		provTimeout:      provenanceRequestTimeout,
 	}
 	if cfg.ProvenanceVerifier != "" {
 		verifier, err := provenance.NewClient(cfg.ProvenanceVerifier)
@@ -551,11 +548,6 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		} else {
 			d.prov = verifier
 		}
-	}
-	if path, err := runningExecutablePath(); err == nil {
-		d.coreExecutable = path
-	} else {
-		logs.Warnf("provenance", "", "core executable unavailable: %v", err)
 	}
 	if cfg.Profile.LED.StockVolumeAnimation != "" {
 		d.stockVolume, err = loadStockVolumeAnimation(

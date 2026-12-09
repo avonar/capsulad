@@ -93,14 +93,14 @@ Core bundles install `lib/capsulad-waketrain`; the daemon starts it only for tra
 from a build directory with a separate data directory, pass `-wakeword-trainer "$PWD/build/lib/capsulad-waketrain"`.
 
 Build provenance verification uses the built-in online verifier in `provenance/` at the fixed
-origin `https://capsulad-provenance.vercel.app`. The Web UI and
-`capsulad-cli app provenance` report a status and detail for installed apps: official first-party
-archives are checked by their canonical digest, built-in Clock/Ring by the core executable's
-attestation, and a native package by the bundle declared in its `[github_attestation]` table. The
-verifier is not a launch or safety gate. Installs check the staged package before commit and
-retain the result for that exact installation across restart. Native
-packages without an actually readable attached bundle or successfully verified official evidence
-also require explicit confirmation; direct non-interactive CLI installs require `-allow-unattested`. See
+origin `https://capsulad-provenance.vercel.app`. Installs check the staged package once before
+commit and retain the result for that exact installation across restart: official first-party
+archives are checked by their canonical digest and a native package by the bundle declared in its
+`[github_attestation]` table. App details and `GetBinaryProvenance` only read that record; there
+is no manual recheck command. Built-in Clock/Ring report a distinct built-in status and are not
+checked online. The verifier is not a launch or safety gate. Native packages without an actually
+readable attached bundle or successfully verified official evidence also require explicit
+confirmation; direct non-interactive CLI installs require `-allow-unattested`. See
 [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md) for the service setup, install protocol and audit.
 
 ### Local builds for the installer
@@ -999,7 +999,9 @@ stream, which the Web UI log view also uses); it does not survive a daemon resta
 
 Build provenance verification always uses the fixed HTTPS origin
 `https://capsulad-provenance.vercel.app`; there is no flag, environment variable or data-directory
-file that changes or disables it. The daemon and the CLI compile in the same origin.
+file that changes or disables it. The daemon and the CLI compile in the same origin. The only
+online check is the one made while a package is installed; Web snapshots and
+`GetBinaryProvenance` read the persisted receipt.
 
 `-single-app <app-id>` is a launch policy for a dedicated speaker deployment: the daemon
 starts that application at boot — even when its manifest does not set `start_on_boot` or

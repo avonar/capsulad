@@ -144,7 +144,6 @@ Commands:
   app start ID [NAME=VALUE ...]  launch or deliver an invocation
   app stop RUN_ID                request graceful stop
   app runs [ID]                  list supervised runs
-  app provenance ID              check build provenance (uses the built-in online verifier)
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
@@ -353,7 +352,7 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: capsulad-cli app <list|install|package|remove|start|stop|runs|provenance>")
+		return fmt.Errorf("usage: capsulad-cli app <list|install|package|remove|start|stop|runs>")
 	}
 	sub := args[0]
 	args = args[1:]
@@ -388,14 +387,7 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 		return err
 	}
 	defer conn.Close()
-	// An explicit provenance check can hash a large package and wait for the
-	// verifier, so it gets a deadline longer than the daemon's internal 12 s
-	// budget. Other app commands stay at the short control-plane deadline.
-	appTimeout := 8 * time.Second
-	if sub == "provenance" {
-		appTimeout = 25 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), appTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	appsvc := frameworkv1.NewApplicationServiceClient(conn)
 	switch sub {
@@ -448,30 +440,6 @@ func runApp(args []string, dataDir, socket, nativeLibDir string) error {
 			return err
 		}
 		fmt.Printf("stop requested: %v\n", res.Requested)
-		return nil
-	case "provenance":
-		if len(args) == 0 {
-			return fmt.Errorf("usage: capsulad-cli app provenance ID")
-		}
-		// This is an explicit operator check, so allow one bounded verifier
-		// lookup even when the Web UI last cached an unavailable outcome.
-		res, err := appsvc.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: args[0], Refresh: true})
-		if err != nil {
-			return err
-		}
-		fmt.Printf("%s: %s\n%s\n", res.AppId, res.Status, res.Detail)
-		if res.SubjectSha256Hex != "" {
-			fmt.Printf("subject sha256: %s\n", res.SubjectSha256Hex)
-		}
-		if res.VerifiedRepository != "" {
-			fmt.Printf("repository: %s\n", res.VerifiedRepository)
-		}
-		if res.VerifiedWorkflow != "" {
-			fmt.Printf("workflow: %s\n", res.VerifiedWorkflow)
-		}
-		if res.VerifiedCommitSha != "" {
-			fmt.Printf("commit: %s\n", res.VerifiedCommitSha)
-		}
 		return nil
 	default:
 		return fmt.Errorf("unknown app command %q", sub)

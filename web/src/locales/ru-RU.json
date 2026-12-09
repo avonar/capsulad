@@ -615,6 +615,7 @@
       "unverified": "Не проверено",
       "unsupportedRuntime": "Неподдерживаемая среда выполнения",
       "notProvided": "Не предоставлено",
+      "builtIn": "Встроенное",
       "unspecified": "Не указано"
     },
     "subjectSha": "SHA-256 субъекта",
@@ -634,11 +635,6 @@
     "defaultRole": "по умолчанию: {role}",
     "runsInBackground": "работает в фоне",
     "settingsFrameTitle": "Настройки {name}",
-    "verifyProvenance": "Проверить происхождение сборки",
-    "verifyingProvenance": "Проверка происхождения сборки…",
-    "provenanceCheckResult": "Происхождение сборки: {status}",
-    "provenanceCheckIncomplete": "Проверка происхождения сборки завершена, но результат не удалось отобразить",
-    "verifyProvenanceFailed": "Не удалось проверить происхождение сборки"
   },
   "install": {
     "title": "Установить приложение",

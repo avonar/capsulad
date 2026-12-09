@@ -197,8 +197,8 @@ A successful install records the outcome outside the package directory, bound to
 canonical digest of the installed tree. The record survives a daemon restart and a device reboot.
 Replacing the app with different bytes — including reinstalling the same ID and version —
 invalidates the previous record, and uninstalling removes it. App details display the applicable
-record without network access; `capsulad-cli app provenance ID` requests a fresh check. Evidence
-is never reused for a later package.
+record without network access. There is no manual recheck; reinstalling the package records a new
+outcome. Evidence is never reused for a later package.
 
 A native executable package requires an explicit confirmation when the exact staged artifact has
 no actually readable attached `[github_attestation]` bundle and no successful externally verified

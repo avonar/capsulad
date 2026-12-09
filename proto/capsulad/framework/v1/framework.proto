@@ -897,6 +897,9 @@ enum ProvenanceStatus {
   PROVENANCE_VERIFICATION_FAILED = 3;
   PROVENANCE_UNVERIFIED = 4;
   PROVENANCE_UNSUPPORTED_RUNTIME = 5;
+  // Compiled into capsulad. Such an app has no package install, so its
+  // provenance is the core binary itself rather than a per-app record.
+  PROVENANCE_BUILT_IN = 6;
 }
 message BinaryProvenanceResult {
   string app_id = 1;
@@ -912,10 +915,10 @@ message BinaryProvenanceResult {
 }
 message GetBinaryProvenanceRequest {
   string app_id = 1;
-  // An explicit administrator refresh rechecks the installed bytes. With
-  // refresh false the daemon returns cached evidence without network access.
-  // Supervised apps can read the cache but cannot trigger an online check.
-  bool refresh = 2;
+  // Removed: provenance is checked once at install and never refreshed through
+  // this read. The daemon answers from the persisted install record.
+  reserved 2;
+  reserved "refresh";
 }
 
 message AppArgumentInfo {

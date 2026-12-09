@@ -382,8 +382,12 @@ repository = "example/app"
 			}
 			continue
 		}
-		if result.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || result.GetSubjectSha256Hex() != "" {
-			t.Fatalf("%s: expected unchecked provenance, got %v", id, result)
+		wantStatus := frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED
+		if id == clockAppID {
+			wantStatus = frameworkv1.ProvenanceStatus_PROVENANCE_BUILT_IN
+		}
+		if result.GetStatus() != wantStatus || result.GetSubjectSha256Hex() != "" {
+			t.Fatalf("%s: expected %v, got %v", id, wantStatus, result)
 		}
 	}
 	if _, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.absent"}); status.Code(err) != codes.NotFound {

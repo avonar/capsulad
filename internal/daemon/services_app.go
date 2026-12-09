@@ -61,16 +61,7 @@ func (s *applicationService) ListRuntimes(ctx context.Context, _ *frameworkv1.Li
 }
 
 func (s *applicationService) GetBinaryProvenance(ctx context.Context, req *frameworkv1.GetBinaryProvenanceRequest) (*frameworkv1.BinaryProvenanceResult, error) {
-	refresh := req.GetRefresh()
-	if refresh {
-		// Supervised apps may read a cached result but never trigger hashing or
-		// online lookups; an explicit check is an operator action. The Web UI
-		// backend and CLI are administrator connections and keep refresh.
-		if _, isApp := s.d.applicationCaller(ctx); isApp {
-			refresh = false
-		}
-	}
-	return s.d.binaryProvenance(ctx, req.GetAppId(), refresh)
+	return s.d.binaryProvenance(ctx, req.GetAppId())
 }
 
 func (s *applicationService) Launch(ctx context.Context, req *frameworkv1.LaunchRequest) (*frameworkv1.LaunchResult, error) {

@@ -41,8 +41,8 @@ func receiptResult(r provenance.Receipt) *frameworkv1.BinaryProvenanceResult {
 	if r.Status == provenance.InstallNotConfigured {
 		// Receipts written before the verifier became built in carry the old
 		// "not configured" wording; it no longer describes anything the user
-		// can change.
-		detail = "this installation was not checked online; select Verify to check now"
+		// can change and there is no manual recheck to offer.
+		detail = "this installation has no online provenance record; reinstall the app to check it again"
 	}
 	return &frameworkv1.BinaryProvenanceResult{AppId: r.AppID, Status: st, Detail: detail, SubjectSha256Hex: r.SubjectSHA256, VerifiedRepository: r.VerifiedRepository, VerifiedRepositoryId: r.VerifiedRepositoryID, VerifiedWorkflow: r.VerifiedWorkflow, VerifiedCommitSha: r.VerifiedCommitSHA, VerifiedAtUnixMs: uint64(r.VerifiedAtUnixMS), TrustedRootCurrent: r.TrustedRootCurrent}
 }
@@ -53,8 +53,7 @@ func (d *Daemon) recordInstallProvenance(app *registry.App, out provenance.Insta
 			d.logs.Warnf("provenance", "", "write receipt: %v", err)
 		}
 	}
-	ent := &provCacheEntry{app: app, done: make(chan struct{}), result: receiptResult(r)}
-	close(ent.done)
+	ent := &provCacheEntry{app: app, result: receiptResult(r)}
 	d.provMu.Lock()
 	d.provCache[app.ID()] = ent
 	d.provMu.Unlock()
@@ -68,14 +67,9 @@ func (d *Daemon) rebindProvenanceCache(changed string) {
 			delete(d.provCache, id)
 			continue
 		}
-		select {
-		case <-ent.done:
-			if ent.result != nil && ent.app.Dir == app.Dir && ent.app.Manifest.Version == app.Manifest.Version {
-				ent.app = app
-			} else {
-				delete(d.provCache, id)
-			}
-		default:
+		if ent.result != nil && ent.app.Dir == app.Dir && ent.app.Manifest.Version == app.Manifest.Version {
+			ent.app = app
+		} else {
 			delete(d.provCache, id)
 		}
 	}
@@ -125,9 +119,7 @@ func (d *Daemon) restoreInstallProvenance() {
 		if ok && current == app {
 			d.provMu.Lock()
 			if d.provCache[r.AppID] == nil {
-				ent := &provCacheEntry{app: app, done: make(chan struct{}), result: receiptResult(r)}
-				close(ent.done)
-				d.provCache[r.AppID] = ent
+				d.provCache[r.AppID] = &provCacheEntry{app: app, result: receiptResult(r)}
 				published = true
 			}
 			d.provMu.Unlock()

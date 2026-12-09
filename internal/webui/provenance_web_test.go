@@ -9,10 +9,10 @@ import (
 	"capsulad/internal/uichanges"
 )
 
-// TestApplicationSnapshotProvenanceIsCacheOnly proves the ordinary application
-// snapshot (including the Overview pre-launch read) never asks for an online
-// check.
-func TestApplicationSnapshotProvenanceIsCacheOnly(t *testing.T) {
+// TestApplicationSnapshotProvenanceIsReadOnly proves the ordinary application
+// snapshot (including the Overview pre-launch read) only reads the stored
+// install record; the request has no refresh control at all.
+func TestApplicationSnapshotProvenanceIsReadOnly(t *testing.T) {
 	env := newTestEnv(t)
 	conn, _, _ := connectSession(t, env)
 	conn.send(&webv1.ClientFrame{RequestId: 60, Body: &webv1.ClientFrame_SnapshotRequest{
@@ -27,38 +27,9 @@ func TestApplicationSnapshotProvenanceIsCacheOnly(t *testing.T) {
 		t.Fatal("application snapshot did not read provenance")
 	}
 	for _, req := range reqs {
-		if req.GetRefresh() {
-			t.Fatalf("application snapshot requested an online check: %+v", req)
+		if req.GetAppId() == "" {
+			t.Fatalf("application snapshot sent an empty provenance request: %+v", req)
 		}
-	}
-}
-
-// TestVerifyProvenanceCommandRequestsRefresh proves the explicit App Details
-// control is the only browser path that sets refresh.
-func TestVerifyProvenanceCommandRequestsRefresh(t *testing.T) {
-	env := newTestEnv(t)
-	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 61, Body: &webv1.ClientFrame_Command{
-		Command: &webv1.Command{Op: &webv1.Command_VerifyProvenance{
-			VerifyProvenance: &webv1.VerifyProvenance{AppId: "org.example.idle"},
-		}},
-	}})
-	res := conn.waitResult(t, 61)
-	checked := res.GetProvenanceChecked()
-	if checked == nil {
-		t.Fatalf("verify result = %+v, want a provenance view", res)
-	}
-	if checked.GetStatus() != "PROVENANCE_NOT_PROVIDED" {
-		t.Fatalf("verify status = %q, want the explicit verdict", checked.GetStatus())
-	}
-	env.back.mu.Lock()
-	defer env.back.mu.Unlock()
-	if len(env.back.provenanceRequests) == 0 {
-		t.Fatal("verify command did not reach the framework")
-	}
-	last := env.back.provenanceRequests[len(env.back.provenanceRequests)-1]
-	if !last.GetRefresh() || last.GetAppId() != "org.example.idle" {
-		t.Fatalf("verify request = %+v, want refresh for org.example.idle", last)
 	}
 }
 

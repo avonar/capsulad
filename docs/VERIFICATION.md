@@ -84,18 +84,20 @@ verifier at its fixed origin, not a deployed-service result.
 - **Observed in the release workflows.** `.github/workflows/release-core.yml` and
   `.github/workflows/release-apps.yml` both grant `attestations: write` and run
   `actions/attest-build-provenance@v2`. The core workflow's current subject list is `dist/*` plus
-  `build/gnu/release/bin/capsulad` and `build/musl/release/bin/capsulad`; the executable subjects
-  are what built-in Clock/Ring look up through `first_party_core`. The app workflow attests its
-  `dist/*` archives, which is what `first_party_app` looks up. These are source inspections; a
-  release run has not yet produced attestations under the changed core subject list.
+  `build/gnu/release/bin/capsulad` and `build/musl/release/bin/capsulad`; the verifier still
+  supports `first_party_core`, but the daemon no longer requests it because built-in apps report
+  `PROVENANCE_BUILT_IN` without an online check. The app workflow attests its `dist/*` archives,
+  which is what `first_party_app` looks up. These are source inspections; a release run has not
+  yet produced attestations under the changed core subject list.
 - **Observed in source.** `provenance/verify.mjs` implements the three request kinds, validates the
   request shape, looks up official first-party attestations through the GitHub API, verifies
   bundles with `@sigstore/verify` against the public-good root or GitHub's pinned private TUF root,
   and returns the four documented statuses. Private evidence requires an RFC 3161 timestamp; public
   evidence requires transparency-log and certificate-transparency proof.
-  `internal/daemon/provenance.go` hashes the applicable local subject, sends no package or
-  executable bytes, and maps `verified`/`not_found`/`verification_failed`/`unavailable` to the
-  framework status vocabulary. Source inspection only.
+  `internal/daemon/provenance.go` reads the persisted install record; the install path hashes the
+  staged subject, sends no package or executable bytes, and maps
+  `verified`/`not_found`/`verification_failed`/`unavailable` to the framework status vocabulary.
+  Source inspection only.
 - **Reported test and live-fixture evidence.** The verifier implementation reports 69 green tests,
   the deployment tooling reports 14 green tests, and the host Go and Web suites pass. Live runtime
   checks cover a public fixture `malancas/attest-demo` whose signer is the reusable workflow
@@ -112,24 +114,23 @@ verifier at its fixed origin, not a deployed-service result.
   workflow creates no GitHub release or tag. No workflow run or deployment is recorded here.
 - **Observed browser UI proof (simulator + loopback fixture).** A real signed-in Chromium run
   against the simulator and a loopback fixture verifier made no verifier POSTs for the App Details
-  initial snapshot, cached watcher rebuilds or settings reopen. The explicit **Verify build
-  provenance** action showed a pending state, then **Verified** with digest, repository,
-  `workflow@ref` and commit. A fixture `503` produced a distinct **Unverified** state. A mocked
-  20 s upstream produced a persistent **Unverified** timeout at about 12 s with no stale identity.
-  Cancelling an in-flight refresh preserved the previous **Verified** result and produced no late
-  update. The fixture, process and browser tab were cleaned up. This is UI and fixture behavior; it
-  is not signing proof, a real attestation result, Vercel execution or device behavior.
-- **Fixed origin and explicit-check visibility (host).** `provenance.DefaultOrigin` is
+  initial snapshot, cached watcher rebuilds or settings reopen. A verified install displayed
+  **Verified** with digest, repository, `workflow@ref` and commit; a fixture `503` produced a
+  distinct **Unverified** state. The manual verification action exercised in that earlier run has
+  been removed; current host tests assert that App Details and `GetBinaryProvenance` never issue a
+  verifier request. The fixture, process and browser tab were cleaned up. This is UI and fixture
+  behavior; it is not signing proof, a real attestation result, Vercel execution or device
+  behavior.
+- **Fixed origin and install-time visibility (host).** `provenance.DefaultOrigin` is
   `https://capsulad-provenance.vercel.app`; the daemon and CLI compile it in with no flag,
-  environment variable or data-directory override. A daemon regression proves that an explicit
-  check without an online verifier commits an unverified verdict which a following cache-only
-  read for the same installed identity returns, rather than the "not checked yet" placeholder.
-  The Web command returns that verdict in `provenance_checked`, so the result announcement does
-  not depend on the snapshot refresh; the snapshot remains authoritative for the badge. A
-  replacement or superseded check returns `Aborted` and caches no verdict. These are host
-  results; no physical-device run was performed for this change. On 2026-12-07 the fixed origin
-  answered a signed `not_found` response for an all-zero digest, and that signature verified
-  against the pinned `response-signing.pub.pem`.
+  environment variable or data-directory override. Daemon regressions prove that the install-time
+  verdict is persisted and returned by later reads without another verifier request, that a
+  replacement package gets its own install-time outcome, and that built-in apps report
+  `PROVENANCE_BUILT_IN` without contacting the verifier. There is no manual recheck command in the
+  Web UI, Web protocol or CLI. These are host results; no physical-device run was performed for
+  this change. On 2026-12-07 the fixed origin answered a signed `not_found` response for an
+  all-zero digest, and that signature verified against the pinned
+  `response-signing.pub.pem`.
 - **Reported deployment-tooling evidence.** The deployment implementation reports deterministic
   archive comparisons, actionlint and pin checks, and a positive live smoke through the actual
   packaged Node handler. A real packaged verifier also passed build → `cmp` → extract smoke on the

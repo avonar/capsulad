@@ -88,11 +88,11 @@ from settings, captures or the standard interface a provider implements.
 **Build provenance / provenance verification** — evidence, published as a GitHub build
 attestation, that a specific SHA-256 digest was built from a repository and workflow. The built-in
 online verifier at the fixed origin `https://capsulad-provenance.vercel.app` checks an official
-first-party archive digest, the core executable behind built-in Clock and Ring, or a third-party
-native package's declared bundle. A verified result attests build origin and integrity under the
-configured trust policy, not safety. An
-unattested native install may require explicit confirmation; provenance never gates launch or
-service access. See [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
+first-party archive digest or a third-party native package's declared bundle once, during
+installation. A verified result attests build origin and integrity under the configured trust
+policy, not safety. Compiled-in apps report a separate built-in status. An unattested native
+install may require explicit confirmation; provenance never gates launch or service access. See
+[ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md).
 
 **Install provenance receipt** — the durable per-app record written after a successful install,
 under `<data-dir>/security/provenance-installs/<app-id>.json`. It is bound to the installed

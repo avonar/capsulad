@@ -142,6 +142,7 @@ const PROVENANCE_STATUS_KEYS = {
   unverified: 'provenanceStatuses.unverified',
   'unsupported runtime': 'provenanceStatuses.unsupportedRuntime',
   'not provided': 'provenanceStatuses.notProvided',
+  'built in': 'provenanceStatuses.builtIn',
   unspecified: 'provenanceStatuses.unspecified'
 }
 
@@ -149,66 +150,6 @@ function provenanceLabel(value) {
   const key = status(value)
   if (!key) return t('application.unreported')
   return PROVENANCE_STATUS_KEYS[key] ? t(`application.${PROVENANCE_STATUS_KEYS[key]}`) : key
-}
-
-// Explicit online verification is user-initiated. The topic snapshot and every
-// watcher rebuild are cache-only, so a normal launch or settings action never
-// waits on the verifier. A check is cancellable and is discarded when the app
-// identity changes or the view unmounts.
-const provenanceVerifying = ref(false)
-let provenanceAbort = null
-let provenanceGeneration = 0
-
-function cancelProvenanceCheck() {
-  provenanceGeneration++
-  provenanceAbort?.abort()
-  provenanceAbort = null
-  provenanceVerifying.value = false
-}
-
-watch(() => props.appId, () => cancelProvenanceCheck())
-
-async function verifyProvenance() {
-  if (provenanceVerifying.value || liveState.value !== 'open') return
-  const appId = props.appId
-  const generation = ++provenanceGeneration
-  const controller = new AbortController()
-  provenanceAbort = controller
-  provenanceVerifying.value = true
-  try {
-    const result = await socket.request(
-      { verifyProvenance: { appId } },
-      { timeout: 25000, signal: controller.signal }
-    )
-    if (generation !== provenanceGeneration || props.appId !== appId) return
-    // The acknowledgement carries this explicit check's verdict. Announce it
-    // and end the pending state now: the independent badge refresh below may
-    // stall, and canceling it must not hide an already-committed verdict.
-    const verdict = result?.provenanceChecked
-    provenanceVerifying.value = false
-    if (provenanceAbort === controller) provenanceAbort = null
-    if (!verdict) {
-      notify.warning(t('application.provenanceCheckIncomplete'))
-    } else {
-      const message = t('application.provenanceCheckResult', { status: provenanceLabel(verdict.status) })
-      const key = status(verdict.status)
-      if (key === 'verified') notify.success(message)
-      else if (key === 'verification failed') notify.error(message)
-      else notify.warning(message)
-    }
-    // Re-read through the revision-aware snapshot path so the badge follows
-    // the installed identity. A failure here is surfaced by the refresh
-    // watcher and cannot suppress the verdict announced above.
-    await refresh()
-  } catch (err) {
-    if (controller.signal.aborted || generation !== provenanceGeneration) return
-    notify.error(err?.message || t('application.verifyProvenanceFailed'))
-  } finally {
-    if (generation === provenanceGeneration) {
-      provenanceVerifying.value = false
-      if (provenanceAbort === controller) provenanceAbort = null
-    }
-  }
 }
 
 async function loadBoot() {
@@ -274,7 +215,6 @@ watch(loadError, (value) => {
 })
 
 onUnmounted(() => {
-  cancelProvenanceCheck()
   teardownFrame()
 })
 
@@ -937,16 +877,10 @@ function documentationLines(text) {
         <h4 class="text-sm font-semibold">{{ $t('application.buildVerification') }}</h4>
         <div class="pt-2">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="badge badge-sm" :class="status(provenance.status) === 'verified' ? 'badge-success' : 'badge-warning'">
+            <span class="badge badge-sm" :class="status(provenance.status) === 'verified' ? 'badge-success' : status(provenance.status) === 'built in' ? 'badge-info' : 'badge-warning'">
               {{ provenanceLabel(provenance.status) }}
             </span>
             <span v-if="provenance.detail" class="text-xs text-base-content/70">{{ provenance.detail }}</span>
-            <button type="button" class="btn btn-xs btn-outline" :disabled="!connected || provenanceVerifying" @click="verifyProvenance">
-              {{ provenanceVerifying ? $t('application.verifyingProvenance') : $t('application.verifyProvenance') }}
-            </button>
-            <button v-if="provenanceVerifying" type="button" class="btn btn-xs btn-ghost" @click="cancelProvenanceCheck">
-              {{ $t('common.cancel') }}
-            </button>
           </div>
           <dl class="mt-2 grid gap-1 text-xs">
             <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.subjectSha') }}</dt><dd class="data-value">{{ provenance.subjectSha256Hex || '—' }}</dd></div>

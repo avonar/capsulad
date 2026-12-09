@@ -114,7 +114,7 @@ func TestInstallNativeMissingEvidenceChallengesThenBindsDigest(t *testing.T) {
 		t.Fatalf("durable receipt = %+v ok=%v", receipt, ok)
 	}
 	// The install-time observation is visible to cache-only readers.
-	res, err := d.binaryProvenance(context.Background(), appID, false)
+	res, err := d.binaryProvenance(context.Background(), appID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestInstallNativeVerifiedOfficialSkipsConfirmation(t *testing.T) {
 	if rec.count() == 0 || rec.last().SHA256 != digest || rec.last().Kind != provenance.KindFirstPartyApp {
 		t.Fatalf("verifier request = %+v count=%d", rec.last(), rec.count())
 	}
-	res, err := d.binaryProvenance(context.Background(), appID, false)
+	res, err := d.binaryProvenance(context.Background(), appID)
 	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
 		t.Fatalf("installed verdict = %v err=%v", res, err)
 	}
@@ -220,31 +220,6 @@ func TestInstallCancelDuringProvenanceCheckInstallsNothing(t *testing.T) {
 	}
 }
 
-func TestManualRefreshPersistsCompletedReceipt(t *testing.T) {
-	srv, _ := newVerifyServer(t)
-	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
-	app, ok := d.reg.Get("test.probe")
-	if !ok {
-		t.Fatal("test.probe missing")
-	}
-	want, err := artifact.Digest(app.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := d.binaryProvenance(context.Background(), app.ID(), true)
-	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("refresh = %v err=%v", res, err)
-	}
-	store, err := provenance.OpenReceiptStore(d.cfg.DataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, ok := store.Get(app.ID())
-	if !ok || r.Status != provenance.InstallVerified || r.Digest != want || r.SubjectSHA256 != want {
-		t.Fatalf("refresh receipt = %+v ok=%v, want digest %s", r, ok, want)
-	}
-}
-
 func TestSameVersionReplacementReplacesVerifiedReceipt(t *testing.T) {
 	srv, _ := newVerifyServer(t, nil, func(w http.ResponseWriter, req provenance.Request) {
 		writeOutcome(w, req, "not_found", http.StatusOK)
@@ -256,7 +231,7 @@ func TestSameVersionReplacementReplacesVerifiedReceipt(t *testing.T) {
 	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(packageArchiveForTest(t, firstDir)), firstDigest); err != nil {
 		t.Fatal(err)
 	}
-	res, err := d.binaryProvenance(context.Background(), appID, false)
+	res, err := d.binaryProvenance(context.Background(), appID)
 	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
 		t.Fatalf("first install verdict = %v err=%v", res, err)
 	}
@@ -269,7 +244,7 @@ func TestSameVersionReplacementReplacesVerifiedReceipt(t *testing.T) {
 	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(packageArchiveForTest(t, secondDir)), secondDigest); err != nil {
 		t.Fatal(err)
 	}
-	res, err = d.binaryProvenance(context.Background(), appID, false)
+	res, err = d.binaryProvenance(context.Background(), appID)
 	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
 		t.Fatalf("same-version replacement kept verified evidence: %v err=%v", res, err)
 	}
@@ -307,7 +282,7 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	delete(d.provCache, app.ID())
 	d.provMu.Unlock()
 	d.restoreInstallProvenance()
-	res, err := d.binaryProvenance(context.Background(), app.ID(), false)
+	res, err := d.binaryProvenance(context.Background(), app.ID())
 	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetSubjectSha256Hex() != digest {
 		t.Fatalf("restored verdict = %v err=%v", res, err)
 	}
@@ -323,7 +298,7 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	delete(d.provCache, app.ID())
 	d.provMu.Unlock()
 	d.restoreInstallProvenance()
-	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	res, err = d.binaryProvenance(context.Background(), app.ID())
 	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetVerifiedRepository() != "" {
 		t.Fatalf("historical unsigned receipt kept trust: %v err=%v", res, err)
 	}
@@ -346,7 +321,7 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	delete(d.provCache, app.ID())
 	d.provMu.Unlock()
 	d.restoreInstallProvenance()
-	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	res, err = d.binaryProvenance(context.Background(), app.ID())
 	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetVerifiedRepository() != "" {
 		t.Fatalf("signer change kept trust: %v err=%v", res, err)
 	}
@@ -361,7 +336,7 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	delete(d.provCache, app.ID())
 	d.provMu.Unlock()
 	d.restoreInstallProvenance()
-	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	res, err = d.binaryProvenance(context.Background(), app.ID())
 	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED || res.GetVerifiedRepository() != "" {
 		t.Fatalf("verifier change kept trust: %v err=%v", res, err)
 	}
@@ -374,30 +349,8 @@ func TestReceiptRestoreBindsDigestAndVerifier(t *testing.T) {
 	delete(d.provCache, app.ID())
 	d.provMu.Unlock()
 	d.restoreInstallProvenance()
-	res, err = d.binaryProvenance(context.Background(), app.ID(), false)
+	res, err = d.binaryProvenance(context.Background(), app.ID())
 	if err != nil || res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
 		t.Fatalf("stale digest restored: %v err=%v", res, err)
-	}
-}
-
-func TestInstallingOtherAppKeepsCachedVerdict(t *testing.T) {
-	srv, rec := newVerifyServer(t)
-	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
-	res, err := d.binaryProvenance(context.Background(), "test.probe", true)
-	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("initial verdict = %v err=%v", res, err)
-	}
-	before := rec.count()
-	dir := packageDirForTest(t, "test.otherpkg", "1.0.0", "other")
-	if _, err := d.InstallPackageStream(context.Background(), bytes.NewReader(packageArchiveForTest(t, dir)), packageDigestForTest(t, dir)); err != nil {
-		t.Fatal(err)
-	}
-	res, err = d.binaryProvenance(context.Background(), "test.probe", false)
-	if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("unaffected verdict after another install = %v err=%v", res, err)
-	}
-	if rec.count() != before+1 {
-		// The only new request is the install-time check of the other package.
-		t.Fatalf("snapshot rechecked provenance: requests %d, want %d", rec.count(), before+1)
 	}
 }
