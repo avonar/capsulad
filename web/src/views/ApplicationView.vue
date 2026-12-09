@@ -134,22 +134,43 @@ const defaultRoles = computed(() => (data.value?.selectedDefaultRoles || []).map
 const hasSettingsDocument = computed(() => !!data.value?.schema?.settingsUi?.available)
 const connected = computed(() => liveState.value === 'open')
 
+const showProvenanceInfo = computed(() => {
+  return [
+    'verified', 'verification failed',
+    'unverified', 'unsupported runtime'
+  ].includes(status(provenance.value.status))
+})
+
 // Provenance status is a protocol string; the badge text follows the locale
 // while the colour class keeps comparing the raw normalised value.
 const PROVENANCE_STATUS_KEYS = {
-  verified: 'provenanceStatuses.verified',
-  'verification failed': 'provenanceStatuses.verificationFailed',
-  unverified: 'provenanceStatuses.unverified',
-  'unsupported runtime': 'provenanceStatuses.unsupportedRuntime',
-  'not provided': 'provenanceStatuses.notProvided',
-  'built in': 'provenanceStatuses.builtIn',
-  unspecified: 'provenanceStatuses.unspecified'
+  verified: 'verified',
+  'verification failed': 'verificationFailed',
+  unverified: 'unverified',
+  'unsupported runtime': 'unsupportedRuntime',
+  'not provided': 'notProvided',
+  'built in': 'builtIn',
+  unspecified: 'unspecified'
 }
 
 function provenanceLabel(value) {
   const key = status(value)
   if (!key) return t('application.unreported')
-  return PROVENANCE_STATUS_KEYS[key] ? t(`application.${PROVENANCE_STATUS_KEYS[key]}`) : key
+  return PROVENANCE_STATUS_KEYS[key] ? t(`application.provenanceStatuses.${PROVENANCE_STATUS_KEYS[key]}`) : key
+}
+
+function provenanceDescription(value) {
+  const key = status(value)
+  if (!key) return t('application.unreported')
+  return PROVENANCE_STATUS_KEYS[key] ? t(`application.provenanceStatusDescriptions.${PROVENANCE_STATUS_KEYS[key]}`) : key
+}
+
+function provenanceBadgeColour(value) {
+  const key = status(value)
+  if (key === 'verified') return 'badge-success'
+  if (key === 'built in') return 'badge-info'
+  if (key === 'verification failed') return 'badge-error'
+  return 'badge-warning'
 }
 
 async function loadBoot() {
@@ -875,23 +896,35 @@ function documentationLines(text) {
 
       <section v-if="provenance && (provenance.status || provenance.detail || provenance.subjectSha256Hex || provenance.verifiedRepository)" class="border-t border-base-300 pt-4">
         <h4 class="text-sm font-semibold">{{ $t('application.buildVerification') }}</h4>
-        <div class="pt-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="badge badge-sm" :class="status(provenance.status) === 'verified' ? 'badge-success' : status(provenance.status) === 'built in' ? 'badge-info' : 'badge-warning'">
-              {{ provenanceLabel(provenance.status) }}
-            </span>
-            <span v-if="provenance.detail" class="text-xs text-base-content/70">{{ provenance.detail }}</span>
-          </div>
-          <dl class="mt-2 grid gap-1 text-xs">
-            <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.subjectSha') }}</dt><dd class="data-value">{{ provenance.subjectSha256Hex || '—' }}</dd></div>
-            <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.repository') }}</dt><dd class="data-value">{{ provenance.verifiedRepository || '—' }}</dd></div>
-            <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.workflow') }}</dt><dd class="data-value">{{ provenance.verifiedWorkflow || '—' }}</dd></div>
-            <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.commit') }}</dt><dd class="data-value">{{ provenance.verifiedCommitSha || '—' }}</dd></div>
-          </dl>
-          <p class="mt-2 text-xs text-base-content/60">
-            {{ $t('application.provenanceDisclaimer') }}
+
+        <div class="mt-2 border border-base-300 p-3 rounded">
+          <span class="badge badge-lg" :class="provenanceBadgeColour(provenance.status)">
+            {{ provenanceLabel(provenance.status) }}
+          </span>
+          <p class="text-sm mt-2">
+            {{ provenanceDescription(provenance.status) }}
           </p>
+          <p v-if="status(provenance.status) === 'verified'" class="text-sm text-warning mt-2">
+            {{ $t('application.provenanceVerifiedDisclaimer') }}
+          </p>
+          <template v-if="showProvenanceInfo">
+            <dl class="mt-2 grid gap-1 text-xs">
+              <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.subjectSha') }}</dt><dd class="data-value">{{ provenance.subjectSha256Hex || '—' }}</dd></div>
+              <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.repository') }}</dt><dd class="data-value">{{ provenance.verifiedRepository || '—' }}</dd></div>
+              <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.workflow') }}</dt><dd class="data-value">{{ provenance.verifiedWorkflow || '—' }}</dd></div>
+              <div class="flex flex-wrap gap-2"><dt class="text-base-content/60">{{ $t('application.commit') }}</dt><dd class="data-value">{{ provenance.verifiedCommitSha || '—' }}</dd></div>
+            </dl>
+
+            <a v-if="provenance.verifiedRepository" class="btn btn-outline btn-sm mt-2" :href="`https://github.com/${provenance.verifiedRepository}`" target="_blank">
+              {{ $t('application.provenanceRepoLink') }}
+              <Icon size="1rem">open_in_new</Icon>
+            </a>
+          </template>
         </div>
+
+        <p class="mt-2 text-xs text-base-content/60">
+          {{ $t('application.provenanceDescription') }}
+        </p>        
       </section>
       </template>
     </div>

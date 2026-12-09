@@ -17,11 +17,6 @@ const confirmVersion = ref('')
 const connected = ref(socket.state === 'open')
 const active = computed(() => ['starting', 'downloading', 'deploying'].includes(status.value?.state))
 const canInstall = computed(() => connected.value && !statusError.value && ['idle', 'succeeded', 'failed'].includes(status.value?.state) && !checking.value && !applying.value && checked.value?.available && checked.value.latest)
-const stateLabel = computed(() => {
-  const state = status.value?.state
-  return ['idle', 'starting', 'downloading', 'deploying', 'succeeded', 'failed'].includes(state)
-    ? t(`coreUpdate.state.${state}`) : t('coreUpdate.state.unknown')
-})
 
 let alive = false
 let timer = null
@@ -131,26 +126,23 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="card bg-base-100 shadow-sm" aria-labelledby="core-update-title">
-    <div class="card-body gap-3">
-      <h2 id="core-update-title" class="card-title text-base">{{ $t('coreUpdate.title') }}</h2>
-      <p class="text-sm">{{ $t('coreUpdate.current', { version: checked?.current || (status?.state === 'succeeded' && status.version) || session.version || '—' }) }}</p>
-      <div role="status" aria-live="polite" class="text-sm">
-        <p v-if="status">{{ stateLabel }}<template v-if="status.version"> · {{ status.version }}</template></p>
-        <p v-else-if="!statusError">{{ $t('coreUpdate.loading') }}</p>
-        <p v-if="status?.error" class="text-error break-words">{{ status.error }}</p>
-        <p v-if="statusError" class="text-warning break-words">{{ $t('coreUpdate.statusUnavailable') }} {{ statusError }}</p>
-        <p v-if="checked && !checked.available">{{ $t('coreUpdate.upToDate', { version: checked.latest }) }}</p>
-        <p v-if="checked?.available">{{ $t('coreUpdate.available', { version: checked.latest }) }}</p>
-      </div>
-      <p v-if="error" class="text-sm text-error break-words" role="alert">{{ error }}</p>
-      <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm" :disabled="!connected || !['idle', 'succeeded', 'failed'].includes(status?.state) || !!statusError || checking || applying" :aria-busy="checking" @click="check">
-          {{ checking ? $t('coreUpdate.checking') : $t('coreUpdate.check') }}
-        </button>
-        <button v-if="statusError && connected" type="button" class="btn btn-sm btn-ghost" @click="refresh">{{ $t('coreUpdate.refreshStatus') }}</button>
-        <button v-if="checked?.available" type="button" class="btn btn-sm btn-warning" :disabled="!canInstall" @click="confirmVersion = checked.latest">{{ $t('coreUpdate.install') }}</button>
-      </div>
+  <div class="flex flex-col gap-3 rounded-box bg-base-200/60 p-3 sm:p-4">
+    <h2 id="core-update-title" class="card-title text-base">{{ $t('coreUpdate.title') }}</h2>
+    <p class="text-sm">{{ $t('coreUpdate.current', { version: checked?.current || (status?.state === 'succeeded' && status.version) || session.version || '—' }) }}</p>
+    <div v-if="status && status.state !== 'idle'" role="status" aria-live="polite" class="text-sm">
+      <p v-if="!statusError">{{ $t('coreUpdate.loading') }}</p>
+      <p v-if="status?.error" class="text-error break-words">{{ status.error }}</p>
+      <p v-if="statusError" class="text-warning break-words">{{ $t('coreUpdate.statusUnavailable') }} {{ statusError }}</p>
+      <p v-if="checked && !checked.available">{{ $t('coreUpdate.upToDate', { version: checked.latest }) }}</p>
+      <p v-if="checked?.available">{{ $t('coreUpdate.available', { version: checked.latest }) }}</p>
+    </div>
+    <p v-if="error" class="text-sm text-error break-words" role="alert">{{ error }}</p>
+    <div class="flex flex-wrap gap-2">
+      <button type="button" class="btn btn-sm btn-outline" :disabled="!connected || !['idle', 'succeeded', 'failed'].includes(status?.state) || !!statusError || checking || applying" :aria-busy="checking" @click="check">
+        {{ checking ? $t('coreUpdate.checking') : $t('coreUpdate.check') }}
+      </button>
+      <button v-if="statusError && connected" type="button" class="btn btn-sm btn-outline" @click="refresh">{{ $t('coreUpdate.refreshStatus') }}</button>
+      <button v-if="checked?.available" type="button" class="btn btn-sm btn-warning" :disabled="!canInstall" @click="confirmVersion = checked.latest">{{ $t('coreUpdate.install') }}</button>
     </div>
     <ModalDialog v-if="confirmVersion" :title="$t('coreUpdate.confirmTitle')" :before-close="() => !applying" @close="confirmVersion = ''">
       <p class="text-sm">{{ $t('coreUpdate.confirmBody', { version: confirmVersion }) }}</p>
@@ -159,5 +151,5 @@ onUnmounted(() => {
         <button type="button" class="btn btn-warning" :disabled="!canInstall" :aria-busy="applying" @click="install">{{ $t('coreUpdate.install') }}</button>
       </template>
     </ModalDialog>
-  </section>
+  </div>
 </template>

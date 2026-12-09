@@ -7,7 +7,7 @@ import { reactive } from 'vue'
 export const DEFAULT_TIMEOUT = 5000
 export const MAX_TOASTS = 5
 
-const KINDS = new Set(['info', 'success', 'warning', 'error'])
+const KINDS = new Set(['info', 'success', 'warning', 'error', 'progress'])
 
 // The rendered stack. ToastHost reads this; callers never mutate it directly.
 export const toasts = reactive([])
@@ -114,4 +114,11 @@ notify.success = (message, options) => publish('success', message, options)
 notify.error = (message, options) => publish('error', message, options)
 notify.warning = (message, options) => publish('warning', message, options)
 notify.info = (message, options) => publish('info', message, options)
+// Progress cards stay until the caller dismisses them; repeating the same id
+// updates the live card in place. They report work the user cannot cancel from
+// the toast, so there is no timeout by default.
+notify.progress = (message, options = {}) => publish('progress', message, {
+  ...options,
+  timeout: options.timeout === undefined ? 0 : options.timeout
+})
 notify.clear = clear

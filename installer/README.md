@@ -545,9 +545,10 @@ core manifest's app list for compatibility.
 
 `apps-meta.json` is an optional sidecar beside `apps.json`. Staging extracts
 the `name` and `description` from each package's root `manifest.toml` into it,
-so the installer displays package text instead of a hardcoded catalogue. It is
-kept out of `apps.json` because shipped installers reject unknown fields there;
-an installer that predates the sidecar never requests it.
+so the installer and the daemon-built Web UI catalog display package text
+instead of a hardcoded catalogue. It is kept out of `apps.json` because shipped
+installers reject unknown fields there; an installer or daemon that predates
+the sidecar never requests it.
 
 ```json
 {

@@ -22,6 +22,7 @@ func fixtureClient(t *testing.T, artifact string) *Client {
 	sum := sha256.Sum256([]byte(artifact))
 	core := fmt.Sprintf(`{"schema":1,"version":"1.2.0","firmwares":{"rockchip-stock":{"label":"Mini","bundle":{"path":"bundle.tar.gz","size":%d,"sha256":"%x"},"apps":[]}}}`, len(artifact), sum)
 	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(artifact), sum)
+	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver","description":"Receiver"}}}`
 	return NewClientWithTransport(fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme != "https" || r.URL.Host != "github.com" {
 			t.Fatalf("unexpected request %s", r.URL)
@@ -29,6 +30,8 @@ func fixtureClient(t *testing.T, artifact string) *Client {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/release.json"):
 			return response(r, 200, core), nil
+		case strings.HasSuffix(r.URL.Path, "/apps-meta.json"):
+			return response(r, 200, meta), nil
 		case strings.HasSuffix(r.URL.Path, "/apps.json"):
 			return response(r, 200, apps), nil
 		default:
@@ -58,7 +61,7 @@ func TestOffersAndVerifiedDownloads(t *testing.T) {
 		t.Fatal("unknown current version accepted")
 	}
 	apps, err := c.Apps(ctx, "rockchip-stock", "1.0.0")
-	if err != nil || len(apps) != 1 || apps[0].ID != "org.capsulad.airplay" {
+	if err != nil || len(apps) != 1 || apps[0].ID != "org.capsulad.airplay" || apps[0].Name != "AirPlay 2 receiver" {
 		t.Fatalf("apps %+v: %v", apps, err)
 	}
 	out.Reset()
@@ -72,6 +75,20 @@ func TestOffersAndVerifiedDownloads(t *testing.T) {
 		t.Fatal("unselected artifact accepted")
 	}
 }
+func TestAppsMetadataIsAdvisory(t *testing.T) {
+	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%s"}]}}}`, len("bundle"), strings.Repeat("0", 64))
+	c := NewClientWithTransport(fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/apps.json") {
+			return response(r, 200, apps), nil
+		}
+		return response(r, 404, "missing"), nil
+	}))
+	offers, err := c.Apps(context.Background(), "rockchip-stock", "1.0.0")
+	if err != nil || len(offers) != 1 || offers[0].Name != "" {
+		t.Fatalf("offers %+v: %v", offers, err)
+	}
+}
+
 func TestReleasePlatformIdentifiers(t *testing.T) {
 	for _, tc := range []struct{ platform, slug string }{
 		{"CAPSULA_MINI_ROCKCHIP_STOCK", "rockchip-stock"},
@@ -115,6 +132,15 @@ func TestDownloadRejectsChangedBytesAndRedirect(t *testing.T) {
 func TestManifestValidationAndVersions(t *testing.T) {
 	if _, err := ParseApps([]byte(`{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"apps":[]}},"extra":1}`)); err == nil {
 		t.Fatal("unknown field accepted")
+	}
+	if _, err := ParseAppsMeta([]byte(`{"schema":2,"apps":{}}`)); err == nil {
+		t.Fatal("unsupported metadata schema accepted")
+	}
+	if _, err := ParseAppsMeta([]byte(`{"schema":1,"apps":{"org.capsulad.airplay":{"name":""}}}`)); err == nil {
+		t.Fatal("metadata without a name accepted")
+	}
+	if _, err := ParseAppsMeta([]byte(`{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay","extra":1}}}`)); err == nil {
+		t.Fatal("unknown metadata field accepted")
 	}
 	for _, p := range []string{"../bundle", "%2e%2e/bundle", "/bundle", "a?b", "a\\b"} {
 		if err := checkFile(File{p, 1, strings.Repeat("0", 64)}, BundleLimit); err == nil {

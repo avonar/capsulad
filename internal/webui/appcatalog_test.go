@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -42,9 +44,13 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 	archive := "official package bytes"
 	sum := sha256.Sum256([]byte(archive))
 	manifest := fmt.Sprintf(`{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
+	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver"}}}`
 	env.srv.catalogClient = firstparty.NewClientWithTransport(catalogTransport(func(r *http.Request) (*http.Response, error) {
 		body := archive
-		if strings.HasSuffix(r.URL.Path, "/apps.json") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/apps-meta.json"):
+			body = meta
+		case strings.HasSuffix(r.URL.Path, "/apps.json"):
 			body = manifest
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
@@ -79,10 +85,11 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 	}
 	var offers []struct {
 		Token string `json:"token"`
+		Name  string `json:"name"`
 	}
 	err = json.NewDecoder(resp.Body).Decode(&offers)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || err != nil || len(offers) != 1 || offers[0].Token != fmt.Sprintf("%x", sum) {
+	if resp.StatusCode != http.StatusOK || err != nil || len(offers) != 1 || offers[0].Token != fmt.Sprintf("%x", sum) || offers[0].Name != "AirPlay 2 receiver" {
 		t.Fatalf("catalog status = %d, offers = %+v, error = %v", resp.StatusCode, offers, err)
 	}
 	body = fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":%q}`, offers[0].Token)
@@ -96,6 +103,34 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 	code, result = rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", map[string]string{"X-Capsulad-CSRF": token})
 	if code != http.StatusConflict || called {
 		t.Fatalf("changed offer status = %d, result = %v, called = %v", code, result, called)
+	}
+}
+
+func TestCatalogFixtureServesLocalChannel(t *testing.T) {
+	dir := t.TempDir()
+	apps := `{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":1,"sha256":"` + strings.Repeat("0", 64) + `"}]}}}`
+	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "apps.json"), []byte(apps), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "apps-meta.json"), []byte(meta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Platform: "simulator", CatalogFixtureDir: dir, CatalogPlatform: "rockchip-stock"}
+	w := httptest.NewRecorder()
+	s.appCatalog(w, httptest.NewRequest(http.MethodGet, "/api/apps/catalog", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var offers []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &offers); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusOK || len(offers) != 1 || offers[0].ID != "org.capsulad.airplay" || offers[0].Name != "AirPlay 2 receiver" {
+		t.Fatalf("status = %d, offers = %+v, body = %s", w.Code, offers, w.Body.String())
 	}
 }
 

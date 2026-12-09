@@ -14,11 +14,23 @@ import (
 	"capsulad/internal/version"
 )
 
-func (s *Server) officialCatalogClient() *firstparty.Client {
+func (s *Server) officialCatalogClient() appCatalogClient {
 	if s.catalogClient != nil {
 		return s.catalogClient
 	}
+	if s.CatalogFixtureDir != "" {
+		return firstparty.NewLocalClient(s.CatalogFixtureDir)
+	}
 	return firstparty.NewClient()
+}
+
+// catalogPlatform is the release slug the catalog is queried for. A fixture
+// run pins a supported slug while the daemon still uses the simulator backend.
+func (s *Server) catalogPlatform() string {
+	if s.CatalogPlatform != "" {
+		return s.CatalogPlatform
+	}
+	return s.Platform
 }
 
 func writeCatalogError(w http.ResponseWriter, err error) {
@@ -36,13 +48,14 @@ func writeCatalogError(w http.ResponseWriter, err error) {
 // appCatalog exposes only compatible, official offers; URLs and digests never
 // originate in the browser. A fresh catalog is fetched again at confirmation.
 func (s *Server) appCatalog(w http.ResponseWriter, r *http.Request) {
-	offers, err := s.officialCatalogClient().Apps(r.Context(), s.Platform, version.Version)
+	offers, err := s.officialCatalogClient().Apps(r.Context(), s.catalogPlatform(), version.Version)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 	type entry struct {
 		ID        string `json:"id"`
+		Name      string `json:"name"`
 		Version   string `json:"version"`
 		Token     string `json:"token"`
 		Installed string `json:"installed"`
@@ -50,7 +63,7 @@ func (s *Server) appCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]entry, 0, len(offers))
 	for _, offer := range offers {
-		e := entry{ID: offer.ID, Version: offer.Version, Token: offer.File.SHA256(), State: "available"}
+		e := entry{ID: offer.ID, Name: offer.Name, Version: offer.Version, Token: offer.File.SHA256(), State: "available"}
 		if s.Apps != nil {
 			if app, ok := s.Apps.Get(offer.ID); ok {
 				e.Installed = app.Manifest.Version
@@ -86,7 +99,7 @@ func (s *Server) installCatalogApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := s.officialCatalogClient()
-	offers, err := client.Apps(r.Context(), s.Platform, version.Version)
+	offers, err := client.Apps(r.Context(), s.catalogPlatform(), version.Version)
 	if err != nil {
 		writeCatalogError(w, err)
 		return

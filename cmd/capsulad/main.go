@@ -96,6 +96,8 @@ func main() {
 	fs.IntVar(&cfg.LogErrorContext, "log-error-context", logbus.DefaultErrorContext, "with -log-errors-to-disk, write up to this many preceding in-memory records before each ERROR (byte-budgeted); 0 writes error lines only")
 	fs.StringVar(&cfg.LogArchiveDir, "log-archive-dir", filepath.Join(os.TempDir(), "capsulad-logs"), "directory for rotated daemon logs")
 	fs.StringVar(&cfg.DevAdminSocket, "dev-admin", "", "development-only admin Unix socket (simulator); empty disables")
+	fs.StringVar(&cfg.CatalogFixtureDir, "catalog-fixture", "", "development-only: serve the Web UI app catalog from this directory (apps.json, apps-meta.json, archives) instead of GitHub; requires -platform simulator and -dev-admin")
+	fs.StringVar(&cfg.CatalogPlatform, "catalog-platform", "", "release platform the -catalog-fixture catalog is served as (e.g. CAPSULA_MINI_ROCKCHIP_STOCK)")
 	fs.IntVar(&cfg.MemLimitMB, "mem-limit-mb", rk.Memory.HeapLimitMB, "soft Go heap limit in MiB (0 disables); keeps the OOM killer away on a 240-256 MiB board")
 	fs.StringVar(&cfg.WakewordModel, "wakeword-model", "", "trained keyword classifier (default <data-dir>/wakeword/model.json)")
 	fs.StringVar(&cfg.WakewordNegatives, "wakeword-negatives", "", "negative-training corpus (default <data-dir>/wakeword/negatives.bin; training input only)")

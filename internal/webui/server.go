@@ -50,16 +50,31 @@ import (
 
 const mediaService = "capsulad.contracts.media.v1.MediaPlayerService"
 
+// appCatalogClient is the catalog surface the Web UI consumes. Production uses
+// the GitHub-backed firstparty.Client; a development fixture uses LocalClient.
+type appCatalogClient interface {
+	Apps(context.Context, string, string) ([]firstparty.AppOffer, error)
+	Download(context.Context, firstparty.PinnedFile, io.Writer) error
+}
+
 type Server struct {
-	Addr           string
-	TLS            *tls.Config
-	Conn           *grpc.ClientConn
-	Logs           *logbus.Bus
-	Platform       string
-	DataDir        string
-	restartMu      sync.Mutex
-	restartPending bool
-	Auth           *websecurity.Store
+	Addr     string
+	TLS      *tls.Config
+	Conn     *grpc.ClientConn
+	Logs     *logbus.Bus
+	Platform string
+	// CatalogPlatform overrides the release platform used for catalog lookups.
+	// It exists for the local fixture only; empty means Platform.
+	CatalogPlatform string
+	// CatalogFixtureDir serves the official app channel from a local directory
+	// (apps.json, optional apps-meta.json and package archives) instead of
+	// GitHub. Development only: the daemon refuses it outside a simulator run
+	// with -dev-admin.
+	CatalogFixtureDir string
+	DataDir           string
+	restartMu         sync.Mutex
+	restartPending    bool
+	Auth              *websecurity.Store
 	// Discovery applies the saved mDNS host name. Optional: a daemon without a
 	// responder still renders and persists the setting.
 	Discovery discovery.Manager
@@ -73,7 +88,7 @@ type Server struct {
 	// The last argument is the digest the administrator confirmed for an
 	// unattested package, or empty when no confirmation was shown.
 	InstallOfficial  func(context.Context, io.Reader, string, string, string) (*frameworkv1.InstallApplicationResult, error)
-	catalogClient    *firstparty.Client
+	catalogClient    appCatalogClient
 	catalogInstallMu sync.Mutex
 	// UserSettings stores administrator boot preferences.
 	UserSettings *settings.UserStore
@@ -1086,7 +1101,6 @@ func (l *loginLimiter) Finish(t authTicket, outcome authOutcome) {
 	}
 }
 
-
 func (l *loginLimiter) sourceBlockedLocked(key string, now time.Time) (time.Duration, bool) {
 	e := l.entries[key]
 	if e == nil {
@@ -1184,7 +1198,6 @@ func (l *loginLimiter) pruneLocked(now time.Time) {
 		}
 	}
 }
-
 
 func short(id string) string {
 	if len(id) <= 12 {

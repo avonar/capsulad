@@ -416,7 +416,7 @@ host detects it instead.
 ```html
 <!doctype html>
 <html><body>
-<main class="capsulad-ui p-3">
+<main class="capsulad-ui">
   <div class="card bg-base-100 border border-base-300">
     <div class="card-body gap-3">
       <h2 class="card-title">Units</h2>

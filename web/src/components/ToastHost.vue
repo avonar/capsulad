@@ -10,7 +10,10 @@ const presentation = {
   success: { alert: 'alert-success', role: 'status', icon: TOAST_ICONS.success },
   info: { alert: 'alert-info', role: 'status', icon: TOAST_ICONS.info },
   warning: { alert: 'alert-warning', role: 'alert', icon: TOAST_ICONS.warning },
-  error: { alert: 'alert-error', role: 'alert', icon: TOAST_ICONS.error }
+  error: { alert: 'alert-error', role: 'alert', icon: TOAST_ICONS.error },
+  // A progress card keeps the neutral info tone and replaces the glyph with a
+  // circular indeterminate indicator; the message names the work in progress.
+  progress: { alert: 'alert-info', role: 'status', icon: TOAST_ICONS.info }
 }
 
 function look(toast) {
@@ -143,7 +146,17 @@ onBeforeUnmount(() => {
         :class="look(toast).alert"
         :role="look(toast).role"
       >
-        <Icon size="20px" class="mt-px shrink-0" aria-hidden="true">{{ look(toast).icon }}</Icon>
+        <svg
+          v-if="toast.kind === 'progress'"
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          class="mt-px h-5 w-5 shrink-0 motion-safe:animate-spin"
+        >
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25" />
+          <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" />
+        </svg>
+        <Icon v-else size="20px" class="mt-px shrink-0" aria-hidden="true">{{ look(toast).icon }}</Icon>
         <p class="min-w-0 flex-1 break-words text-sm leading-snug text-left">{{ toast.message }}</p>
         <button
           type="button"

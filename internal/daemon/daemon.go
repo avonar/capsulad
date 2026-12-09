@@ -34,6 +34,7 @@ import (
 	"capsulad/internal/bluetooth"
 	"capsulad/internal/bus"
 	"capsulad/internal/discovery"
+	"capsulad/internal/firstparty"
 	"capsulad/internal/grpcpeer"
 	"capsulad/internal/ids"
 	"capsulad/internal/input"
@@ -103,6 +104,15 @@ type Config struct {
 	// filepath.Join(os.TempDir(), "capsulad-logs").
 	LogArchiveDir  string
 	DevAdminSocket string
+	// CatalogFixtureDir serves the official Web UI app catalog from a local
+	// directory (apps.json, optional apps-meta.json, package archives) instead
+	// of GitHub. Development only: New refuses it unless Platform is simulator
+	// and DevAdminSocket is set.
+	CatalogFixtureDir string
+	// CatalogPlatform is the release slug a catalog fixture is served as. The
+	// daemon backend stays on simulator; only the catalog lookup uses it. New
+	// normalizes it to a manifest slug.
+	CatalogPlatform string
 	// WakewordModel is a legacy single-classifier path. It is imported once
 	// into <data-dir>/wakeword/models/<id>.json on the first scan and then
 	// ignored; the live store is always the models directory. Empty means
@@ -449,6 +459,21 @@ func profileOrDefault(p *profile.Profile, platform string) *profile.Profile {
 func New(parent context.Context, cfg Config) (*Daemon, error) {
 	if cfg.Platform == "" {
 		cfg.Platform = "simulator"
+	}
+	if cfg.CatalogFixtureDir != "" {
+		if cfg.Platform != "simulator" {
+			return nil, fmt.Errorf("catalog fixture is only available with -platform simulator")
+		}
+		if cfg.DevAdminSocket == "" {
+			return nil, fmt.Errorf("catalog fixture requires -dev-admin")
+		}
+		platform, err := firstparty.NormalizePlatform(cfg.CatalogPlatform)
+		if err != nil {
+			return nil, fmt.Errorf("catalog fixture platform: %w", err)
+		}
+		cfg.CatalogPlatform = platform
+	} else if cfg.CatalogPlatform != "" {
+		return nil, fmt.Errorf("-catalog-platform requires -catalog-fixture")
 	}
 	cfg.Profile = profileOrDefault(cfg.Profile, cfg.Platform)
 	applyMemoryBudget(cfg, cfg.Profile)
@@ -979,6 +1004,8 @@ func (d *Daemon) Run() error {
 				return &frameworkv1.InstallApplicationResult{Application: d.appProto(out.App), Replaced: out.Replaced, PreviousVersion: out.PreviousVersion}, nil
 			}
 			web.DataDir = d.cfg.DataDir
+			web.CatalogFixtureDir = d.cfg.CatalogFixtureDir
+			web.CatalogPlatform = d.cfg.CatalogPlatform
 			web.UserSettings = d.user
 			web.Assets = d.assets
 			web.Wifi = d.wifiMgr

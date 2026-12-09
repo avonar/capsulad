@@ -523,10 +523,26 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   Confirm transmitted an authenticated POST and displayed the daemon's unmanaged-install rejection
   (HTTP 400). No actual device restart was exercised.
 - A signed-in browser against the rebuilt simulator showed **Official apps** inside **Install an app**,
-  left file and URL installation accessible, and reported the simulator as unsupported. The
+  left file and URL installation accessible, and reported the simulator as unsupported. Display
+  names came from the channel's `apps-meta.json` fixture and fall back to the app ID when it is
+  missing; these are host fixtures, not a live GitHub catalog. The
   **Core update** card loaded idle status; an explicit check showed the managed-board refusal
   (HTTP 400). Successful catalog install and version/digest/health rejection paths use controlled
   host fixtures, not a GitHub update applied to a speaker.
+- Local catalog fixture (host build, simulator backend): `tools/dev-catalog.sh` staged real
+  `build/apps` archives through the release `stage-apps` tool; a signed-in curl session against
+  the daemon with `-catalog-fixture` listed 12 offers with package-provided names from
+  `apps-meta.json`, and installing `org.capsulad.simon` through the catalog endpoint returned its
+  ID and version. The daemon refused the same flags with `-platform rockchip-stock`
+  ("only available with -platform simulator") and without `-dev-admin`. This is host fixture
+  evidence for catalog listing, local archive verification and installation; it is not a live
+  GitHub fetch or a browser rendering.
+- Signed-in Chromium against the rebuilt simulator with a delayed catalog response observed the
+  catalog install feedback as a sticky notification card: an animated circular indicator and
+  "Installing Dumb Assistant…", present while the install dialog stayed open, then removed when
+  the request finished (the fixture archive was rejected by the current package validator, which
+  produced the ordinary error card). The successful-install toast path is covered by the host
+  catalog fixture above, not by this browser run.
 - Stock installer and bundle fixtures exercised the paired `S99capsulad.sh` service and
   `S99sysmon.sh` dispatcher and confirmed that standard stock deployment leaves the vendor
   `S99btctl.sh` in place. Rockchip Mini migration fixtures covered moving persistent state,

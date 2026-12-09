@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import ModalDialog from '../components/ModalDialog.vue'
 import Icon from '../components/Icon.vue'
 import { formatBytes } from '../lib/format.js'
-import { notify } from '../lib/toast.js'
+import { dismissToast, notify } from '../lib/toast.js'
 import {
   appStorage,
   installPackage,
@@ -50,9 +50,16 @@ const fileInput = useTemplateRef('fileInput')
 const provenance = ref(null)
 const provenanceBusy = ref(false)
 const provenanceCancel = useTemplateRef('provenanceCancel')
+const collapseCatalog = ref(true)
 
 let activeController = null
 let attemptSerial = 0
+
+// Catalog installation runs as a daemon-side download with no byte progress,
+// so its feedback is one sticky notification card with a circular indicator
+// rather than an in-dialog paragraph. The fixed id updates that card in place
+// and lets cancellation and completion remove exactly this attempt's card.
+const PROGRESS_TOAST_ID = 'catalog-install-progress'
 
 function nextAttempt() {
   attemptSerial += 1
@@ -91,6 +98,10 @@ const usedText = computed(() => {
   return `${formatBytes(storage.value.usedBytes)} (${storagePercent.value}%)`
 })
 
+const catalogItems = computed(() =>
+  collapseCatalog.value ? catalog.value.slice(0, 2) : catalog.value
+)
+
 async function loadStorage() {
   storageLoading.value = true
   storageError.value = ''
@@ -110,6 +121,7 @@ onUnmounted(() => {
   attemptSerial += 1
   storageController.abort()
   activeController?.abort()
+  dismissToast(PROGRESS_TOAST_ID)
 })
 
 
@@ -121,20 +133,8 @@ async function loadCatalog() {
   } finally { catalogLoading.value = false }
 }
 
-function catalogName(id) {
-  const key = ({
-    'org.capsulad.airplay': 'airplay',
-    'org.capsulad.cadence': 'cadence',
-    'org.capsulad.dumbassistant': 'dumbassistant',
-    'org.capsulad.homeassistant': 'homeassistant',
-    'org.capsulad.marusia': 'marusia',
-    'org.capsulad.opencapsula': 'opencapsula',
-    'org.capsulad.pa': 'pa',
-    'org.capsulad.radio': 'radio',
-    'org.capsulad.simon': 'simon',
-    'org.capsulad.soundboard': 'soundboard'
-  })[id]
-  return key ? t(`install.catalogNames.${key}`) : id
+function catalogName(id, name) {
+  return String(name || '').trim() || id
 }
 
 async function installCatalog(offer) {
@@ -144,6 +144,7 @@ async function installCatalog(offer) {
   const generation = nextAttempt()
   const controller = new AbortController()
   activeController = controller
+  notify.progress(t('install.installingNotification', { name: catalogName(offer.id, offer.name) }), { id: PROGRESS_TOAST_ID })
   try {
     const result = await installOfficialApp(offer.id, offer.version, offer.token, { signal: controller.signal })
     if (!currentAttempt(generation)) return
@@ -155,7 +156,10 @@ async function installCatalog(offer) {
     reportFailure(err)
   } finally {
     if (activeController === controller) activeController = null
-    if (currentAttempt(generation)) catalogBusy.value = false
+    if (currentAttempt(generation)) {
+      catalogBusy.value = false
+      dismissToast(PROGRESS_TOAST_ID)
+    }
   }
 }
 function cancelled(err) {
@@ -180,6 +184,7 @@ function cancelInstall() {
   catalogBusy.value = false
   provenanceBusy.value = false
   provenance.value = null
+  dismissToast(PROGRESS_TOAST_ID)
 }
 
 function reportFailure(err) {
@@ -396,11 +401,19 @@ function onDrop(event) {
       <p v-if="catalogLoading" role="status" class="text-sm">{{ $t('install.catalogLoading') }}</p>
       <p v-else-if="catalogError" role="alert" class="text-sm text-warning">{{ catalogError }}</p>
       <p v-else-if="!catalog.length" class="text-sm">{{ $t('install.catalogEmpty') }}</p>
-      <div v-for="offer in catalog" :key="offer.id" class="mt-2 rounded border border-base-300 p-3">
+      <div v-for="offer in catalogItems" :key="offer.id" class="mt-2 rounded border border-base-300 p-3">
         <div class="flex items-center justify-between gap-2">
           <div>
-            <div class="font-medium">{{ catalogName(offer.id) }}</div>
-            <div class="text-xs text-base-content/60">{{ $t('install.catalogVersion', { version: offer.version }) }} · {{ $t('install.catalogState.' + offer.state) }}<span v-if="offer.installed"> · {{ $t('install.installedVersion', { version: offer.installed }) }}</span></div>
+            <div class="font-medium">{{ catalogName(offer.id, offer.name) }}</div>
+            <div class="text-xs text-base-content/60">
+              {{ $t('install.catalogVersion', { version: offer.version }) }}
+              <template v-if="offer.state !== 'available'">
+                · {{ $t('install.catalogState.' + offer.state) }}
+              </template>
+              <template v-if="offer.installed">
+                · {{ $t('install.installedVersion', { version: offer.installed }) }}
+              </template>
+          </div>
           </div>
           <button type="button" class="btn btn-primary btn-sm" :disabled="busy || offer.state === 'installed' || runs.some(run => run.appId === offer.id)" @click="installCatalog(offer)">
             {{ $t(offer.state === 'update' ? 'install.update' : 'install.install') }}
@@ -409,7 +422,16 @@ function onDrop(event) {
         <p v-if="runs.some(run => run.appId === offer.id)" class="mt-2 text-xs text-warning">{{ $t('install.stopFirst') }}</p>
         <p v-if="selectedProviders[offer.id]" class="mt-2 text-xs text-warning">{{ $t('install.selectedProvider') }}</p>
       </div>
-      <p v-if="catalogBusy" class="mt-2 text-sm" role="status">{{ $t('install.downloading') }}</p>
+
+      <a v-if="catalog.length" class="btn btn-xs btn-outline mt-2" @click="() => collapseCatalog = !collapseCatalog">
+        <template v-if="collapseCatalog">
+          Показать все ({{ catalog.length }}) <Icon size="1rem">keyboard_arrow_down</Icon>
+        </template>
+        <template v-else>
+          Свернуть <Icon size="1rem">keyboard_arrow_up</Icon>
+        </template>
+      </a>
+
     </section>
 
     <p class="mt-3 text-sm">

@@ -29,6 +29,11 @@ const (
 	AppLimit      = 256 << 20
 )
 
+// appsMetaName is the optional package-presentation sidecar published beside
+// apps.json. It carries the display name extracted from each package's root
+// manifest.toml; a channel without it simply falls back to the app ID.
+const appsMetaName = "apps-meta.json"
+
 // Official release identity. A verified first-party response must name this
 // repository and the workflow that published the artifact kind.
 const (
@@ -71,12 +76,30 @@ type AppsManifest struct {
 	Firmwares map[string]AppPlatform `json:"firmwares"`
 }
 
+// AppMeta is the package-provided presentation data for one app.
+type AppMeta struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// AppsMeta is the optional sidecar published beside apps.json, keyed by app ID.
+type AppsMeta struct {
+	Schema int                `json:"schema"`
+	Apps   map[string]AppMeta `json:"apps"`
+}
+
 func knownPlatform(s string) bool {
 	switch s {
 	case "rockchip-stock", "fat-capsula-stock", "amlogic-stock", "amlogic-alpine":
 		return true
 	}
 	return false
+}
+
+// NormalizePlatform maps a daemon platform identifier or manifest slug to the
+// release slug, rejecting targets the official channels do not serve.
+func NormalizePlatform(platform string) (string, error) {
+	return releasePlatform(platform)
 }
 
 // releasePlatform accepts both daemon platform identifiers and manifest slugs.
@@ -179,6 +202,24 @@ func ParseApps(data []byte) (*AppsManifest, error) {
 	return &m, nil
 }
 
+// ParseAppsMeta validates the advisory presentation sidecar. It is never a
+// reason to refuse the catalog itself.
+func ParseAppsMeta(data []byte) (*AppsMeta, error) {
+	var m AppsMeta
+	if err := decode(data, &m); err != nil {
+		return nil, err
+	}
+	if m.Schema != 1 {
+		return nil, fmt.Errorf("invalid app metadata schema %d", m.Schema)
+	}
+	for id, meta := range m.Apps {
+		if strings.TrimSpace(id) == "" || strings.TrimSpace(meta.Name) == "" {
+			return nil, fmt.Errorf("invalid app metadata entry %q", id)
+		}
+	}
+	return &m, nil
+}
+
 // CompareVersions refuses non-semantic versions rather than treating an unknown
 // local build as older than an official release. The leading v is optional.
 func CompareVersions(a, b string) (int, error) {
@@ -253,6 +294,20 @@ func (c *Client) appsManifest(ctx context.Context) (*AppsManifest, error) {
 	return ParseApps(b.Bytes())
 }
 
+// appsMeta fetches the optional presentation sidecar. A missing, unreadable or
+// invalid sidecar leaves names empty so the caller can show the app ID instead.
+func (c *Client) appsMeta(ctx context.Context) map[string]AppMeta {
+	var b bytes.Buffer
+	if _, err := c.get(ctx, appsBase, appsMetaName, manifestLimit, &b); err != nil {
+		return nil
+	}
+	m, err := ParseAppsMeta(b.Bytes())
+	if err != nil {
+		return nil
+	}
+	return m.Apps
+}
+
 // ErrUnavailable denotes an unsupported or absent firmware channel.
 var ErrUnavailable = errors.New("first-party release unavailable for platform")
 
@@ -278,6 +333,7 @@ type CoreOffer struct {
 }
 type AppOffer struct {
 	ID      string
+	Name    string
 	Version string
 	File    PinnedFile
 }
@@ -317,6 +373,16 @@ func (c *Client) Apps(ctx context.Context, platform, currentCore string) ([]AppO
 	if err != nil {
 		return nil, err
 	}
+	apps, err := compatibleApps(m, platform, currentCore)
+	if err != nil {
+		return nil, err
+	}
+	return buildAppOffers(apps, c.appsMeta(ctx))
+}
+
+// compatibleApps selects one platform's entries after the channel's minimum
+// core version check.
+func compatibleApps(m *AppsManifest, platform, currentCore string) ([]App, error) {
 	p, ok := m.Firmwares[platform]
 	if !ok || !knownPlatform(platform) {
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, platform)
@@ -331,12 +397,20 @@ func (c *Client) Apps(ctx context.Context, platform, currentCore string) ([]AppO
 	if cmp < 0 {
 		return nil, fmt.Errorf("%w: %s", ErrIncompatible, m.Core)
 	}
-	offers := make([]AppOffer, 0, len(p.Apps))
-	for _, a := range p.Apps {
+	return p.Apps, nil
+}
+
+func buildAppOffers(apps []App, meta map[string]AppMeta) ([]AppOffer, error) {
+	offers := make([]AppOffer, 0, len(apps))
+	for _, a := range apps {
 		if _, err := CompareVersions(a.Version, a.Version); err != nil {
 			return nil, fmt.Errorf("app %s: %w", a.ID, err)
 		}
-		offers = append(offers, AppOffer{ID: a.ID, Version: a.Version, File: PinnedFile{file: File{a.Path, a.Size, a.SHA256}, appChannel: true}})
+		offer := AppOffer{ID: a.ID, Version: a.Version, File: PinnedFile{file: File{a.Path, a.Size, a.SHA256}, appChannel: true}}
+		if m, ok := meta[a.ID]; ok {
+			offer.Name = m.Name
+		}
+		offers = append(offers, offer)
 	}
 	return offers, nil
 }

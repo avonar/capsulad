@@ -68,6 +68,19 @@ test('dismissToast removes the toast and reports whether it existed', async () =
   assert.equal(dismissToast(toast.id), false)
 })
 
+test('progress cards stay until dismissed and update in place', () => {
+  reset()
+  const first = notify.progress('Installing Simon…', { id: 'install-state' })
+  assert.equal(first.kind, 'progress')
+  assert.equal(first.timeout, 0)
+  const second = notify.progress('Installing Radio…', { id: 'install-state' })
+  assert.equal(toasts.length, 1)
+  assert.equal(second.id, first.id)
+  assert.equal(toasts[0].message, 'Installing Radio…')
+  assert.equal(dismissToast(first.id), true)
+  assert.equal(toasts.length, 0)
+})
+
 test('a toast auto-dismisses after its timeout and clears its timer', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'], now: 0 })
   reset()

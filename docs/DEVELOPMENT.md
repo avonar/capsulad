@@ -233,6 +233,8 @@ Every user-visible string lives in `web/src/locales/en-GB.json` (the source cata
 `src/lib/i18n.js`, and adding one `AVAILABLE_LOCALES` entry. The catalogues are JSON so
 `@intlify/unplugin-vue-i18n` precompiles them at build time; the bundle uses the runtime-only
 vue-i18n build, and `scripts/check-csp.mjs` fails the build if `new Function` or `eval` returns.
+Official app display names are the exception: the daemon relays the package-provided `name`
+from the channel's `apps-meta.json`, and the console falls back to the app ID when it is absent.
 `npm test` checks key parity, placeholders and locale-sensitive formatting. The Access page
 downloads the server certificate from `/api/cert.pem` and the same self-signed certificate as a
 CA file from `/api/ca.pem`; a plaintext HTTP request to the HTTPS listener gets a guidance page
@@ -295,6 +297,26 @@ dev server reuses the daemon certificate (`build/dev-web/security`, or
 `CAPSULAD_DEV_SECURITY_DIR`) and serves HTTPS because session cookies are
 `Secure; SameSite=Strict`; set `CAPSULAD_DEV_HTTPS=0` only for browsers that accept Secure
 cookies from `localhost`.
+
+The simulator reports the official catalog as unsupported because it has no release platform.
+To exercise the catalog UI and install flow without GitHub, stage a local fixture and run the
+daemon with it:
+
+```sh
+make simon                                   # or any app target, writing build/apps/*.tar.gz
+sh tools/dev-catalog.sh build/catalog-fixture
+./build/bin/capsulad -platform simulator -data-dir build/dev-web \
+  -dev-admin build/dev-web/run/dev.sock -web-addr 127.0.0.1:8443 \
+  -catalog-fixture build/catalog-fixture \
+  -catalog-platform CAPSULA_MINI_ROCKCHIP_STOCK
+```
+
+`tools/dev-catalog.sh` stages the archives with the release-only `stage-apps` tool into
+`apps.json`, `apps-meta.json` and libc-prefixed package files, so names come from each
+package's `manifest.toml` instead of a locale. `-catalog-fixture` is dev-only: the daemon
+refuses it unless the backend is `simulator` and `-dev-admin` is set, and it still validates
+the fixture manifest, platform and archive digests through the normal catalog and install
+paths. Without the flag, the simulator continues to report the catalog as unavailable.
 
 `sh tools/dev-media.sh build/dev-web` installs the stopped `dev.media` fixture for exercising the
 Overview "Now playing" card: it starts READY and stopped, so the card reads "Nothing is playing"
