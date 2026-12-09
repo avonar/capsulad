@@ -501,7 +501,11 @@ feedback.
   `MediaTransport1` carrying the A2DP sink UUID is reported with the sentence "audio link is not
   A2DP" and the daemon asks that source for its A2DP source profile (`Device1.ConnectProfile`,
   UUID `0000110a`) once per connection; a "busy" answer (a connect already in flight) is waited
-  out for up to 15 s rather than reported as a failure or repeated. It never disconnects the
+  out for up to 15 s rather than reported as a failure or repeated. Media commands need AVRCP,
+  which no BlueZ plugin on the stock firmware connects for the source: once the A2DP transport
+  exists, a source that has not opened AVRCP within about two seconds is asked for it
+  (`0000110e`) once per connection, never together with the A2DP request; a refusal leaves the link
+  and audio playing and only media commands unavailable. It never disconnects the
   source to renegotiate, so a peer
   that will not bring A2DP up keeps its link and its verdict; a second verdict inside the same
   connection is refused, bounded by a two-minute window, and a newer connection or a disconnect

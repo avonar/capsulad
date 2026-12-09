@@ -426,7 +426,10 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   connect that asks the source for no profile while it sets up its own (host fakes only), BlueZ's
   busy refusal (`org.bluez.Error.InProgress`, `br-connection-busy`) waited out instead of reported
   as a failed request or repeated, A2DP requested before AVRCP and never concurrently on the
-  fallback path, `MediaControl1.Connected` without a player reported as `avrcp-unconfirmed`, the
+  fallback path, `MediaControl1.Connected` without a player reported as `avrcp-unconfirmed`, one
+  AVRCP request per connection strictly after an A2DP transport the source left without AVRCP
+  (daemon-requested or source-initiated; none when AVRCP is up or connecting, a busy answer waited
+  out, a refusal keeping the link), the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated gesture and
   opposite-pair key steps, the framework Bluetooth provider with and without a playing source, and
@@ -709,7 +712,10 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
    profile request; connect an iPhone repeatedly (the field case of a phone left "connecting" with
    no audio after the daemon's own AVRCP/A2DP requests collided with its setup) and confirm it
    reaches A2DP with no daemon request inside its window, that an ACL-only laptop still gets A2DP
-   from the one request and AVRCP from BlueZ after it, and that a busy refusal is followed by the
+   from the one request and AVRCP from the daemon's one request after it (the stock `bluetoothd`
+   loads only the a2dp and avrcp plugins, so nothing else connects AVRCP), that restarting the
+   daemon under a connected iPhone ends with both A2DP and AVRCP up (card Pause works), that a
+   phone opening AVRCP itself within about two seconds of A2DP is never asked, and that a busy refusal is followed by the
    transport rather than a dropped link; confirm PA-module removal timing around an active source; and record real
    AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
    connection cue once on the unit at an audible level. Pause a playing source from the Web UI,

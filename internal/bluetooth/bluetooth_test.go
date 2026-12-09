@@ -1612,19 +1612,20 @@ func TestConnectAudioProfilesRetriesOnlyARealRefusal(t *testing.T) {
 	}
 }
 
-// RequestA2DPProfile's busy refusal is marked for the caller; godbus's Error()
+// A profile request's busy refusal is marked for the caller; godbus's Error()
 // is only BlueZ's text, which does not say "in progress".
 func TestProfileRequestErrorMarksBusy(t *testing.T) {
 	const addr = "AA:BB:CC:DD:EE:01"
-	busy := profileRequestError(addr, busyError())
-	if !errors.Is(busy, ErrProfileBusy) || !strings.Contains(busy.Error(), "br-connection-busy") {
-		t.Fatalf("busy = %v, want ErrProfileBusy carrying BlueZ's text", busy)
+	busy := profileRequestError("AVRCP", addr, busyError())
+	if !errors.Is(busy, ErrProfileBusy) || !strings.Contains(busy.Error(), "br-connection-busy") ||
+		!strings.Contains(busy.Error(), "AVRCP") {
+		t.Fatalf("busy = %v, want ErrProfileBusy carrying the profile and BlueZ's text", busy)
 	}
-	failed := profileRequestError(addr, dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Connection refused"}})
+	failed := profileRequestError("A2DP source", addr, dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Connection refused"}})
 	if failed == nil || errors.Is(failed, ErrProfileBusy) {
 		t.Fatalf("failed = %v, want a plain failure", failed)
 	}
-	if profileRequestError(addr, nil) != nil {
+	if profileRequestError("A2DP source", addr, nil) != nil {
 		t.Fatal("a successful request reported an error")
 	}
 }

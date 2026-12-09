@@ -161,6 +161,10 @@ type A2DPSession interface {
 	// decides how often it may run. A refusal because another connect is in
 	// flight wraps ErrProfileBusy.
 	RequestA2DPProfile(ctx context.Context, address string) error
+	// RequestAVRCPProfile asks a connected source to bring its AVRCP profile
+	// up, with the same contract as RequestA2DPProfile. The caller issues it
+	// only after the source's A2DP transport exists.
+	RequestAVRCPProfile(ctx context.Context, address string) error
 }
 
 // CommandObservation is one resolved AVRCP command, for diagnostics only.

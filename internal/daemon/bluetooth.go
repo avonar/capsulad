@@ -455,7 +455,9 @@ func (d *Daemon) watchBluetooth() {
 			return
 		}
 		stopVerify()
-		ctx, cancel := context.WithTimeout(d.ctx, btSessionVerifyDeadline+btSessionRequestDeadline+30*time.Second)
+		// The verdict's worst case: the source's window, the A2DP request and
+		// its transport wait, then the AVRCP window, request and its wait.
+		ctx, cancel := context.WithTimeout(d.ctx, btSessionVerifyDeadline+btAVRCPWindow+4*btSessionRequestDeadline+30*time.Second)
 		verifyCancel = cancel
 		current := gen.Add(1)
 		go d.verifyBluetoothSession(ctx, address, audioReady, sessions, current, func() bool {
@@ -688,8 +690,9 @@ func (d *Daemon) connectBluetoothAudio(address string) <-chan struct{} {
 // and once the refused channel closed nothing was left holding the link, so it
 // dropped. The single A2DP request belongs to the session verification
 // (verifyBluetoothSession), which makes it only after the source had its window
-// and did not bring A2DP up itself - the ACL-only MacBook case. AVRCP is left to
-// the source and BlueZ, which connects it after A2DP.
+// and did not bring A2DP up itself - the ACL-only MacBook case. AVRCP follows the
+// A2DP transport (ensureBluetoothAVRCP): the source gets a window to open it, and
+// otherwise the daemon asks once, strictly after A2DP is up.
 func (d *Daemon) connectBluetoothAudioNative(address string) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)

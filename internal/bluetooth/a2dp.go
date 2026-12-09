@@ -682,6 +682,20 @@ const a2dpSourceProfile = "0000110a-0000-1000-8000-00805f9b34fb"
 // the adapter to force a renegotiation stops their audio mid-sentence and can
 // leave the link on an even worse profile.
 func (b *BlueZ) RequestA2DPProfile(ctx context.Context, address string) error {
+	return b.requestProfile(ctx, address, "A2DP source", a2dpSourceProfile)
+}
+
+// RequestAVRCPProfile asks one connected source to bring its AVRCP profile up.
+// The daemon calls it only once the source's A2DP transport exists, so the
+// AVDTP channel holds the link and a refused AVRCP connect cannot leave it with
+// nothing open. bluetoothd on the stock firmware loads only the a2dp and avrcp
+// plugins (no policy plugin), so nothing in BlueZ connects AVRCP after A2DP on
+// its own. Like RequestA2DPProfile it never disconnects the source.
+func (b *BlueZ) RequestAVRCPProfile(ctx context.Context, address string) error {
+	return b.requestProfile(ctx, address, "AVRCP", avrcpProfile)
+}
+
+func (b *BlueZ) requestProfile(ctx context.Context, address, profile, uuid string) error {
 	objs, err := b.objects(ctx)
 	if err != nil {
 		return err
@@ -693,21 +707,21 @@ func (b *BlueZ) RequestA2DPProfile(ctx context.Context, address string) error {
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err = b.conn.Object(bluezService, path).CallWithContext(callCtx,
-		"org.bluez.Device1.ConnectProfile", 0, a2dpSourceProfile).Err
-	return profileRequestError(address, err)
+		"org.bluez.Device1.ConnectProfile", 0, uuid).Err
+	return profileRequestError(profile, address, err)
 }
 
-// profileRequestError names the source in a failed A2DP request and marks
+// profileRequestError names the source in a failed profile request and marks
 // BlueZ's busy refusal as ErrProfileBusy, which the caller treats as "a connect
 // is already deciding this link" rather than as a failed request.
-func profileRequestError(address string, err error) error {
+func profileRequestError(profile, address string, err error) error {
 	switch {
 	case err == nil:
 		return nil
 	case isProfileBusy(err):
-		return fmt.Errorf("request the A2DP source profile of %s: %w: %w", address, ErrProfileBusy, err)
+		return fmt.Errorf("request the %s profile of %s: %w: %w", profile, address, ErrProfileBusy, err)
 	default:
-		return fmt.Errorf("request the A2DP source profile of %s: %w", address, err)
+		return fmt.Errorf("request the %s profile of %s: %w", profile, address, err)
 	}
 }
 

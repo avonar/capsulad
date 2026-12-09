@@ -334,9 +334,17 @@ then refused it, every later request was refused as busy, no A2DP transport appe
 dropped about four seconds after the refused channel closed (bluetoothd logged a local-host
 disconnect; the daemon issues none). `MediaControl1.Connected` is no evidence of AVRCP either:
 BlueZ sets it as soon as an AVCTP connect starts, so diagnostics list it as `avrcp-unconfirmed` and
-only a source `MediaPlayer1` as `avrcp`. AVRCP is left to the source and to BlueZ, which connects it
-after A2DP. The PulseAudio fallback still asks for A2DP and then AVRCP (one at a time, AVRCP only
-once A2DP is up) before loading its route.
+only a source `MediaPlayer1` as `avrcp`. The stock `bluetoothd` runs with `--plugin=a2dp,avrcp`
+only, so no BlueZ policy plugin connects AVRCP after A2DP, and a source does not always open it
+itself (a connected iPhone did not after a daemon restart, which left every media command failing
+with "the connected source does not support this operation"). AVRCP therefore follows the A2DP
+transport: once the transport exists, by whichever path, the source gets about two seconds to open
+AVRCP (its `MediaPlayer1` appearing ends the wait); if neither a player nor
+`MediaControl1.Connected` is then observed, the daemon requests AVRCP (`Device1.ConnectProfile`,
+UUID `0000110e`) **once per connection**, never alongside the A2DP request. A busy refusal is waited
+out (bounded at 15 s); a failed request is logged and costs media commands only, because the AVDTP
+channel keeps the link and the audio. The PulseAudio fallback still asks for A2DP and then AVRCP
+(one at a time, AVRCP only once A2DP is up) before loading its route.
 
 After every connection the daemon asserts the session, not a profile reply: within about two
 seconds of the sink being ready it requires a `MediaTransport1` carrying the A2DP sink
