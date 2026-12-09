@@ -65,10 +65,7 @@ type catalog struct {
 	deviceLabel    string
 	deviceOriginal string
 	deviceMini     string
-	supported      string
-	originalNote   string
-	miniNote       string
-	fatLimitations string
+	jbnote         string
 
 	// Step 2.
 	firmwareHeading    string
@@ -111,7 +108,6 @@ type catalog struct {
 	optJingle              string
 	optIdentity            string
 	optForce               string
-	formContinue           string
 	statusIdentityRequired string
 	statusSpaceRequired    string
 	statusCustomRequired   string
@@ -416,12 +412,9 @@ var enCatalog = catalog{
 	langEnglish:    "English (UK)",
 	langRussian:    "Русский",
 	deviceLabel:    "Device",
-	deviceOriginal: "Capsula (Fat Capsula)",
+	deviceOriginal: "Capsula (Fat)",
 	deviceMini:     "Capsula Mini",
-	supported:      "supported",
-	originalNote:   "Jailbroken stock firmware only. The currently published core release has no Fat Capsula bundle; installation needs an offline tree containing the matching bundle.",
-	miniNote:       "Jailbroken Rockchip or Amlogic with Alpine Linux or stock software.",
-	fatLimitations: "Known limitations: LED-ring output and microphone capture are unsupported; LED, mute and control mappings are unverified.",
+	jbnote:         "Only jailbroken speakers are supported. Both Rockchip and Amlogic revisions are supported with both stock software and Alpine Linux.",
 
 	firmwareHeading:    "What software is your device running?",
 	firmwareStock:      "Jailbroken stock (capsula-jb)",
@@ -460,7 +453,6 @@ var enCatalog = catalog{
 	optJingle:              "Keep startup jingle",
 	optIdentity:            "ADB cannot authenticate this device",
 	optForce:               "Try to install despite low free space",
-	formContinue:           "Continue",
 	statusIdentityRequired: "No stable serial: ADB cannot authenticate this device. Select the acknowledgement or go back.",
 	statusSpaceRequired:    "Free space is below the deployment floor; select the low-space option or go back.",
 	statusCustomRequired:   "Choose 'Set my own', type the password, then press enter.",
@@ -761,13 +753,9 @@ var ruCatalog = catalog{
 	langEnglish:    "English (UK)",
 	langRussian:    "Русский",
 	deviceLabel:    "Устройство",
-	deviceOriginal: "Капсула (Fat Capsula)",
+	deviceOriginal: "Капсула (Большая)",
 	deviceMini:     "Капсула Мини",
-
-	supported:      "поддерживается",
-	originalNote:   "Только взломанная стоковая прошивка. В опубликованном основном релизе сейчас нет пакета Fat Capsula; используйте офлайн-каталог с подходящим пакетом.",
-	miniNote:       "Взломанные Rockchip или Amlogic с Alpine Linux либо стоковой прошивкой.",
-	fatLimitations: "Известные ограничения: вывод на световое кольцо и захват микрофона не поддерживаются; соответствия LED, mute и кнопок не проверены.",
+	jbnote:         "Поддерживаются только прошитые колонки. Поддерживаются Rockchip/Amlogic со стоковой прошивкой или Alpine Linux.",
 
 	firmwareHeading:    "Какая прошивка сейчас на вашем устройстве?",
 	firmwareStock:      "Взломанная стоковая (capsula-jb)",
@@ -806,7 +794,6 @@ var ruCatalog = catalog{
 	optJingle:              "Оставить мелодию запуска",
 	optIdentity:            "ADB не может подтвердить подлинность устройства",
 	optForce:               "Всё равно попытаться установить",
-	formContinue:           "Далее",
 	statusIdentityRequired: "Нет стабильного серийного номера: ADB не может подтвердить устройство. Отметьте подтверждение или вернитесь назад.",
 	statusSpaceRequired:    "В памяти устройства слишком мало свободного места.",
 	statusCustomRequired:   "Выберите «Задать свой», введите пароль и нажмите enter.",

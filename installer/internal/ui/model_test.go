@@ -124,7 +124,7 @@ func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
 	}); m.screen != screenConfirm {
 		t.Fatalf("prepare -> %v, want options", m.screen)
 	}
-	m.formIx = len(m.formRows()) - 1
+	m.focusButtons()
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
 		t.Fatalf("continue -> %v, want installation summary", m.screen)
 	}
@@ -271,7 +271,7 @@ func TestKeepPasswordReviewRemainsResponsive(t *testing.T) {
 			m.authState = install.AuthState{Configured: true, Known: true}
 			m.passMode = passKeep
 			m.screen = screenConfirm
-			m.formIx = m.formRowIndex(rowContinue)
+			m.focusButtons()
 			observed := &observeReviewModel{model: m, keys: make(chan reviewObservation, 4)}
 			p := tea.NewProgram(observed, tea.WithContext(programCtx), tea.WithInput(nil), tea.WithOutput(io.Discard))
 			m.prog = p
@@ -436,7 +436,7 @@ func TestOpDoneTransitions(t *testing.T) {
 		t.Fatal("options form missing")
 	}
 	// The form is step 4; continuing opens the separate installation summary.
-	m.formIx = len(m.formRows()) - 1
+	m.focusButtons()
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
 		t.Fatalf("continue -> %v, want installation summary", m.screen)
 	}
@@ -1042,7 +1042,7 @@ func TestIdentityAcknowledgement(t *testing.T) {
 		t.Fatal("x should not toggle the identity row")
 	}
 
-	m.formIx = len(m.formRows()) - 1
+	m.focusButtons()
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenConfirm {
 		t.Fatalf("continue without identity acknowledgement -> %v", m.screen)
 	}
@@ -1055,7 +1055,7 @@ func TestIdentityAcknowledgement(t *testing.T) {
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); !m.identityAck {
 		t.Fatal("enter did not acknowledge the identity warning")
 	}
-	m.formIx = len(m.formRows()) - 1
+	m.focusButtons()
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
 		t.Fatalf("continue after acknowledgement -> %v, want summary", m.screen)
 	}
@@ -1444,11 +1444,33 @@ func TestFormHasNoLetterShortcuts(t *testing.T) {
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")}); !m.identityAck {
 		t.Fatal("space on the acknowledgement row did not toggle it")
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd}); m.formIx != len(m.formRows())-1 {
-		t.Fatalf("end selected row %d, want continue", m.formIx)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd}); m.formIx != m.formRowIndex(rowIdentityAck) {
+		t.Fatalf("end selected row %d, want the last form row", m.formIx)
 	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyHome}); m.formIx != 0 {
 		t.Fatalf("home selected row %d, want the first row", m.formIx)
+	}
+}
+
+func TestOptionsFormHasOneContinueAction(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 80, 30
+	m.screen = screenConfirm
+	m.det = device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passGenerate
+	m.generated = "generated-password-1234"
+	m.passwordReady = true
+	m.formIx = m.formRowIndex(rowJingle)
+
+	if got := strings.Count(m.View(), m.cat.buttonContinue); got != 1 {
+		t.Fatalf("options screen shows %d Continue labels, want only the action bar", got)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); !m.buttonFocus {
+		t.Fatal("down from the last form row did not focus the action bar")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
+		t.Fatalf("action-bar Continue landed on %v", m.screen)
 	}
 }
 

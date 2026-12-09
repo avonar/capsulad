@@ -302,13 +302,6 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 				m.identityAck = !m.identityAck
 			case rowForce:
 				m.forceInstall = !m.forceInstall
-			case rowContinue:
-				if msg := m.formValidation(); msg != "" {
-					m.status = msg
-					return true, nil
-				}
-				m.status = ""
-				m.screen = screenReview
 			}
 		}
 		return true, nil
@@ -715,7 +708,7 @@ func (m *model) formRows() []formRow {
 	if m.space != nil && !m.space.OK {
 		rows = append(rows, rowForce)
 	}
-	return append(rows, rowContinue)
+	return rows
 }
 
 func (m *model) formRowIndex(k formRow) int {

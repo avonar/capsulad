@@ -370,12 +370,7 @@ func (m *model) viewDevice(width int) string {
 	b.WriteString(m.langSelect.view(width, !m.buttonFocus && m.devFocus == 0) + "\n\n")
 	b.WriteString(sectionLabel(m.cat.deviceLabel) + "\n")
 	b.WriteString(m.productSelect.view(width, !m.buttonFocus && m.devFocus == 1) + "\n\n")
-	if m.fatCapsula {
-		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.originalNote, 2)) + "\n")
-		b.WriteString(warnStyle.Render(m.wrapIndented(m.cat.fatLimitations, 2)) + "\n")
-	} else {
-		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.miniNote, 2)) + "\n")
-	}
+	b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.jbnote, 2)) + "\n")
 	return b.String()
 }
 
@@ -475,7 +470,10 @@ func (m *model) viewForm(width int) string {
 	b.WriteString(titleStyle.Render(m.cat.passwordHeading) + "\n")
 
 	rows := m.formRows()
-	sel := rowContinue
+	sel := rowPassGenerate
+	if len(rows) > 0 {
+		sel = rows[0]
+	}
 	if m.formIx >= 0 && m.formIx < len(rows) {
 		sel = rows[m.formIx]
 	}
@@ -510,13 +508,6 @@ func (m *model) viewForm(width int) string {
 	if m.space != nil && !m.space.OK {
 		b.WriteString(opt(rowForce, m.cat.optForce, m.forceInstall) + "\n")
 	}
-	if sel == rowContinue {
-		if m.buttonFocus {
-			b.WriteString("\n  " + itemStyle.Render(m.cat.formContinue) + "\n")
-		} else {
-			b.WriteString("\n" + selectedStyle.Render("▸ "+m.cat.formContinue) + "\n")
-		}
-	}
 	return b.String()
 }
 
@@ -545,9 +536,6 @@ func (m *model) viewReview(width int) string {
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)) + "\n")
 	if m.usbTransport && m.firmware == device.FirmwareStock {
 		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.usbClockNote)) + "\n")
-	}
-	if det.Platform == device.PlatformFatCapsulaStock {
-		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
 	}
 	return b.String()
 }

@@ -156,7 +156,8 @@ core `release.json` for compatibility with older combined releases.
    **Keep startup jingle** is a checkbox for whether later boots keep playing
    it (default **off**), like the acknowledgements. The installation one-shot
    always plays once. Up/Down moves, Enter or Space changes the selected row;
-   there are no letter shortcuts.
+   there are no letter shortcuts. **Continue** is the action-bar button under
+   the form — Down from the last row focuses it, and Esc returns to step 3.
 7. **Installation summary** (step 5 in the interface) — the detected platform,
    identity, backup path and free-space check, with the **Install capsulad**
    action. Esc returns to the options; Enter starts deployment, including when

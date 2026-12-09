@@ -98,7 +98,6 @@ const (
 	rowJingle
 	rowIdentityAck
 	rowForce
-	rowContinue
 )
 
 type logMsg string
@@ -443,6 +442,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.buttonIx = 0
 		m.resetListCursors()
 		m.focusField()
+		// Going back from the summary returns to the Continue action the
+		// user came from, so Enter does not toggle a form row instead.
+		if prev == screenReview && m.screen == screenConfirm {
+			m.focusButtons()
+		}
 	}
 	m.ensureSoleQuitFocus()
 	return model, cmd

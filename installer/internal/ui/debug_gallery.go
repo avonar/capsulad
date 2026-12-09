@@ -206,7 +206,6 @@ func debugReview(m *model) {
 	m.passwordReady = true
 	m.space = debugSpaceOK()
 	m.backup = debugBackup()
-	m.formIx = m.formRowIndex(rowContinue)
 }
 
 func debugWorkingSteps(m *model, phase int) {
@@ -450,7 +449,6 @@ func debugGalleryStates() []debugState {
 			m.generated = "generated-password-4Kp9-x2Qm-7VnT"
 			m.passwordReady = true
 			m.space = debugSpaceOK()
-			m.formIx = m.formRowIndex(rowContinue)
 		}},
 		{"review / low space", func(m *model) {
 			debugReview(m)

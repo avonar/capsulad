@@ -670,7 +670,13 @@ func (m *model) activateButton(id string) (tea.Model, tea.Cmd) {
 			return m, m.firmwareContinue()
 		}
 		if m.screen == screenConfirm {
-			m.formIx = m.formRowIndex(rowContinue)
+			if msg := m.formValidation(); msg != "" {
+				m.status = msg
+				return m, nil
+			}
+			m.status = ""
+			m.screen = screenReview
+			return m, nil
 		}
 		return m, m.keyMsg(tea.KeyEnter)
 	case "install":
