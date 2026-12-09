@@ -495,9 +495,14 @@ type AudioLink struct {
 	// A2DPState is "idle", "pending" or "active" for the source's A2DP sink
 	// transport, empty when the source has none.
 	A2DPState string
-	// AVRCP reports an observable AVRCP session (a MediaControl1 that is
-	// connected, or the source's MediaPlayer1).
+	// AVRCP reports an AVRCP session BlueZ completed: the source's MediaPlayer1,
+	// which BlueZ creates only once the AVCTP channel is connected.
 	AVRCP bool
+	// AVRCPControl reports MediaControl1.Connected. BlueZ 5.65
+	// (profiles/audio/control.c) assigns the control session when an AVCTP
+	// connect starts and derives Connected from it, so on its own it means
+	// "connecting or connected", never that the channel is up.
+	AVRCPControl bool
 	// Advertised names the audio-relevant services the peer advertises, so a
 	// log names what the source could have brought up instead.
 	Advertised []string
@@ -514,8 +519,13 @@ func (l AudioLink) ProfilesUp() []string {
 	if l.A2DP() {
 		up = append(up, "a2dp")
 	}
-	if l.AVRCP {
+	switch {
+	case l.AVRCP:
 		up = append(up, "avrcp")
+	case l.AVRCPControl:
+		// Not "avrcp": an outgoing AVCTP connect that the peer is still
+		// holding (or will refuse) reads exactly like this.
+		up = append(up, "avrcp-unconfirmed")
 	}
 	if len(up) == 0 {
 		up = append(up, "acl-only")
@@ -632,7 +642,7 @@ func audioLinkFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, 
 	link.AudioSource = audioSourceDevice(props)
 	link.Advertised = advertisedAudioServices(props)
 	if control, ok := objs[dev]["org.bluez.MediaControl1"]; ok && boolProp(control, "Connected") {
-		link.AVRCP = true
+		link.AVRCPControl = true
 	}
 	if path, _ := a2dpTransportFor(objs, dev); path != "" {
 		link.A2DPState = strProp(objs[path]["org.bluez.MediaTransport1"], "State")
@@ -684,10 +694,21 @@ func (b *BlueZ) RequestA2DPProfile(ctx context.Context, address string) error {
 	defer cancel()
 	err = b.conn.Object(bluezService, path).CallWithContext(callCtx,
 		"org.bluez.Device1.ConnectProfile", 0, a2dpSourceProfile).Err
-	if err != nil {
+	return profileRequestError(address, err)
+}
+
+// profileRequestError names the source in a failed A2DP request and marks
+// BlueZ's busy refusal as ErrProfileBusy, which the caller treats as "a connect
+// is already deciding this link" rather than as a failed request.
+func profileRequestError(address string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case isProfileBusy(err):
+		return fmt.Errorf("request the A2DP source profile of %s: %w: %w", address, ErrProfileBusy, err)
+	default:
 		return fmt.Errorf("request the A2DP source profile of %s: %w", address, err)
 	}
-	return nil
 }
 
 // selectSBCConfig chooses a concrete SBC configuration from the remote SEP's

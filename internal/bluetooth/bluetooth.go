@@ -34,6 +34,13 @@ var (
 	// ErrNoTransport means the A2DP endpoint is registered but no transport is
 	// configured yet; callers should retry while the profile comes up.
 	ErrNoTransport = errors.New("no A2DP transport is configured")
+	// ErrProfileBusy means BlueZ refused a profile request because a connect is
+	// already in flight on that device (org.bluez.Error.InProgress, whose text
+	// is "br-connection-busy" on BlueZ 5.65). BlueZ runs one profile connect per
+	// device at a time, so this is neither success nor failure: the connect in
+	// flight - the source's own, BlueZ's policy, or an earlier request - decides
+	// the link, and its outcome arrives as an object-tree change.
+	ErrProfileBusy = errors.New("a profile connect is already in flight")
 	// ErrNoAbsoluteVolume means the source is connected but does not expose
 	// AVRCP absolute volume: BlueZ creates MediaTransport1.Volume only after the
 	// peer reports a level, and a write cannot create it. The framework level
@@ -151,7 +158,8 @@ type A2DPSession interface {
 	Session(ctx context.Context, address string) (AudioLink, error)
 	// RequestA2DPProfile asks a connected source to bring its A2DP source
 	// profile up. It never disconnects the source; the caller bounds it and
-	// decides how often it may run.
+	// decides how often it may run. A refusal because another connect is in
+	// flight wraps ErrProfileBusy.
 	RequestA2DPProfile(ctx context.Context, address string) error
 }
 
@@ -413,7 +421,8 @@ type Manager interface {
 	// TransportVolume reads the current AVRCP transport volume (0..127).
 	TransportVolume(ctx context.Context) (uint16, error)
 	// ConnectAudio asks a connected source to bring up its audio profiles
-	// (A2DP source and AVRCP). Sources do not always do this on their own.
+	// (A2DP source, then AVRCP). Sources do not always do this on their own. A
+	// refusal because another connect is in flight wraps ErrProfileBusy.
 	ConnectAudio(ctx context.Context, address string) error
 	Command(ctx context.Context, cmd Command) error
 	Watch(ctx context.Context) <-chan Event

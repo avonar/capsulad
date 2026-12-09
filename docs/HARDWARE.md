@@ -321,18 +321,33 @@ the Headset (0x1108) endpoint PA keeps advertising; the native owner then takes 
 
 BlueZ may autopower the adapter before `capsulad` starts. In that window a paired source can open an
 ACL while the framework's sink is not advertised; the incoming-connect handler repairs and verifies
-the registration and requests A2DP/AVRCP over the same link via `Device1.ConnectProfile` (no second
-ACL). Whether a peer that already abandoned A2DP honors that request without reconnecting is
-device-dependent (real-peer gate).
+the registration at once, and the single A2DP request below then runs over the same link via
+`Device1.ConnectProfile` (no second ACL). Whether a peer that already abandoned A2DP honors that
+request without reconnecting is device-dependent (real-peer gate).
 
-After every connection the daemon asserts the session, not the profile request: within about five
-seconds of the profile request finishing it requires a `MediaTransport1` carrying the A2DP sink
+With the native sink the daemon issues **no** profile request when a source connects: the source
+opened the link and sets up its own profiles right after the ACL. BlueZ runs one profile connect per
+device; while one is in flight every other `ConnectProfile` on that device is refused with
+`org.bluez.Error.InProgress` (text `br-connection-busy` on BlueZ 5.65). The daemon used to request
+AVRCP and A2DP concurrently at that moment; an iPhone held the outgoing AVCTP connect for 40 s and
+then refused it, every later request was refused as busy, no A2DP transport appeared, and the link
+dropped about four seconds after the refused channel closed (bluetoothd logged a local-host
+disconnect; the daemon issues none). `MediaControl1.Connected` is no evidence of AVRCP either:
+BlueZ sets it as soon as an AVCTP connect starts, so diagnostics list it as `avrcp-unconfirmed` and
+only a source `MediaPlayer1` as `avrcp`. AVRCP is left to the source and to BlueZ, which connects it
+after A2DP. The PulseAudio fallback still asks for A2DP and then AVRCP (one at a time, AVRCP only
+once A2DP is up) before loading its route.
+
+After every connection the daemon asserts the session, not a profile reply: within about two
+seconds of the sink being ready it requires a `MediaTransport1` carrying the A2DP sink
 UUID (0x110B) and the SBC codec for that device (`internal/bluetooth.AudioLink`). While the link is
 not A2DP, `BluetoothStatus.Detail` and the media detail both carry the bounded sentence "audio link
 is not A2DP", and a Warn names the profiles that are observably up plus the audio services the
 peer advertises. If no transport appears, the daemon **requests** the peer's A2DP source profile
 (`Device1.ConnectProfile` with the Audio Source UUID `0000110a`, bounded at 15 s) **once per
-connection**, and never disconnects the source to renegotiate: dropping a user's phone off the
+connection**. A busy refusal is not a failed request: a connect is already deciding the link, so
+the daemon waits (bounded at 15 s) for the transport that connect produces and does not ask again.
+It never disconnects the source to renegotiate: dropping a user's phone off the
 adapter stops their audio mid-sentence and cannot be undone by the daemon, and a reconnect can land
 on an even worse profile. The bound is per connection, not per source: a fresh connection is a fresh
 negotiation and may ask again immediately, while a second verdict inside one connection is refused,

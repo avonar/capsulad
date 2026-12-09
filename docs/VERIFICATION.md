@@ -422,7 +422,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   the bus below 0.95 FS, the sink pin runs against a scripted `pactl`, and an architecture test
   rejects `WritePCM(` outside `mixLoop`.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
-  assertion with one profile request per connection, the two-minute request window, the
+  assertion with one profile request per connection, the two-minute request window, a native
+  connect that asks the source for no profile while it sets up its own (host fakes only), BlueZ's
+  busy refusal (`org.bluez.Error.InProgress`, `br-connection-busy`) waited out instead of reported
+  as a failed request or repeated, A2DP requested before AVRCP and never concurrently on the
+  fallback path, `MediaControl1.Connected` without a player reported as `avrcp-unconfirmed`, the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated gesture and
   opposite-pair key steps, the framework Bluetooth provider with and without a playing source, and
@@ -702,7 +706,11 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
 5. **Bluetooth A2DP and AVRCP.** Confirm the conformant four-octet SBC SEP is accepted; listen to
    the native path under real jitter; verify the first incoming connection after BlueZ autopowers
    the adapter and whether a peer that abandoned A2DP recovers on the same link after the one
-   profile request; confirm PA-module removal timing around an active source; and record real
+   profile request; connect an iPhone repeatedly (the field case of a phone left "connecting" with
+   no audio after the daemon's own AVRCP/A2DP requests collided with its setup) and confirm it
+   reaches A2DP with no daemon request inside its window, that an ACL-only laptop still gets A2DP
+   from the one request and AVRCP from BlueZ after it, and that a busy refusal is followed by the
+   transport rather than a dropped link; confirm PA-module removal timing around an active source; and record real
    AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
    connection cue once on the unit at an audible level. Pause a playing source from the Web UI,
    resume it from the source, and confirm the resumed transport is acquired (the daemon logs the

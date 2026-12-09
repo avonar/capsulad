@@ -758,21 +758,24 @@ func (s *a2dpStream) stop() {
 // Connecting the audio profiles is a request, not a result: BlueZ answers
 // ConnectProfile for a profile the peer merely has registered, and the source
 // can still end up on a Headset-only or ACL-only link. The session is therefore
-// asserted after the request. When A2DP is missing the daemon asks for that one
-// profile, once per source, and never disconnects the peer: dropping a user's
-// phone off the adapter stops their audio and cannot be undone by the daemon.
+// asserted from the observed transport. The source that opened the link gets
+// the first window to set A2DP up itself; when A2DP is still missing the daemon
+// asks for that one profile, once per connection, and never disconnects the
+// peer: dropping a user's phone off the adapter stops their audio and cannot be
+// undone by the daemon.
 
 var (
-	// btSessionVerifyDeadline is how long a source has to produce an A2DP
-	// transport, counted from the end of the profile request. Healthy setups on
-	// this unit measured 156-496 ms, so two seconds leaves room for a slow SBC
-	// negotiation without making the user wait five seconds for a link the peer
-	// is not going to open — the field report is "it recovered a couple of
-	// seconds later", which is this deadline. Asking for the profile while AVDTP
-	// is already starting is harmless: BlueZ answers InProgress and the transport
-	// arrives anyway.
+	// btSessionVerifyDeadline is the source's own window to produce an A2DP
+	// transport, counted from the sink being ready for it; the daemon issues no
+	// profile request inside it. Healthy setups on this unit measured 156-496
+	// ms, so two seconds leaves room for a slow SBC negotiation without making
+	// the user wait five seconds for a link the peer is not going to open — the
+	// field report is "it recovered a couple of seconds later", which is this
+	// deadline. Asking for the profile while a connect is already in flight is
+	// refused by BlueZ as busy; that answer is waited out, not reported.
 	btSessionVerifyDeadline = 2 * time.Second
-	// btSessionRequestDeadline bounds the one A2DP profile request per source.
+	// btSessionRequestDeadline bounds the one A2DP profile request per source,
+	// and separately the wait for a connect BlueZ reported already in flight.
 	btSessionRequestDeadline = 15 * time.Second
 	// btRequestWindow is how long a source is left alone after a profile
 	// request. Requesting it creates a new connection generation, so without
@@ -781,12 +784,16 @@ var (
 	btRequestWindow = 2 * time.Minute
 )
 
-// isProfileInProgress recognizes BlueZ's answer when the profile the daemon asked
-// for is already connecting: the request is redundant, not failed, and the
-// transport arrives on its own.
+// isProfileInProgress recognizes BlueZ's answer when a connect is already in
+// flight on the source: the request is redundant, not failed, and the connect in
+// flight decides the link. BlueZ 5.65 words that refusal "br-connection-busy",
+// so the manager's ErrProfileBusy is the signal, not the text.
 func isProfileInProgress(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, bluetooth.ErrProfileBusy) {
+		return true
 	}
 	detail := strings.ToLower(err.Error())
 	return strings.Contains(detail, "inprogress") || strings.Contains(detail, "in progress") ||
@@ -866,12 +873,12 @@ func (g *btSessionGuard) finishRequest(address string, generation uint64, now ti
 }
 
 // awaitBluetoothA2DP waits for the source's audio link to become A2DP until it
-// does, the source leaves, or the deadline passes.
+// does, the source leaves, or limit passes.
 //
 // The wait is signal-driven: the manager's own event stream is the wake-up, and
 // each event is one reason to re-read the link. There is no observation
 // interval and no periodic object-tree read; the deadline is the only timer.
-func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DPSession, address string) (bluetooth.AudioLink, btLinkWait) {
+func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DPSession, address string, limit time.Duration) (bluetooth.AudioLink, btLinkWait) {
 	var last bluetooth.AudioLink
 	// Subscribe before the first read: a transport that appears between the
 	// read and the wait is then queued on the watcher instead of being missed.
@@ -882,7 +889,7 @@ func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DP
 	if d.bt != nil {
 		events = d.bt.Watch(watchCtx)
 	}
-	deadline := time.NewTimer(btSessionVerifyDeadline)
+	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
 	for {
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -934,7 +941,7 @@ func (d *Daemon) verifyBluetoothSession(ctx context.Context, address string, aud
 	case <-ctx.Done():
 		return
 	}
-	link, state := d.awaitBluetoothA2DP(ctx, verifier, address)
+	link, state := d.awaitBluetoothA2DP(ctx, verifier, address, btSessionVerifyDeadline)
 	switch state {
 	case btLinkVerified:
 		d.logs.Debugf("bluetooth", "", "audio link for %s is A2DP (%s)", address, link)
@@ -967,11 +974,33 @@ func (d *Daemon) verifyBluetoothSession(ctx context.Context, address string, aud
 	guard.finishRequest(address, generation, time.Now())
 	if err != nil {
 		if isProfileInProgress(err) {
-			d.logs.Debugf("bluetooth", "", "A2DP profile for %s is already being set up: %v", address, err)
+			d.awaitBluetoothConnectInFlight(ctx, verifier, address, err)
 			return
 		}
 		d.logs.Warnf("bluetooth", "", "A2DP profile request for %s failed: %v; the source stays connected", address, err)
 		return
 	}
 	d.logs.Infof("bluetooth", "", "A2DP profile requested for %s; the source stays connected", address)
+}
+
+// awaitBluetoothConnectInFlight follows a request BlueZ refused because another
+// connect is in flight on the source. That connect - the source's own, or one
+// BlueZ started - decides the link, so its outcome is observed (bounded by
+// btSessionRequestDeadline) instead of being reported as a failed request or
+// answered with another one. The request was this connection's only one either
+// way.
+func (d *Daemon) awaitBluetoothConnectInFlight(ctx context.Context, verifier bluetooth.A2DPSession, address string, busy error) {
+	d.logs.Infof("bluetooth", "", "A2DP profile for %s: a connect is already in flight (%v); waiting for its outcome", address, busy)
+	link, state := d.awaitBluetoothA2DP(ctx, verifier, address, btSessionRequestDeadline)
+	switch state {
+	case btLinkVerified:
+		d.logs.Infof("bluetooth", "", "audio link for %s is A2DP (%s)", address, link)
+	case btLinkAbsent:
+		advertised := strings.Join(link.Advertised, ",")
+		if advertised == "" {
+			advertised = "none"
+		}
+		d.logs.Warnf("bluetooth", "", "%s still has no A2DP transport after the connect in flight (profiles up: %s; peer advertises: %s); not repeating the request, the source stays connected",
+			address, strings.Join(link.ProfilesUp(), ","), advertised)
+	}
 }
