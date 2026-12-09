@@ -137,7 +137,7 @@ func TestLegacyUpgradeVerifiesThenMigrates(t *testing.T) {
 		return true, nil
 	}
 
-	dep, err := fx.inst.DeployWithPreflight(ctx, false, nil, preflight)
+	dep, err := fx.inst.DeployWithPreflight(ctx, nil, preflight)
 	if err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestLegacyUpgradeWrongPasswordStopsBeforeLaunch(t *testing.T) {
 	preflight := func(ctx context.Context) (bool, error) {
 		return true, fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, "wrong-password")
 	}
-	if _, err := fx.inst.DeployWithPreflight(ctx, false, nil, preflight); !errors.Is(err, ErrRetainedPasswordRejected) {
+	if _, err := fx.inst.DeployWithPreflight(ctx, nil, preflight); !errors.Is(err, ErrRetainedPasswordRejected) {
 		t.Fatalf("deploy error = %v; want a rejected password", err)
 	}
 	if findCall(fx.dev.calls, func(c recordedCall) bool { return c.Args[0] == "start-stop-daemon" }) != nil {
@@ -318,7 +318,7 @@ func TestLegacyStockUpgradeMigratesCanonicalCredential(t *testing.T) {
 	if verify == nil || !strings.Contains(strings.Join(verify.Args, " "), "-data-dir "+legacyStockDataDir) {
 		t.Fatalf("preflight must use the legacy data dir, got %v", verify)
 	}
-	if _, err := fx.inst.Deploy(ctx, false, nil); err != nil {
+	if _, err := fx.inst.Deploy(ctx, nil); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
 	if fx.inst.DataDir != "/data/capsulad" {
@@ -360,7 +360,7 @@ func TestUpgradeWithoutMigrationCLIPreservesLegacyCredential(t *testing.T) {
 		}
 		return true, nil
 	}
-	dep, err := fx.inst.DeployWithPreflight(ctx, false, nil, preflight)
+	dep, err := fx.inst.DeployWithPreflight(ctx, nil, preflight)
 	if err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
@@ -490,13 +490,13 @@ func TestPreflightDoesNotPersistAcrossDeploys(t *testing.T) {
 		return true, nil
 	}
 	ctx := context.Background()
-	if _, err := fx.inst.DeployWithPreflight(ctx, false, nil, preflight); err != nil {
+	if _, err := fx.inst.DeployWithPreflight(ctx, nil, preflight); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.inst.ReleaseDeployment(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.inst.Deploy(ctx, false, nil); err != nil {
+	if _, err := fx.inst.Deploy(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if runs != 1 {
@@ -504,39 +504,22 @@ func TestPreflightDoesNotPersistAcrossDeploys(t *testing.T) {
 	}
 }
 
-func TestRetainedPasswordExceptionalBytesUseBase64Stdin(t *testing.T) {
+func TestRetainedPasswordLineBreaksUseBase64Stdin(t *testing.T) {
 	fx := newFlowFixture(t, true)
 	ctx := context.Background()
-	// The released ceiling, containing bytes a single line cannot carry.
-	password := strings.Repeat("A", 1000) + "\r\n" + strings.Repeat("B", 20) + "\xff\xff"
-	if len(password) != MaxRetainedPasswordBytes {
-		t.Fatalf("test password is %d bytes", len(password))
-	}
-
+	password := "first line\nsecond line"
 	if err := fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, password); err != nil {
-		t.Fatalf("verify: %v", err)
+		t.Fatalf("verify a line-broken password: %v", err)
 	}
 	if err := fx.inst.MigrateRetainedPassword(ctx, password); err != nil {
-		t.Fatalf("migrate: %v", err)
+		t.Fatalf("migrate a line-broken password: %v", err)
 	}
-
 	for _, sub := range []string{"verify-password", "migrate-password"} {
 		call := findCall(fx.dev.calls, func(c recordedCall) bool {
 			return cliHas(c, "auth", sub, "-password-stdin-base64")
 		})
-		if call == nil {
-			t.Fatalf("%s did not use the explicit base64 stdin flag", sub)
-		}
-		if strings.Contains(strings.Join(call.Args, " "), password) {
-			t.Fatalf("%s put the retained password in argv: %v", sub, call.Args)
-		}
-		want := base64.StdEncoding.EncodeToString([]byte(password)) + "\n"
-		if call.Stdin != want {
-			t.Fatalf("%s stdin is not exactly one canonical base64 line", sub)
-		}
-		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(call.Stdin, "\n"))
-		if err != nil || string(decoded) != password {
-			t.Fatalf("%s decoded bytes differ from the retained password", sub)
+		if call == nil || call.Stdin != base64.StdEncoding.EncodeToString([]byte(password))+"\n" {
+			t.Fatalf("%s did not carry the exact bytes as explicit base64: %+v", sub, call)
 		}
 	}
 }

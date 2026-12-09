@@ -35,6 +35,7 @@ type catalog struct {
 	hintDevice              string
 	hintFirmware            string
 	hintAddressStock        string
+	hintAddressEditing      string
 	hintAddressAlpine       string
 	hintForm                string
 	hintFormEditing         string
@@ -54,7 +55,7 @@ type catalog struct {
 	hintHostKey             string
 	hintAbort               string
 	hintScroll              string
-	hintUSB                 string
+	hintButtons             string
 
 	// Step 1.
 	deviceHeading  string
@@ -94,17 +95,7 @@ type catalog struct {
 	addressAlpineNote    string
 	statusAddressEmpty   string
 	statusAlpineCreds    string
-	adbTransportLabel    string
-	transportNetwork     string
-	transportUSB         string
-	usbPrerequisite      string
-	usbHeading           string
-	usbEmpty             string
-	usbSelectHint        string
-	usbAuthorized        string
-	usbUnauthorized      string
-	usbOffline           string
-	opDiscoverUSB        string
+	opDiscoverADB        string
 	usbNoWebAddress      string
 	usbCertAccessNote    string
 
@@ -172,13 +163,15 @@ type catalog struct {
 	changePasswordHeading        string
 	changePasswordNote           string
 	keptPassHeading              string
+	keptPassFieldLabel           string
 	keptPassNote                 string
+	statusKeptPassRequired       string
+	statusKeptPassTooLong        string
 	keptPassEncodedLabel         string
 	keptPassEncodedNote          string
-	statusKeptPassRequired       string
 	statusKeptPassEncodedInvalid string
 	statusKeptPassEncodedTooLong string
-	legacyCredentialReviewNote   string
+	statusKeptPassLineBreak      string
 	logMigrationUnavailable      string
 
 	// Wi-Fi.
@@ -205,7 +198,6 @@ type catalog struct {
 	signalFair               string
 	signalWeak               string
 	logWiFiSkipped           string
-	logAcceptDebugging       string
 	logNoStableSerial        string
 	logKeepingPassword       string
 	logWiFiConnectedFormat   string
@@ -226,25 +218,27 @@ type catalog struct {
 	marusiaPaste     string
 
 	// Completion.
-	completeHeading      string
-	finishedWithErrors   string
-	labelWebUI           string
-	labelCertFingerprint string
-	labelDownload        string
-	labelVerify          string
-	labelAdmin           string
-	labelWiFi            string
-	labelMarusia         string
-	labelRollback        string
-	adminSet             string
-	adminKept            string
-	wifiSkipped          string
-	trustCertNote        string
-	marusiaMigrated      string
-	marusiaTokenSet      string
-	marusiaNoToken       string
-	appsSectionHeading   string
-	nothingDeleted       string
+	completeHeading           string
+	finishedWithErrors        string
+	labelWebUI                string
+	labelCertFingerprint      string
+	labelDownload             string
+	labelVerify               string
+	labelAdmin                string
+	labelWiFi                 string
+	labelMarusia              string
+	labelRollback             string
+	adminSet                  string
+	adminKept                 string
+	wifiSkipped               string
+	trustCertNote             string
+	marusiaMigrated           string
+	marusiaTokenSet           string
+	marusiaNoToken            string
+	appsSectionHeading        string
+	nothingDeleted            string
+	warningStartupSoundFormat string
+	warningStartupSoundHint   string
 
 	// Error screen.
 	errorHeading          string
@@ -301,6 +295,68 @@ type catalog struct {
 	errSSIDStartsDashFormat string
 	errSSIDControl          string
 
+	// Progress stepper and redesigned chrome.
+	progressRelease   string
+	progressConnect   string
+	progressCheck     string
+	progressBackup    string
+	progressSpace     string
+	progressPrepare   string
+	progressInstall   string
+	progressWait      string
+	progressVerify    string
+	progressFinish    string
+	detailRelease     string
+	detailConnect     string
+	detailCheck       string
+	detailBackup      string
+	detailSpace       string
+	detailPrepare     string
+	detailCredentials string
+	detailInstall     string
+	detailWait        string
+	detailVerify      string
+	detailFinish      string
+	progressSkipped   string
+	progressHeading   string
+	logHeading        string
+	logEmpty          string
+
+	// Buttons and the rebuilt device picker.
+	buttonBack          string
+	buttonContinue      string
+	buttonNext          string
+	buttonConnect       string
+	buttonRescan        string
+	buttonDetails       string
+	buttonHideDetails   string
+	buttonStop          string
+	buttonVerify        string
+	buttonCopy          string
+	buttonChange        string
+	buttonSave          string
+	buttonJoin          string
+	buttonAll           string
+	buttonNone          string
+	buttonSkip          string
+	buttonUseTCP        string
+	buttonManual        string
+	buttonInstall       string
+	adbDevicesHeading   string
+	adbScanning         string
+	adbNoDevices        string
+	adbReady            string
+	adbUnauthorized     string
+	adbOffline          string
+	adbUSB              string
+	adbNetwork          string
+	adbUseTCP           string
+	adbTCPHint          string
+	adbSelectedNote     string
+	adbPlatformUnknown  string
+	adbNotCapsula       string
+	adbScanFailedFormat string
+
 	// Platform display names.
 	platformLabels map[device.Platform]string
 }
@@ -330,28 +386,30 @@ var enCatalog = catalog{
 	stepHostKey:        "SSH host key",
 	stepAbort:          "Confirm stop",
 
-	hintDevice:         "↑/↓ select · enter choose/continue · ctrl+c quit",
-	hintFirmware:       "↑/↓ select · enter continue · esc back · ctrl+c quit",
-	hintAddressStock:   "tab switch network or USB · enter continue · esc back",
-	hintAddressAlpine:  "tab/shift+tab fields · enter connect · esc back",
-	hintUSB:            "↑/↓ select · enter connect · esc back",
-	hintForm:           "↑/↓ move · enter/space change · esc back",
-	hintFormEditing:    "enter capture · esc cancel",
-	hintSummary:        "enter install · esc back",
-	hintKeptPassword:   "enter verify · esc back",
-	hintWorking:        "pgup/pgdn log · esc stop · ctrl+c stop",
-	hintPassword:       "enter continue · space confirm · c copy · n change",
-	hintChangePassword: "enter set password · esc back",
-	hintWiFi:           "enter join · ↑/↓ select · m manual · r rescan · s skip · esc back",
-	hintWiFiPass:       "enter join · esc back",
-	hintWiFiManual:     "enter continue · ctrl+o open network · esc back",
-	hintApps:           "enter install · space toggle · a all · n none · s skip · esc back",
-	hintMarusia:        "enter save token · esc skip",
-	hintComplete:       "enter/q quit",
-	hintError:          "↑/↓ choose · enter run · q quit",
-	hintHostKey:        "y trust · n refuse",
-	hintAbort:          "↑/↓ choose · enter confirm · ctrl+c stop now",
-	hintScroll:         "↕ pgup/pgdn",
+	hintDevice:              "↑/↓ move · ←/→ section · enter/space check · ctrl+c quit",
+	hintFirmware:            "↑/↓ move · enter/space check · tab buttons · esc back",
+	hintAddressStock:        "↑/↓ move · enter/space check · tab buttons · r rescan · esc back",
+	hintAddressEditing:      "enter connect · ↑/↓ leave field · esc back",
+	hintAddressAlpine:       "↑/↓ fields · tab buttons · enter connect · esc back",
+	hintForm:                "↑/↓ move · enter/space change · esc back",
+	hintFormEditing:         "enter capture · ↑/↓ move · esc cancel",
+	hintSummary:             "enter install · esc back",
+	hintKeptPassword:        "enter verify · ↑/↓ buttons · esc back",
+	hintKeptPasswordEncoded: "enter verify · ctrl+e normal · ↑/↓ buttons · esc back",
+	hintWorking:             "l show/hide log · esc stop · ctrl+c stop",
+	hintPassword:            "enter continue · space confirm · c copy · n change",
+	hintChangePassword:      "enter set password · ↑/↓ buttons · esc back",
+	hintWiFi:                "↑/↓ move · enter/space check · tab buttons · m manual · s skip · esc back",
+	hintWiFiPass:            "enter join · ↑/↓ buttons · esc back",
+	hintWiFiManual:          "enter continue · ↑/↓ buttons · ctrl+o open",
+	hintApps:                "enter/space toggle · a all · n none · s skip · tab buttons",
+	hintMarusia:             "enter save token · ↑/↓ buttons · esc skip",
+	hintComplete:            "enter/q quit",
+	hintError:               "↑/↓ move · enter/space run · q quit",
+	hintHostKey:             "y trust · n refuse",
+	hintAbort:               "↑/↓ choose · enter/space confirm · ctrl+c stop now",
+	hintScroll:              "↕ pgup/pgdn",
+	hintButtons:             "←/→ choose button · enter activate · esc leave · tab next",
 
 	deviceHeading:  "Select your language and device",
 	languageLabel:  "Language",
@@ -388,16 +446,6 @@ var enCatalog = catalog{
 	addressAlpineNote:    "A password or a private key is required. The host key is pinned on first use.",
 	statusAddressEmpty:   "Enter the device address first.",
 	statusAlpineCreds:    "Alpine needs an SSH password or a private key.",
-	adbTransportLabel:    "ADB transport",
-	transportNetwork:     "Network (TCP/IP)",
-	transportUSB:         "USB cable",
-	usbPrerequisite:      "Connect the speaker with a data-capable USB cable and enable USB debugging. Allow this computer on the speaker when prompted.",
-	usbHeading:           "Choose a USB device",
-	usbEmpty:             "No USB ADB devices found. Check the data cable, USB debugging and the device's authorization prompt, then go back and retry.",
-	usbSelectHint:        "Select a serial explicitly. Unauthorized devices will wait for the speaker's allow prompt; offline devices cannot be used until they recover.",
-	usbAuthorized:        "authorized",
-	usbUnauthorized:      "unauthorized",
-	usbOffline:           "offline",
 	usbNoWebAddress:      "No certificate-valid network URL is available. The temporary USB health tunnel is closed; connect Wi-Fi and check the certificate names.",
 	usbCertAccessNote:    "The certificate name must resolve to the speaker on your network. The Wi-Fi IP may not match its certificate. To use the IP, explicitly run `capsulad-cli cert renew -hostname <name> -ip <ip>` on the device, restart capsulad and re-import the new certificate.",
 
@@ -409,7 +457,7 @@ var enCatalog = catalog{
 	passRecommended:        "recommended",
 	passCustomHint:         "Type the password, then press enter to capture it (esc cancels).",
 	passwordCaptured:       "Password captured; it will be sent over stdin.",
-	optJingle:              "Play startup jingle after install",
+	optJingle:              "Keep startup jingle",
 	optIdentity:            "ADB cannot authenticate this device",
 	optForce:               "Try to install despite low free space",
 	formContinue:           "Continue",
@@ -442,7 +490,7 @@ var enCatalog = catalog{
 	usbClockNote:          "For USB, a device clock over 60 seconds out will be set from this computer. An invalid existing certificate is never replaced automatically; follow the recovery instructions and reimport it.",
 
 	opPrepare:        "Connecting to the device and preparing the installation",
-	opDiscoverUSB:    "Discovering USB ADB devices",
+	opDiscoverADB:    "Scanning for ADB devices",
 	opDeploy:         "Deploying capsulad (detached; the link may drop)",
 	opWiFiStatus:     "Reading Wi-Fi state",
 	opWiFiConnect:    "Joining the Wi-Fi network",
@@ -462,14 +510,15 @@ var enCatalog = catalog{
 	changePasswordHeading:        "Set a new administrator password",
 	changePasswordNote:           "It is sent to the device on stdin and never enters argv or the log.",
 	keptPassHeading:              "Confirm the existing administrator password",
-	keptPassNote:                 "This is a v1.0.0 upgrade. The password is verified with the new device CLI, sent over stdin, and re-hashed only after the deployment passes its health check. It is never shown or logged. Press ctrl+e only for bytes the single-line prompt cannot carry; encoded mode accepts canonical padded standard Base64 and preserves the exact bytes, including invalid UTF-8.",
+	keptPassNote:                 "Enter the existing administrator password. It is verified before deployment and is never shown or logged. Press ctrl+e only for bytes the single-line prompt cannot carry; encoded mode accepts canonical padded standard Base64 and preserves the exact bytes, including invalid UTF-8.",
 	keptPassEncodedLabel:         "Encoded input mode: type canonical padded standard Base64 for the exact password bytes. Ordinary input is not decoded; ctrl+e switches modes.",
 	keptPassEncodedNote:          "The Base64 value is decoded once and sent as the exact password bytes, including line breaks and invalid UTF-8. It never enters argv or the log.",
-	hintKeptPasswordEncoded:      "enter verify · ctrl+e normal · esc back",
 	statusKeptPassRequired:       "Enter the existing administrator password.",
+	keptPassFieldLabel:           "Existing administrator password",
+	statusKeptPassTooLong:        "The existing administrator password is %d bytes; the released limit is %d bytes.",
 	statusKeptPassEncodedInvalid: "That is not canonical padded standard Base64. Encode the exact password bytes and paste the result without spaces.",
 	statusKeptPassEncodedTooLong: "The decoded password is %d bytes; the released limit is %d bytes.",
-	legacyCredentialReviewNote:   "This upgrade replaces the v1.0.0 administrator password hash with the current one after a successful deployment. You will be asked for the existing password next; it is never shown or logged. If the upgrade fails, the old password keeps working.",
+	statusKeptPassLineBreak:      "A line break needs encoded mode: press ctrl+e and enter canonical padded Base64.",
 	logMigrationUnavailable:      "the target release does not carry the credential migration commands; the existing v1.0.0 password is preserved and still works",
 
 	wifiHeading:              "Wi-Fi",
@@ -495,7 +544,6 @@ var enCatalog = catalog{
 	signalFair:               "fair",
 	signalWeak:               "weak",
 	logWiFiSkipped:           "Wi-Fi skipped by the user",
-	logAcceptDebugging:       "On the device, accept the \"Allow USB debugging?\" prompt for this computer.",
 	logNoStableSerial:        "warning: this device has no stable serial; ADB cannot authenticate it across a reconnect",
 	logKeepingPassword:       "keeping the existing administrator password; verifying it before launch",
 	logWiFiConnectedFormat:   "Wi-Fi is already connected: %s (%s)",
@@ -524,25 +572,27 @@ var enCatalog = catalog{
 	marusiaNoSession: "No stock voice-agent session was found, so nothing could be migrated.",
 	marusiaPaste:     "Paste a token (hidden) or skip; you can set it later in the Web UI.",
 
-	completeHeading:      "Installation complete",
-	finishedWithErrors:   "Installation finished with errors",
-	labelWebUI:           "Web UI",
-	labelCertFingerprint: "Cert SHA-256",
-	labelDownload:        "Download",
-	labelVerify:          "Verify",
-	labelAdmin:           "Admin",
-	labelWiFi:            "Wi-Fi",
-	labelMarusia:         "Marusia",
-	labelRollback:        "Rollback",
-	adminSet:             "password set (shown after deployment)",
-	adminKept:            "existing password kept",
-	wifiSkipped:          "skipped",
-	trustCertNote:        "Trust the certificate after comparing the fingerprint; the Web UI is self-signed.",
-	marusiaMigrated:      "stock session migrated; vendor file left in place",
-	marusiaTokenSet:      "VK access token stored",
-	marusiaNoToken:       "installed without a token",
-	appsSectionHeading:   "Apps",
-	nothingDeleted:       "Nothing was deleted. Vendor software and files are preserved; the boot hook can be disabled.",
+	completeHeading:           "Installation complete",
+	finishedWithErrors:        "Installation finished with errors",
+	labelWebUI:                "Web UI",
+	labelCertFingerprint:      "Cert SHA-256",
+	labelDownload:             "Download",
+	labelVerify:               "Verify",
+	labelAdmin:                "Admin",
+	labelWiFi:                 "Wi-Fi",
+	labelMarusia:              "Marusia",
+	labelRollback:             "Rollback",
+	adminSet:                  "password set (shown after deployment)",
+	adminKept:                 "existing password kept",
+	wifiSkipped:               "skipped",
+	trustCertNote:             "Trust the certificate after comparing the fingerprint; the Web UI is self-signed.",
+	marusiaMigrated:           "stock session migrated; vendor file left in place",
+	marusiaTokenSet:           "VK access token stored",
+	marusiaNoToken:            "installed without a token",
+	appsSectionHeading:        "Apps",
+	nothingDeleted:            "Nothing was deleted. Vendor software and files are preserved; the boot hook can be disabled.",
+	warningStartupSoundFormat: "The deployment and password are complete, but the startup jingle preference was not saved: %v",
+	warningStartupSoundHint:   "The device is ready to use. Set the preference later in the device shell with `capsulad-cli settings startup-sound on` or `capsulad-cli settings startup-sound off`.",
 
 	errorHeading:          "Installation stopped",
 	whatNextHeading:       "What next?",
@@ -590,10 +640,70 @@ var enCatalog = catalog{
 	abortStepFallback:        "a device step",
 
 	errPasswordShortFormat:  "password must be at least %d characters",
-	errPasswordNewline:      "a line break needs the encoded mode; press ctrl+e and enter canonical Base64",
+	errPasswordNewline:      "a line break is not allowed in a password",
 	errSSIDEmpty:            "SSID is empty",
 	errSSIDStartsDashFormat: "SSID %q starts with '-'; enter it manually with a different spelling or choose another network",
 	errSSIDControl:          "SSID contains a control character",
+
+	progressRelease:   "Getting the update",
+	progressConnect:   "Connecting to the speaker",
+	progressCheck:     "Checking the speaker",
+	progressBackup:    "Backing up the original software",
+	progressSpace:     "Checking free space",
+	progressPrepare:   "Preparing the installation",
+	progressInstall:   "Installing capsulad",
+	progressWait:      "Waiting for the speaker to restart",
+	progressVerify:    "Checking the web interface",
+	progressFinish:    "Finishing up",
+	detailRelease:     "Resolving the release and app channel",
+	detailConnect:     "Opening the device transport",
+	detailCheck:       "Reading the board, firmware and identity",
+	detailBackup:      "Streaming and verifying the stock backup",
+	detailSpace:       "Measuring the data partition",
+	detailPrepare:     "Uploading and staging the installation",
+	detailCredentials: "Creating the administrator credentials",
+	detailInstall:     "The device is installing capsulad",
+	detailWait:        "The link may drop while the daemon restarts",
+	detailVerify:      "Checking the pinned HTTPS certificate",
+	detailFinish:      "Applying the last credentials and settings",
+	progressSkipped:   "skipped",
+	progressHeading:   "Installation progress",
+	logHeading:        "Installation log",
+	logEmpty:          "No details yet.",
+
+	buttonBack:          "Back",
+	buttonContinue:      "Continue",
+	buttonNext:          "Next",
+	buttonConnect:       "Connect",
+	buttonRescan:        "Rescan",
+	buttonDetails:       "Show log",
+	buttonHideDetails:   "Hide log",
+	buttonStop:          "Stop",
+	buttonVerify:        "Verify",
+	buttonCopy:          "Copy",
+	buttonChange:        "Change",
+	buttonSave:          "Save",
+	buttonJoin:          "Join",
+	buttonAll:           "All",
+	buttonNone:          "None",
+	buttonSkip:          "Skip",
+	buttonUseTCP:        "Use TCP",
+	buttonManual:        "Manual",
+	buttonInstall:       "Install",
+	adbDevicesHeading:   "Connected ADB devices",
+	adbScanning:         "Scanning for connected devices…",
+	adbNoDevices:        "No ADB devices found. Connect a speaker by USB, or use a network address.",
+	adbReady:            "ready",
+	adbUnauthorized:     "ADB access denied",
+	adbOffline:          "offline",
+	adbUSB:              "USB",
+	adbNetwork:          "network",
+	adbUseTCP:           "Network (TCP)",
+	adbTCPHint:          "Enter the speaker's address, for example 192.168.1.42:5555.",
+	adbSelectedNote:     "The installer will use the selected device.",
+	adbPlatformUnknown:  "platform unknown",
+	adbNotCapsula:       "This transport did not identify as a VK Capsula; select a verified device.",
+	adbScanFailedFormat: "Device scan failed: %v",
 
 	platformLabels: map[device.Platform]string{
 		device.PlatformRockchipStock:   "Jailbroken stock (Rockchip RK3308)",
@@ -621,28 +731,30 @@ var ruCatalog = catalog{
 	stepHostKey:        "Ключ узла SSH",
 	stepAbort:          "Подтверждение остановки",
 
-	hintDevice:         "↑/↓ выбор · enter выбрать/продолжить · ctrl+c выход",
-	hintFirmware:       "↑/↓ выбор · enter продолжить · esc назад · ctrl+c выход",
-	hintAddressStock:   "tab сменить сеть/USB · enter продолжить · esc назад",
-	hintAddressAlpine:  "tab/shift+tab поля · enter подключиться · esc назад",
-	hintUSB:            "↑/↓ выбор · enter подключиться · esc назад",
-	hintForm:           "↑/↓ выбор · enter/space изменить · esc назад",
-	hintFormEditing:    "enter сохранить · esc отмена",
-	hintSummary:        "enter установить · esc назад",
-	hintKeptPassword:   "enter проверить · esc назад",
-	hintWorking:        "pgup/pgdn журнал · esc остановить · ctrl+c остановить",
-	hintPassword:       "enter продолжить · space подтвердить · c копировать · n изменить",
-	hintChangePassword: "enter сохранить · esc назад",
-	hintWiFi:           "enter подключиться · ↑/↓ выбор · m вручную · r обновить · s пропустить · esc назад",
-	hintWiFiPass:       "enter подключиться · esc назад",
-	hintWiFiManual:     "enter продолжить · ctrl+o открытая сеть · esc назад",
-	hintApps:           "enter установить · space отметить · a все · n ничего · s пропустить · esc назад",
-	hintMarusia:        "enter сохранить токен · esc пропустить",
-	hintComplete:       "enter/q выход",
-	hintError:          "↑/↓ выбор · enter выполнить · q выход",
-	hintHostKey:        "y доверять · n отклонить",
-	hintAbort:          "↑/↓ выбор · enter подтвердить · ctrl+c остановить сейчас",
-	hintScroll:         "↕ pgup/pgdn",
+	hintDevice:              "↑/↓ выбор · ←/→ раздел · enter/space отметить · ctrl+c выход",
+	hintFirmware:            "↑/↓ выбор · enter/space отметить · tab кнопки · esc назад",
+	hintAddressStock:        "↑/↓ выбор · enter/space отметить · tab кнопки · r обновить · esc назад",
+	hintAddressEditing:      "enter подключиться · ↑/↓ выйти из поля · esc назад",
+	hintAddressAlpine:       "↑/↓ поля · tab кнопки · enter подключиться · esc назад",
+	hintForm:                "↑/↓ выбор · enter/space изменить · esc назад",
+	hintFormEditing:         "enter сохранить · ↑/↓ переход · esc отмена",
+	hintSummary:             "enter установить · esc назад",
+	hintKeptPassword:        "enter проверить · ↑/↓ кнопки · esc назад",
+	hintKeptPasswordEncoded: "enter проверить · ctrl+e обычный · ↑/↓ кнопки · esc назад",
+	hintWorking:             "l показать/скрыть журнал · esc остановить · ctrl+c остановить",
+	hintPassword:            "enter продолжить · space подтвердить · c копировать · n изменить",
+	hintChangePassword:      "enter сохранить · ↑/↓ кнопки · esc назад",
+	hintWiFi:                "↑/↓ выбор · enter/space отметить · tab кнопки · m вручную · s пропустить",
+	hintWiFiPass:            "enter подключиться · ↑/↓ кнопки · esc назад",
+	hintWiFiManual:          "enter продолжить · ↑/↓ кнопки · ctrl+o открыть",
+	hintApps:                "enter/space отметить · a все · n ничего · s пропустить · tab кнопки",
+	hintMarusia:             "enter сохранить токен · ↑/↓ кнопки · esc пропустить",
+	hintComplete:            "enter/q выход",
+	hintError:               "↑/↓ выбор · enter/space выполнить · q выход",
+	hintHostKey:             "y доверять · n отклонить",
+	hintAbort:               "↑/↓ выбор · enter/space подтвердить · ctrl+c остановить сейчас",
+	hintScroll:              "↕ pgup/pgdn",
+	hintButtons:             "←/→ выбрать кнопку · enter нажать · esc выйти · tab далее",
 
 	deviceHeading:  "Выберите язык и устройство",
 	languageLabel:  "Язык",
@@ -680,16 +792,6 @@ var ruCatalog = catalog{
 	addressAlpineNote:    "Нужен пароль или закрытый ключ. Ключ узла закрепляется при первом подключении.",
 	statusAddressEmpty:   "Сначала введите адрес устройства.",
 	statusAlpineCreds:    "Для Alpine нужен пароль SSH или закрытый ключ.",
-	adbTransportLabel:    "Транспорт ADB",
-	transportNetwork:     "Сеть (TCP/IP)",
-	transportUSB:         "USB-кабель",
-	usbPrerequisite:      "Подключите устройство кабелем с передачей данных и включите отладку по USB. Подтвердите доверие этому компьютеру на устройстве.",
-	usbHeading:           "Выберите USB-устройство",
-	usbEmpty:             "USB-устройства ADB не найдены. Проверьте кабель, отладку по USB и запрос авторизации, затем вернитесь и повторите поиск.",
-	usbSelectHint:        "Выберите серийный номер явно. Для unauthorized ожидается подтверждение на устройстве; offline сначала нужно восстановить.",
-	usbAuthorized:        "авторизовано",
-	usbUnauthorized:      "не авторизовано",
-	usbOffline:           "не в сети",
 	usbNoWebAddress:      "Нет доступного сетевого URL, соответствующего сертификату. Временный USB-туннель закрыт; подключите Wi-Fi и проверьте имена в сертификате.",
 	usbCertAccessNote:    "Имя в сертификате должно разрешаться в адрес устройства. IP Wi-Fi может не совпадать с сертификатом. Для IP вручную выполните `capsulad-cli cert renew -hostname <имя> -ip <ip>` на устройстве, перезапустите capsulad и заново импортируйте сертификат.",
 
@@ -701,7 +803,7 @@ var ruCatalog = catalog{
 	passRecommended:        "рекомендуется",
 	passCustomHint:         "Введите пароль и нажмите enter (esc отменяет).",
 	passwordCaptured:       "Пароль принят; он будет передан через stdin.",
-	optJingle:              "Вкл. мелодию запуска",
+	optJingle:              "Оставить мелодию запуска",
 	optIdentity:            "ADB не может подтвердить подлинность устройства",
 	optForce:               "Всё равно попытаться установить",
 	formContinue:           "Далее",
@@ -734,7 +836,7 @@ var ruCatalog = catalog{
 	usbClockNote:          "При подключении по USB часы устройства с отклонением более 60 секунд будут установлены по часам компьютера. Недействительный сертификат не заменяется автоматически: следуйте инструкции восстановления и импортируйте новый сертификат.",
 
 	opPrepare:        "Подключение к устройству и подготовка установки",
-	opDiscoverUSB:    "Поиск USB-устройств ADB",
+	opDiscoverADB:    "Поиск устройств ADB",
 	opDeploy:         "Развёртывание capsulad (отдельно; соединение может прерваться)",
 	opWiFiStatus:     "Чтение состояния Wi-Fi",
 	opWiFiConnect:    "Подключение к сети Wi-Fi",
@@ -754,14 +856,15 @@ var ruCatalog = catalog{
 	changePasswordHeading:        "Задайте новый пароль администратора",
 	changePasswordNote:           "Он передаётся на устройство через stdin и не попадает в argv или журнал.",
 	keptPassHeading:              "Подтвердите существующий пароль администратора",
-	keptPassNote:                 "Это обновление с v1.0.0. Пароль проверяется новым CLI устройства, передаётся через stdin и перехешируется только после успешной проверки здоровья развёртывания. Он не отображается и не журналируется. Нажмите ctrl+e, только если пароль содержит байты, которые нельзя передать одной строкой; режим кодирования принимает канонический Base64 с выравниванием и сохраняет точные байты, включая некорректный UTF-8.",
+	keptPassNote:                 "Введите существующий пароль администратора. Он проверяется перед развёртыванием и никогда не отображается и не журналируется. Нажмите ctrl+e, только если пароль содержит байты, которые нельзя передать одной строкой; режим кодирования принимает канонический Base64 с выравниванием и сохраняет точные байты, включая некорректный UTF-8.",
 	keptPassEncodedLabel:         "Режим кодирования: введите канонический Base64 с выравниванием для точных байтов пароля. Обычный ввод не декодируется; ctrl+e переключает режимы.",
 	keptPassEncodedNote:          "Значение Base64 декодируется один раз и передаётся как точные байты пароля, включая переводы строк и некорректный UTF-8. Оно не попадает в argv или журнал.",
-	hintKeptPasswordEncoded:      "enter проверить · ctrl+e обычный · esc назад",
 	statusKeptPassRequired:       "Введите существующий пароль администратора.",
+	keptPassFieldLabel:           "Существующий пароль администратора",
+	statusKeptPassTooLong:        "Существующий пароль занимает %d байт; предел выпущенной версии — %d байт.",
 	statusKeptPassEncodedInvalid: "Это не канонический Base64 с выравниванием. Закодируйте точные байты пароля и вставьте результат без пробелов.",
 	statusKeptPassEncodedTooLong: "Декодированный пароль занимает %d байт; предел выпущенной версии — %d байт.",
-	legacyCredentialReviewNote:   "Это обновление заменит хеш пароля администратора v1.0.0 на текущий после успешного развёртывания. Далее потребуется существующий пароль; он не отображается и не журналируется. Если обновление не удастся, старый пароль продолжит работать.",
+	statusKeptPassLineBreak:      "Для перевода строки нужен режим кодирования: нажмите ctrl+e и введите канонический Base64 с выравниванием.",
 	logMigrationUnavailable:      "целевой релиз не содержит команд миграции учётных данных; существующий пароль v1.0.0 сохранён и продолжает работать",
 
 	wifiHeading:              "Wi-Fi",
@@ -787,7 +890,6 @@ var ruCatalog = catalog{
 	signalFair:               "средне",
 	signalWeak:               "слабо",
 	logWiFiSkipped:           "Wi-Fi пропущен пользователем",
-	logAcceptDebugging:       "На устройстве примите запрос «Разрешить отладку по USB?» для этого компьютера.",
 	logNoStableSerial:        "предупреждение: у устройства нет стабильного серийного номера; ADB не сможет подтвердить его после переподключения",
 	logKeepingPassword:       "сохраняется существующий пароль администратора; проверка перед запуском",
 	logWiFiConnectedFormat:   "Wi-Fi уже подключён: %s (%s)",
@@ -816,25 +918,27 @@ var ruCatalog = catalog{
 	marusiaNoSession: "Сохранённая сессия голосового агента не найдена, переносить нечего.",
 	marusiaPaste:     "Вставьте токен (скрыто) или пропустите; его можно задать позже в Web UI.",
 
-	completeHeading:      "Установка завершена",
-	finishedWithErrors:   "Установка завершена с ошибками",
-	labelWebUI:           "Web UI",
-	labelCertFingerprint: "SHA-256 сертификата",
-	labelDownload:        "Скачать",
-	labelVerify:          "Проверить",
-	labelAdmin:           "Админ",
-	labelWiFi:            "Wi-Fi",
-	labelMarusia:         "Marusia",
-	labelRollback:        "Откат",
-	adminSet:             "пароль задан (показан после развёртывания)",
-	adminKept:            "существующий пароль сохранён",
-	wifiSkipped:          "пропущено",
-	trustCertNote:        "Доверьтесь сертификату после сверки отпечатка; Web UI использует самоподписанный сертификат.",
-	marusiaMigrated:      "сессия поставщика перенесена; файл поставщика оставлен на месте",
-	marusiaTokenSet:      "токен доступа VK сохранён",
-	marusiaNoToken:       "установлено без токена",
-	appsSectionHeading:   "Приложения",
-	nothingDeleted:       "Ничего не удалено. Программы и файлы поставщика сохранены; загрузочный хук можно отключить.",
+	completeHeading:           "Установка завершена",
+	finishedWithErrors:        "Установка завершена с ошибками",
+	labelWebUI:                "Web UI",
+	labelCertFingerprint:      "SHA-256 сертификата",
+	labelDownload:             "Скачать",
+	labelVerify:               "Проверить",
+	labelAdmin:                "Админ",
+	labelWiFi:                 "Wi-Fi",
+	labelMarusia:              "Marusia",
+	labelRollback:             "Откат",
+	adminSet:                  "пароль задан (показан после развёртывания)",
+	adminKept:                 "существующий пароль сохранён",
+	wifiSkipped:               "пропущено",
+	trustCertNote:             "Доверьтесь сертификату после сверки отпечатка; Web UI использует самоподписанный сертификат.",
+	marusiaMigrated:           "сессия поставщика перенесена; файл поставщика оставлен на месте",
+	marusiaTokenSet:           "токен доступа VK сохранён",
+	marusiaNoToken:            "установлено без токена",
+	appsSectionHeading:        "Приложения",
+	nothingDeleted:            "Ничего не удалено. Программы и файлы поставщика сохранены; загрузочный хук можно отключить.",
+	warningStartupSoundFormat: "Развёртывание и пароль готовы, но настройка мелодии запуска не сохранена: %v",
+	warningStartupSoundHint:   "Устройство готово к работе. Задайте настройку позже в оболочке устройства: `capsulad-cli settings startup-sound on` или `capsulad-cli settings startup-sound off`.",
 
 	errorHeading:          "Установка остановлена",
 	whatNextHeading:       "Что дальше?",
@@ -882,10 +986,70 @@ var ruCatalog = catalog{
 	abortStepFallback:        "шаг устройства",
 
 	errPasswordShortFormat:  "пароль должен содержать не менее %d символов",
-	errPasswordNewline:      "перевод строки требует режима кодирования; нажмите ctrl+e и введите канонический Base64",
+	errPasswordNewline:      "перевод строки недопустим в пароле",
 	errSSIDEmpty:            "SSID пуст",
 	errSSIDStartsDashFormat: "SSID %q начинается с '-'; введите другое имя или выберите другую сеть",
 	errSSIDControl:          "SSID содержит управляющий символ",
+
+	progressRelease:   "Получение обновления",
+	progressConnect:   "Подключение к колонке",
+	progressCheck:     "Проверка колонки",
+	progressBackup:    "Резервная копия заводского ПО",
+	progressSpace:     "Проверка свободного места",
+	progressPrepare:   "Подготовка установки",
+	progressInstall:   "Установка capsulad",
+	progressWait:      "Ожидание перезапуска колонки",
+	progressVerify:    "Проверка веб-интерфейса",
+	progressFinish:    "Завершение",
+	detailRelease:     "Выбор релиза и канала приложений",
+	detailConnect:     "Открытие канала связи с устройством",
+	detailCheck:       "Чтение платы, прошивки и идентификатора",
+	detailBackup:      "Передача и проверка заводской резервной копии",
+	detailSpace:       "Измерение раздела данных",
+	detailPrepare:     "Загрузка и размещение файлов установки",
+	detailCredentials: "Создание учётной записи администратора",
+	detailInstall:     "Устройство устанавливает capsulad",
+	detailWait:        "Связь может прерваться при перезапуске демона",
+	detailVerify:      "Проверка HTTPS-сертификата",
+	detailFinish:      "Применение пароля и настроек",
+	progressSkipped:   "пропущено",
+	progressHeading:   "Ход установки",
+	logHeading:        "Журнал установки",
+	logEmpty:          "Подробностей пока нет.",
+
+	buttonBack:          "Назад",
+	buttonContinue:      "Далее",
+	buttonNext:          "Далее",
+	buttonConnect:       "Подключиться",
+	buttonRescan:        "Обновить",
+	buttonDetails:       "Показать журнал",
+	buttonHideDetails:   "Скрыть журнал",
+	buttonStop:          "Остановить",
+	buttonVerify:        "Проверить",
+	buttonCopy:          "Копировать",
+	buttonChange:        "Изменить",
+	buttonSave:          "Сохранить",
+	buttonJoin:          "Подключиться",
+	buttonAll:           "Все",
+	buttonNone:          "Ничего",
+	buttonSkip:          "Пропустить",
+	buttonUseTCP:        "Ввести адрес",
+	buttonManual:        "Вручную",
+	buttonInstall:       "Установить",
+	adbDevicesHeading:   "Подключённые устройства ADB",
+	adbScanning:         "Поиск подключённых устройств…",
+	adbNoDevices:        "Устройства ADB не найдены. Подключите колонку по USB или введите сетевой адрес.",
+	adbReady:            "готово",
+	adbUnauthorized:     "нет доступа к ADB",
+	adbOffline:          "недоступно",
+	adbUSB:              "USB",
+	adbNetwork:          "сеть",
+	adbUseTCP:           "Сеть (TCP)",
+	adbTCPHint:          "Введите адрес колонки, например 192.168.1.42:5555.",
+	adbSelectedNote:     "Установщик использует выбранное устройство.",
+	adbPlatformUnknown:  "платформа неизвестна",
+	adbNotCapsula:       "Это устройство не определилось как VK Capsula; выберите проверенное устройство.",
+	adbScanFailedFormat: "Не удалось найти устройства: %v",
 
 	platformLabels: map[device.Platform]string{
 		device.PlatformRockchipStock:   "Взломанная заводская (Rockchip RK3308)",

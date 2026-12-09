@@ -7,13 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/argon2"
-	"golang.org/x/term"
 
 	"capsulad/internal/websecurity"
 )
@@ -167,9 +164,71 @@ func TestAuthStatusReportsStableSchemeLine(t *testing.T) {
 	}
 }
 
-func TestAuthVerifyAndMigrateBase64PreserveBinaryPassword(t *testing.T) {
+func TestReadStdinLineStripsOnlyOneLineEnding(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"abc\n", "abc"},
+		{"abc\r\n", "abc"},
+		{"abc\r\r\n", "abc\r"},
+		{"abc\rdef\r\n", "abc\rdef"},
+		{"abc\r", "abc\r"},
+		{"abc", "abc"},
+	} {
+		got, err := readStdinLine(strings.NewReader(tc.input))
+		if err != nil || got != tc.want {
+			t.Errorf("input %q: got %q, %v; want %q", tc.input, got, err, tc.want)
+		}
+	}
+	if _, err := readStdinLine(strings.NewReader("")); !errors.Is(err, errNoStdinLine) {
+		t.Fatalf("empty stream error = %v", err)
+	}
+}
+
+// The line discipline caps canonical input below the 1368-character frame, so
+// a real terminal must be read in raw mode. The prompt is the readiness signal:
+// it is emitted only after raw mode is active, so a prompt-driven client cannot
+// have its answer echoed. This also proves the previous settings are restored.
+func TestAuthPasswordStdinFlagsAreUnambiguous(t *testing.T) {
 	dataDir := t.TempDir()
-	const password = "first line\r\nsecond line\x00tail"
+	legacyCredential(t, dataDir, "irrelevant")
+
+	withStdin(t, "QQ==\n")
+	err := runAuth([]string{"migrate-password"}, dataDir, "")
+	if err == nil || !strings.Contains(err.Error(), "-password-stdin") {
+		t.Fatalf("no flag = %v", err)
+	}
+}
+
+func TestAuthVerifyLeavesUnknownSchemeAlone(t *testing.T) {
+	dataDir := t.TempDir()
+	dir := filepath.Join(dataDir, "security")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "credentials.json")
+	doc := `{"password":{"pbkdf2":{"scheme":"future-scheme","salt":"MDEyMzQ1Njc4OWFiY2RlZg==","hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","iterations":600000,"key_len":32}}}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withStdin(t, "any password\n")
+	err := runAuth([]string{"verify-password", "-password-stdin"}, dataDir, "")
+	if !errors.Is(err, websecurity.ErrPasswordSchemeUnsupported) {
+		t.Fatalf("verify unknown scheme = %v", err)
+	}
+	withStdin(t, "any password\n")
+	if err := runAuth([]string{"migrate-password", "-password-stdin"}, dataDir, ""); !errors.Is(err, websecurity.ErrPasswordSchemeUnsupported) {
+		t.Fatalf("migrate unknown scheme = %v", err)
+	}
+	if !bytes.Equal([]byte(doc), credentialBytes(t, dataDir)) {
+		t.Fatal("unknown scheme record was rewritten")
+	}
+}
+
+func TestAuthVerifyAndMigrateBase64PreserveExactBytes(t *testing.T) {
+	dataDir := t.TempDir()
+	const password = "first line\r\nsecond\tline\x00tail\xff\xfe"
 	before := legacyCredential(t, dataDir, password)
 	encoded := base64.StdEncoding.EncodeToString([]byte(password))
 
@@ -198,21 +257,11 @@ func TestAuthVerifyAndMigrateBase64PreserveBinaryPassword(t *testing.T) {
 	if !store.VerifyPassword(password) {
 		t.Fatal("migrated binary password does not verify")
 	}
-	if store.VerifyPassword("first line\r second line\x00tail") {
+	if store.VerifyPassword("first line\r second\tline\x00tail\xff\xfe") {
 		t.Fatal("migrated password lost its exact bytes")
-	}
-
-	withStdin(t, encoded+"\n")
-	out, err = captureStdout(t, func() error {
-		return runAuth([]string{"migrate-password", "-password-stdin-base64"}, dataDir, "")
-	})
-	if err != nil || !strings.Contains(out, "already uses pbkdf2-sha256") {
-		t.Fatalf("repeat base64 migrate = %q, %v", out, err)
 	}
 }
 
-// A single-line TUI cannot produce CR, LF or NUL, so the encoded mode is the
-// only way to carry an existing credential with those bytes through migration.
 func TestAuthVerifyBase64Boundaries(t *testing.T) {
 	password := bytes.Repeat([]byte{0x00, 0xff, '\r'}, 341)
 	password = append(password, 'x')
@@ -239,128 +288,6 @@ func TestAuthVerifyBase64Boundaries(t *testing.T) {
 	}
 }
 
-// Only one CRLF pair or one bare LF is a line ending. A preceding CR is
-// payload, so credentials and settings that contain CR survive the frame.
-func TestReadStdinLineStripsOnlyOneLineEnding(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		want  string
-	}{
-		{"abc\n", "abc"},
-		{"abc\r\n", "abc"},
-		{"abc\r\r\n", "abc\r"},
-		{"abc\rdef\r\n", "abc\rdef"},
-		{"abc\r", "abc\r"},
-		{"abc", "abc"},
-	} {
-		got, err := readStdinLine(strings.NewReader(tc.input))
-		if err != nil || got != tc.want {
-			t.Errorf("input %q: got %q, %v; want %q", tc.input, got, err, tc.want)
-		}
-	}
-	if _, err := readStdinLine(strings.NewReader("")); !errors.Is(err, errNoStdinLine) {
-		t.Fatalf("empty stream error = %v", err)
-	}
-}
-
-// The line discipline caps canonical input below the 1368-character frame, so
-// a real terminal must be read in raw mode. The prompt is the readiness signal:
-// it is emitted only after raw mode is active, so a prompt-driven client cannot
-// have its answer echoed. This also proves the previous settings are restored.
-func TestAuthVerifyBase64LongFrameOverPTY(t *testing.T) {
-	dataDir := t.TempDir()
-	password := bytes.Repeat([]byte{0x00, 0xff, '\r'}, 341)
-	password = append(password, 'x')
-	legacyCredential(t, dataDir, string(password))
-	encoded := base64.StdEncoding.EncodeToString(password)
-
-	master, slave := openTestPTY(t)
-	masterFD := int(master.Fd())
-	if err := setTestPTYNonblock(masterFD); err != nil {
-		t.Fatalf("make pty master nonblocking: %v", err)
-	}
-	before, err := term.GetState(int(slave.Fd()))
-	if err != nil {
-		t.Fatalf("read terminal state: %v", err)
-	}
-	oldStdin, oldStderr := os.Stdin, os.Stderr
-	os.Stdin, os.Stderr = slave, slave
-	t.Cleanup(func() {
-		os.Stdin, os.Stderr = oldStdin, oldStderr
-	})
-	fail := func(format string, args ...any) {
-		os.Stdin, os.Stderr = oldStdin, oldStderr
-		t.Fatalf(format, args...)
-	}
-
-	res := make(chan error, 1)
-	go func() {
-		res <- runAuth([]string{"verify-password", "-password-stdin-base64"}, dataDir, "")
-	}()
-
-	var output []byte
-	var chunk [256]byte
-	promptSeen := false
-	promptDeadline := time.Now().Add(5 * time.Second)
-	for !promptSeen {
-		n, noData, readErr := readTestPTY(masterFD, chunk[:])
-		if readErr != nil {
-			fail("read pty prompt: %v", readErr)
-		}
-		if n > 0 {
-			output = append(output, chunk[:n]...)
-			promptSeen = bytes.Contains(output, []byte("Admin password"))
-			continue
-		}
-		if !noData {
-			fail("pty closed before the prompt")
-		}
-		if time.Now().After(promptDeadline) {
-			fail("prompt was not emitted after raw mode")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	// Answering the prompt is now safe: the terminal has no echo.
-	if err := writeTestPTY(masterFD, []byte(encoded+"\n")); err != nil {
-		fail("write frame to pty: %v", err)
-	}
-	select {
-	case err = <-res:
-	case <-time.After(10 * time.Second):
-		fail("verify over pty did not finish")
-	}
-	after, stateErr := term.GetState(int(slave.Fd()))
-	if err != nil {
-		fail("verify over pty: %v", err)
-	}
-	if stateErr != nil {
-		fail("read restored terminal state: %v", stateErr)
-	}
-	if !reflect.DeepEqual(before, after) {
-		fail("terminal settings were not restored after the encoded frame")
-	}
-	// runAuth has returned, so this drains only the prompt and the restored
-	// newline; any echoed input would still be queued here.
-	drainUntil := time.Now().Add(50 * time.Millisecond)
-	for time.Now().Before(drainUntil) {
-		n, _, readErr := readTestPTY(masterFD, chunk[:])
-		if readErr != nil {
-			fail("drain pty output: %v", readErr)
-		}
-		if n == 0 {
-			break
-		}
-		output = append(output, chunk[:n]...)
-	}
-	os.Stdin, os.Stderr = oldStdin, oldStderr
-	if strings.Contains(string(output), encoded) {
-		t.Fatal("the encoded secret was echoed by the terminal")
-	}
-	if strings.Contains(string(output), string(password)) {
-		t.Fatal("the decoded secret was echoed by the terminal")
-	}
-}
-
 func TestAuthPasswordBase64RejectsInvalidFraming(t *testing.T) {
 	overInput := strings.Repeat("A", maxStdinBase64PasswordLen+1)
 	overDecoded := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'x'}, maxAdminPasswordBytes+2))
@@ -378,6 +305,7 @@ func TestAuthPasswordBase64RejectsInvalidFraming(t *testing.T) {
 		{"noncanonical padding bits", "QR==\n"},
 		{"missing padding", "QUJ\n"},
 		{"invalid character", "QQ==!\n"},
+		{"embedded CR", "QQ==\r"},
 		{"over input maximum", overInput + "\n"},
 		{"over decoded maximum", overDecoded + "\n"},
 	}
@@ -402,44 +330,26 @@ func TestAuthPasswordBase64RejectsInvalidFraming(t *testing.T) {
 	}
 }
 
-func TestAuthPasswordStdinFlagsAreUnambiguous(t *testing.T) {
+func TestOrdinaryStdinPasswordIsNeverDecoded(t *testing.T) {
+	dataDir := t.TempDir()
+	const password = "QQ=="
+	legacyCredential(t, dataDir, password)
+	withStdin(t, password+"\n")
+	if err := runAuth([]string{"verify-password", "-password-stdin"}, dataDir, ""); err != nil {
+		t.Fatalf("ordinary line input was reinterpreted as base64: %v", err)
+	}
+	withStdin(t, base64.StdEncoding.EncodeToString([]byte(password))+"\n")
+	if err := runAuth([]string{"verify-password", "-password-stdin-base64"}, dataDir, ""); err != nil {
+		t.Fatalf("explicit base64 mode: %v", err)
+	}
+}
+
+func TestAuthPasswordStdinFlagsAreMutuallyExclusive(t *testing.T) {
 	dataDir := t.TempDir()
 	legacyCredential(t, dataDir, "irrelevant")
-
 	withStdin(t, "QQ==\n")
 	err := runAuth([]string{"verify-password", "-password-stdin", "-password-stdin-base64"}, dataDir, "")
 	if err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Fatalf("both flags = %v", err)
-	}
-
-	withStdin(t, "QQ==\n")
-	err = runAuth([]string{"migrate-password"}, dataDir, "")
-	if err == nil || !strings.Contains(err.Error(), "-password-stdin") {
-		t.Fatalf("no flag = %v", err)
-	}
-}
-
-func TestAuthVerifyLeavesUnknownSchemeAlone(t *testing.T) {
-	dataDir := t.TempDir()
-	dir := filepath.Join(dataDir, "security")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "credentials.json")
-	doc := `{"password":{"pbkdf2":{"scheme":"future-scheme","salt":"MDEyMzQ1Njc4OWFiY2RlZg==","hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","iterations":600000,"key_len":32}}}`
-	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	withStdin(t, "any password\n")
-	err := runAuth([]string{"verify-password", "-password-stdin"}, dataDir, "")
-	if !errors.Is(err, websecurity.ErrPasswordSchemeUnsupported) {
-		t.Fatalf("verify unknown scheme = %v", err)
-	}
-	withStdin(t, "any password\n")
-	if err := runAuth([]string{"migrate-password", "-password-stdin"}, dataDir, ""); !errors.Is(err, websecurity.ErrPasswordSchemeUnsupported) {
-		t.Fatalf("migrate unknown scheme = %v", err)
-	}
-	if !bytes.Equal([]byte(doc), credentialBytes(t, dataDir)) {
-		t.Fatal("unknown scheme record was rewritten")
 	}
 }

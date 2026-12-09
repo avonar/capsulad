@@ -404,6 +404,11 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   produced a validated 345-entry archive over the raw PTY fallback. BusyBox
   reported two nonfatal socket warnings; keeping diagnostics off the tar stream
   prevented header corruption. No deployment was attempted in this check.
+- Host installer tests cover late and superseded ADB discovery, independent language and device
+  selection, TCP Connect and Back navigation, byte-exact legacy password migration, and continuing
+  setup when an older CLI or a settings error prevents saving the startup-jingle preference.
+  CLI deploy fixtures verify that a free-space rejection leaves the one-shot marker intact and
+  rollback restores it. The revised installer paths have not been retested on a speaker.
 - `make installer-artifacts PLATFORM=rockchip-stock` on macOS finished the GNU core
   build and Docker accepted the AirPlay build platform. The bounded check stopped
   during AirPlay's dependency download; final offline artifact staging was not verified.

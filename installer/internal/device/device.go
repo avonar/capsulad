@@ -50,7 +50,7 @@ type Device interface {
 
 // Errors the installer distinguishes.
 var (
-	ErrUnauthorized = errors.New("device is not authorized yet")
+	ErrUnauthorized = errors.New("device is not authorised for ADB")
 	ErrUnreachable  = errors.New("device is unreachable")
 	ErrHostKey      = errors.New("SSH host key mismatch")
 )

@@ -15,19 +15,22 @@ changes the device-side build outputs in the root module.
 | Need | When |
 |---|---|
 | `adb` (Android platform-tools) | jailbroken stock images (Rockchip RK3308 or Amlogic A113X) |
-| Data-capable USB cable and USB debugging enabled | jailbroken stock over USB |
+| Data-capable USB cable and ADB access from the jailbroken image (no consent prompt) | jailbroken stock over USB |
 | SSH reachability, root password or private key | Alpine Linux (Amlogic A113X) |
 | Network access to GitHub Releases, or an offline release tree | obtaining artifacts |
 | The deployer's 8 MiB data-partition reserve plus any daemon growth | the deployment; the installer reports the exact floor before starting |
 
 Stock ADB can use either the device's network address or a direct USB cable.
-USB discovery reads `adb devices -l`, shows USB transports by serial and state,
-auto-selects only when exactly one USB device is present and authorized, and
-asks you to choose whenever several are present, including offline or
-unauthorized devices. On first use, unlock the speaker and accept the USB debugging
-prompt for this computer. The installer never runs `adb connect` for USB.
-Network ADB and Alpine SSH still require the computer and device to be
-reachable on the same network.
+The address screen lists every transport already reported by `adb devices -l`
+above a **Network (TCP)** row, including USB serials, their ready,
+unauthorised or offline state and the vendor `devinfo` `PLATFORM` value. A
+connected transport is only selectable when `PLATFORM` identifies a VK Capsula
+(for example `Capsule-14`); unrelated Android devices are rejected. The list is
+refreshed on entry and by the **Rescan** action; there is no separate USB
+switch. Selecting a USB row pins that serial and never calls `adb connect`.
+Jailbroken Capsula images expose root ADB without a consent prompt, and the
+installer never waits for one. Network ADB and Alpine SSH still require the
+computer and device to be reachable on the same network.
 For Alpine, the first SSH connection shows a SHA-256 host-key fingerprint and asks you to trust it.
 
 ## Build and run
@@ -82,25 +85,38 @@ core `release.json` for compatibility with older combined releases.
 
 ## What the interface does
 
-1. **Language and device** — the first screen selects English (UK) or Russian
-   and switches the whole interface immediately. It offers Capsula Mini and the
-   original Fat Capsula. Fat Capsula is supported only on jailbroken stock
-   firmware. The latest published core release has no Fat Capsula bundle, so a
-   matching bundle must currently be supplied in an offline release tree; the
+1. **Language and device** — the first screen has two keyboard-focusable
+   selects: language and product. Enter or space checks the focused row;
+   moving the cursor alone does not change the checked selection, and neither
+   key submits the screen. The **Next** button advances. Up/down moves
+   within a select and crosses to the next control at its edge. Entering the
+   lower device list always starts at its first row. Left/right jumps between
+   the language select, the product select and **Next**, so Tab is not required.
+   It offers Capsula Mini and the original Fat Capsula. Fat
+   Capsula is supported only on jailbroken stock firmware. The latest published
+   core release has no Fat Capsula bundle, so a matching bundle must currently
+   be supplied in an offline release tree; the
    installer does not invent or substitute firmware packages.
 2. **Firmware** — Capsula Mini can use *Jailbroken stock (capsula-jb)* over ADB,
-   or *Alpine Linux* over SSH. Fat Capsula offers stock over ADB only. The
+   or *Alpine Linux* over SSH. Enter or space checks the focused software;
+   **Continue** advances. Fat Capsula has no firmware subpage: it is
+   jailbroken stock over ADB only, so **Next** goes straight to the address
+   screen. The
    board is discovered, not chosen, and is checked against the selected product
    before identity reads or any backup/deployment operation. The device operator
    tested the installer on a real Capsule-14 over both USB ADB and network ADB
    on jailbroken stock firmware. See the [verification record](../docs/VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
-3. **Address and transport** — stock ADB offers Network (`<address>:5555`) or
-   USB. USB scans `adb devices -l`, auto-selects only one present and authorized
-   USB transport, and presents a serial chooser whenever several are present. It
-   filters by USB transport metadata rather than device marketing/model text;
-   USB selection is pinned to that serial and never calls `adb connect`. SSH
-   defaults to `root` and accepts a hidden password, a private key, or both.
-   Network ADB and SSH remain unchanged.
+3. **Address and transport** — stock ADB lists the devices reported by
+   `adb devices -l` above a **Network (TCP)** row: USB serials and network
+   peers, each with its transport, `devinfo` `PLATFORM` and connection state.
+   Only connected rows whose platform identifies a VK Capsula are selectable.
+   Enter or space checks the focused row; **Connect** performs the connection.
+   Checking a USB row pins that serial and never calls `adb connect`; a network
+   row reuses the
+   address adb reports. The TCP row opens the address field. Down leaves that
+   field for the action bar; **Connect** then submits a populated address (and
+   reopens the field only when it is empty). **Rescan** refreshes the list.
+   SSH defaults to `root` and accepts a hidden password, a private key, or both.
 4. **Identity** — the installer reads `/proc/device-tree/serial-number`, then
    `getprop ro.serialno`, then `devinfo`, plus the hostname, and shows the result
    on the installation summary. After the deployment's reconnect it reads the
@@ -134,11 +150,13 @@ core `release.json` for compatibility with older combined releases.
      (8 MiB + any positive staged-minus-installed daemon growth) with the
      available bytes. When short it names installed apps that are not running,
      but never stops or moves them. The deploy tool remains authoritative.
-6. **Installation options** — an arrow-navigated form: the administrator
-   password (generated with `crypto/rand`, 24 characters, or your own, or the
-   existing one when `auth status` says it is set), the one-time jingle (default
-   **off**), and the acknowledgements. Up/Down moves, Enter or Space changes the
-   selected row; there are no letter shortcuts.
+6. **Installation options** — an arrow-navigated form. The administrator
+   password is a checkbox select: generated with `crypto/rand`, 24 characters,
+   your own, or the existing one when `auth status` says it is set.
+   **Keep startup jingle** is a checkbox for whether later boots keep playing
+   it (default **off**), like the acknowledgements. The installation one-shot
+   always plays once. Up/Down moves, Enter or Space changes the selected row;
+   there are no letter shortcuts.
 7. **Installation summary** (step 5 in the interface) — the detected platform,
    identity, backup path and free-space check, with the **Install capsulad**
    action. Esc returns to the options; Enter starts deployment, including when
@@ -188,9 +206,18 @@ core `release.json` for compatibility with older combined releases.
    port forward only for that serial, verifies HTTPS against the pinned device
    certificate and its hostname SAN, then removes the forward on success,
    failure or cancellation. A USB serial is never treated as a LAN IP. The
-   installer writes `<data-dir>/startup-sound.played` when the jingle is off
-   (creating the data directory first), or removes the marker when the jingle is
-   on; the daemon's one-shot cue follows that choice on its first boot.
+   installer enables the deployer's transactional `-rearm-startup-cue` mode
+   only when the bundled CLI advertises it. Under that mode the deployer clears
+   `<data-dir>/startup-sound.played` after its authoritative free-space check
+   and binary activation succeed, and restores the previous marker (including
+   its absence) on a rollback. A prelaunch rejection or an older bundle without
+   the capability therefore leaves the previous marker untouched. After the
+   HTTPS health gate, the installer stores `startup_sound_enabled` according to
+   **Keep startup jingle**; that setting only controls later boots. If that
+   preference write fails (for example an older bundle lacks the command), the
+   deployment and password are still reported complete with a visible
+   warning, and the preference can be set later with
+   `capsulad-cli settings startup-sound on|off`.
 9. **Administrator password** — shown after deployment, with OSC 52 copy, a
    "change now" key that runs `auth set-password` through stdin, and a required
    "stored" confirmation. Copy it before continuing. Recovery is
@@ -300,15 +327,33 @@ fingerprint and reimport the new certificate before reconnecting. For an
 installation not yet deployed, renew using the staged CLI and then retry the
 installer; there is no installed service to restart yet.
 
-Every step keeps a running log, and back/retry is available where returning is
-safe. The interface is bilingual: English (UK) and Russian are chosen on the
-first screen. Each screen has a fixed header showing the current step, a body
-sized to the terminal, and a footer that lists the keys for that screen; tall
-bodies scroll with PgUp/PgDn and the primary action stays in the footer. The
-options form is driven entirely by Up/Down plus Enter/Space. Ctrl-C (or Esc
-while a step is running) opens a stop dialog; stopping cancels the step and
-exits. Ctrl-C again on that dialog stops immediately. Stopping a detached
-deployment still leaves the device-side script running, as described above.
+The interface is bilingual: English (UK) and Russian are chosen on the first
+screen. It uses a centred frame capped at 80 columns, a fixed header, a
+terminal-sized body and a footer of clickable action buttons and their keys.
+Every button is keyboard-focusable with Tab and the arrow keys; Enter activates
+it. Selections use Bubbles list components with a pointer and checkbox column;
+enter or space checks the focused row, including in the ADB and TCP chooser,
+matching the options form and app picker. The focused row is highlighted. List
+keys never submit an operation; use the visible action button for that. **Back**
+on Wi-Fi returns to the password screen and on Apps returns to Wi-Fi, by
+keyboard or mouse; Fat Capsula's address Back returns to the device selection
+because it has no firmware subpage. Pressing
+down at the last list row, or an arrow on a page without a list, enters the
+button bar; left/right then moves between buttons. Arrow up/down from a focused
+text field leaves it: stacked fields move between fields, and a single-field
+screen moves to the action bar. The installation-stopped screen presents its
+recovery actions as buttons that run on Enter/Space; it, the SSH host-key
+prompt and the stop dialog have no bottom button bar. When a screen's only
+action is **Quit the installer**, that button is permanently focused.
+Installation progress is a stepper
+showing the completed, current and upcoming steps. The raw log is hidden by
+default: use the **Show log** button or press `l` on the progress screen; it
+replaces the body with the percentage bar and log viewport. Operations that
+change the device keep back/retry available where returning is safe. The
+options form is driven by Up/Down plus Enter/Space. Ctrl-C (or Esc while a step
+is running) opens a stop dialog; stopping cancels the step and exits. Ctrl-C
+again on that dialog stops immediately. Stopping a detached deployment still
+leaves the device-side script running, as described above.
 
 ## Cleanup is retire-only
 
@@ -358,24 +403,27 @@ with the release manifest's `version`; it does not inspect the credential file.
   with metadata, an older release, and an unknown local/debug marker all keep
   the stored credential.
 - **Keeping the password on a v1.0.0 upgrade** asks for the existing password
-  on a masked screen. The field accepts the released 1024-byte password range
-  without truncation. Ordinary printable-ASCII passwords are verified with the
-  pushed staged CLI (`capsulad-cli -data-dir DIR auth verify-password
-  -password-stdin`) against the reviewed data root before anything is written,
-  then the deployment runs with no credential change. Only after the deployer
+  on a masked screen. Ordinary printable-ASCII passwords use the released
+  1024-byte one-line range and travel with `-password-stdin` to the pushed
+  staged CLI (`auth verify-password`) against the reviewed data root before
+  anything is written. Press **ctrl+e** for an explicit encoded mode: the field
+  accepts canonical padded standard Base64 of the exact password bytes
+  (including CR, LF, NUL, tabs and invalid UTF-8), decodes it once, and sends
+  it with the explicit `-password-stdin-base64` flag. Ordinary input is never
+  decoded. If the CLI does not advertise that flag, an exceptional password
+  fails before any credential command runs instead of being sent lossily.
+  Then the deployment runs with no credential change. Only after the deployer
   exits 0 and the Web UI health check passes does the installer run the
-  installed CLI's `auth migrate-password`. The plaintext travels on stdin and
-  is never placed in argv, the log, or a rendered screen. The preflight
-  callback is scoped to that deployment, so it does not keep the plaintext
-  attached to the installer afterwards.
-- **Bytes a single line cannot carry** use the prompt's explicit encoded mode
-  (ctrl+e), which accepts canonical padded standard Base64 directly. Ordinary
-  input is never decoded. The encoded value is decoded once, so bytes such as
-  CR, LF, NUL and invalid UTF-8 (for example `0xFF`) are preserved exactly, and
-  are sent with `auth verify-password -password-stdin-base64` and
-  `auth migrate-password -password-stdin-base64`. Those flags read exactly one
-  canonical Base64 line from stdin (at most 1368 input characters, 1–1024
-  decoded bytes), protecting the exact bytes through a legacy ADB PTY.
+  installed CLI's `auth migrate-password` with the same framing. The plaintext
+  travels on stdin and is never placed in argv, the log, or a rendered screen.
+  The preflight callback is scoped to that deployment, so it does not keep the
+  plaintext attached to the installer afterwards.
+- **Encoded password prompt.** The Base64 mode is explicit (`ctrl+e`), uses a
+  masked field, requires canonical padding and rejects spaces or alternate
+  spellings. It is never inferred from ordinary one-line input. The CLI bounds
+  the encoded frame at 1368 characters and the decoded value at the released
+  1024-byte ceiling; transport CRLF or a missing final newline is normalised
+  without touching payload bytes.
 - **No migration-only fast path remains.** Every attempt runs the supported
   deployment. The installer never infers acceptance from the
   `capsulad-cli version` output, the additive `password scheme: argon2id` line,
@@ -523,8 +571,9 @@ go run ./cmd/stage-apps -flat \
 
 Build the core bundle with the device CLI included when staging a release the
 installer can deploy. The bundled CLI must support the secret-safe
-`settings app APPID KEY@-` form (and
-`-password-stdin`); build the bundle from the matching CLI revision. `stage-release`
+`settings app APPID KEY@-` form, `-password-stdin`, and (for exact legacy
+credentials) `-password-stdin-base64`; build the bundle from the matching CLI
+revision. `stage-release`
 copies files; it never compiles or packages an app. `-apps` may be omitted for a
 bundle-only platform; the manifest then carries an empty app list.
 
@@ -555,12 +604,12 @@ bundle-only platform; the manifest then carries an empty app list.
   the key name is in argv. The host argv, installer logs and error messages never
   contain the value. The generated password is shown on this screen; copy it
   before continuing. A v1.0.0 password kept across an upgrade is read on a
-  masked screen that accepts the released 1024-byte password range; bytes a
-  single line cannot carry require its explicit ctrl+e canonical-Base64 mode. It is
-  verified with `auth verify-password` and migrated with
-  `auth migrate-password`, using `-password-stdin` or
-  `-password-stdin-base64` for exceptional bytes. It is never rendered,
-  copied or logged, and the installer never reads the credential JSON.
+  masked screen that accepts the released 1024-byte range. Printable one-line
+  values use `-password-stdin`; exceptional bytes use the explicit `ctrl+e`
+  encoded mode and `-password-stdin-base64`. The value is verified with
+  `auth verify-password` and migrated with `auth migrate-password`. It is never
+  rendered, copied or logged, and the installer never reads the credential
+  JSON.
 - **Web UI trust anchor.** After `auth init`, `/healthz` is polled with the
   device's `<data-dir>/security/server.crt` as the only root and normal hostname
   verification. `InsecureSkipVerify` is never set.
@@ -585,7 +634,7 @@ present, otherwise `/proc/self/status`, otherwise the `/` owner probe.
 | `tar` | stock pre-change backup | the backup fails before the deployment starts |
 | `df -Pk` | free-space preflight | the preflight fails; the deployment is not started |
 | `stat -c %s` | installed daemon size | `wc -c` fallback |
-| `mkdir`, `chmod`, `rm`, `touch` | staging, script mode, log cleanup, jingle marker | the step fails with the device's own error |
+| `mkdir`, `chmod`, `rm` | staging, script mode, log cleanup, one-shot startup marker | the step fails with the device's own error |
 | `start-stop-daemon` | detached deployment | `setsid sh` fallback (Alpine gets it from OpenRC) |
 | `id -u` | root check | `/proc/self/status`, then the `/` owner probe |
 | `getprop`, `devinfo`, `uname`, `hostname` | identity and architecture | optional; only the identity continuity check weakens |
@@ -657,7 +706,7 @@ Do not use an unqualified `adb shell` when multiple devices are attached.
 | `adb` not found | install Android platform-tools or pass `-adb` |
 | `prepare ... exited 1` with a `capsulad-installer:` reason | act on the named check: run the shell as root (the reported uid is non-zero), remove a symlinked or foreign-owned `/tmp/capsulad-installer`, or free `/tmp` so the staging directory can be created |
 | `prepare ... exited 1` with no reason at all | a legacy adbd merges stderr into stdout; the installer now shows that merged output, so re-run and report the missing line together with the device firmware |
-| `unauthorized` | accept the on-device debugging prompt; the installer waits |
+| `unauthorized` | the jailbroken image must expose authorised ADB; the installer does not wait for a consent prompt. Re-apply the jailbreak ADB overlay or check the host adb keys |
 | SSH host key mismatch | re-flash or remove only that host's pin from `known_hosts.json`; never accept a changed key blindly |
 | Device disappears after deploy starts | normal; wait, then re-enter the same IP, or join the setup AP (portal `http://192.168.4.1`) |
 | Deploy refused for free space | the deploy log in the error screen shows the deployer's numbers; nothing was deleted |
@@ -681,7 +730,8 @@ artifact, unconfirmed deploy, token handling). `TestLegacyUpgrade*`,
 `TestSetPasswordInstalledUsesCanonicalDataDir`,
 `TestLegacyStockUpgradeMigratesCanonicalCredential`,
 `TestAdoptInstalledCLIAfterStagingIsGone`,
-`TestRetainedPassword*`, `TestRecoveryRequiresHealthBeforeCredentialWrite` and
+`TestRetainedPassword*`, `TestBase64RetainedPassword*`,
+`TestOlderBundleWithoutRearm*`, `TestRecoveryRequiresHealthBeforeCredentialWrite` and
 `TestRecoveryMigratesOnlyAfterHealth` cover SemVer precedence, staged
 verification, health-gated recovery, post-health migration, installed-CLI
 adoption, the 1024-byte retained password and stock relocation. Tests use fake devices and in-process TLS

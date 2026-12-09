@@ -348,6 +348,10 @@ feedback.
   plays distinct mute and unmute cues; a Bluetooth source that connects while the speaker accepts
   inbound links (speaker mode) plays the embedded connection cue (`question.wav`) once. The startup
   jingle plays once on installation, then only when `startup_sound_enabled` is on (off by default).
+  An installer deployment re-arms the one-shot cue only when the bundled deployer supports it.
+  A rejected deployment leaves the old cue state alone; activation rollback restores it. If the
+  installer cannot save the later-boot preference after a healthy deployment, it shows a warning
+  and lets setup continue. See the [installer guide](../installer/README.md#what-the-interface-does).
   Volume-step and microphone feedback, including the capture indication, use their authored
   level without the additional UI-sound trim; they still follow the speaker's master volume and
   mixer limiter. Startup and Bluetooth connection cues retain the UI-sound trim.

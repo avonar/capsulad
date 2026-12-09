@@ -665,6 +665,14 @@ The steps, in order:
    otherwise a child can keep the installer's transport open after the hook
    exits. The CLI does not close a child's output pipe to force completion.
 
+With `-rearm-startup-cue`, the deployer saves and clears
+`<data-dir>/startup-sound.played` only after its authoritative free-space and
+binary-activation gates succeed, and restores the previous marker (or its
+absence) on rollback. The installer opts in only when the bundled CLI advertises
+the flag, so an older bundle never writes that marker. Because the legacy
+`/data/capsdemo` tree is moved before activation, the saved marker is the one
+the moved tree carried.
+
 A bundle without `capsulad`, `capsulad-cli`, `lib/`, `apps/` or a boot service
 is rejected as having no actionable payload. A stock boot payload requires both
 stock boot files; old bundle shapes are refused. On supported stock firmware
@@ -1164,8 +1172,9 @@ capsulad-cli -data-dir build/demo status          # device, resources, runs, aud
 capsulad-cli -data-dir build/demo auth init -hostname localhost -ip 127.0.0.1
 capsulad-cli -data-dir build/demo auth set-password
 capsulad-cli -data-dir build/demo auth verify-password -password-stdin < password.txt
-capsulad-cli -data-dir build/demo auth verify-password -password-stdin-base64 < password.b64
 capsulad-cli -data-dir build/demo auth migrate-password -password-stdin < password.txt
+capsulad-cli -data-dir build/demo auth verify-password -password-stdin-base64 < password.b64
+capsulad-cli -data-dir build/demo auth migrate-password -password-stdin-base64 < password.b64
 capsulad-cli -data-dir build/demo auth key create automation
 capsulad-cli -data-dir build/demo auth key create agent --scope operator
 capsulad-cli -data-dir build/demo auth key list
@@ -1173,6 +1182,8 @@ capsulad-cli -data-dir build/demo auth key revoke automation
 capsulad-cli -data-dir build/demo cert status
 capsulad-cli -data-dir build/demo cert renew -days 365
 capsulad-cli -data-dir build/demo settings show
+capsulad-cli -data-dir build/demo settings startup-sound on   # keep the startup jingle on later boots
+capsulad-cli -data-dir build/demo settings startup-sound off  # one-shot still plays; later boots are silent
 capsulad-cli -data-dir build/demo settings app capsulad.clock blink=true
 capsulad-cli -data-dir build/demo settings app capsulad.ring effect=static palette='#FF7828'
 capsulad-cli -data-dir build/demo settings app org.example.assistant vk.token@- < token.txt
@@ -1215,15 +1226,16 @@ cross-process update, invalidates browser sessions and is idempotent. Both comma
 terminal prompts without echo and the secret is never printed or put in argv. `-password-stdin`
 reads exactly one line and preserves the bytes between the line endings, matching the Web login.
 A line ending is one CRLF pair or one bare LF; any other CR is payload, and a final line without
-a newline is still read. A legacy credential may instead contain CR, LF or NUL that a single-line
-text transport cannot carry; `-password-stdin-base64` is the explicit encoded mode for those
-bytes. It reads exactly one line of strict canonical padded standard base64 (at most 1368 input
-characters decoding to 1-1024 bytes), rejects malformed, noncanonical, whitespace-padded or
-out-of-range input, and hands the exact decoded bytes to verification or migration. A terminal
-reads either frame without echo in raw mode with the original settings restored afterwards, so
-the canonical line limit cannot truncate it and CR or LF terminates it. `-password-stdin` content
-is never implicitly interpreted as base64. Wrong input writes nothing. A plain Web login never
-rewrites a legacy record, and a record with an unrecognised scheme is left untouched. Run the
+a newline is still read. A legacy credential may instead contain CR, LF, NUL, tabs or invalid
+UTF-8 that a single-line text transport cannot carry; `-password-stdin-base64` is the explicit
+encoded mode for those bytes. It reads exactly one line of strict canonical padded standard
+base64 (at most 1368 input characters decoding to 1-1024 bytes), rejects malformed, noncanonical,
+whitespace-padded or out-of-range input, and hands the exact decoded bytes to verification or
+migration. A terminal reads either frame without echo in raw mode with the original settings
+restored afterwards, so the canonical line limit cannot truncate it and CR or LF terminates it.
+`-password-stdin` content is never implicitly interpreted as base64. Wrong input writes nothing.
+A plain Web login never rewrites a legacy record, and a record with an unrecognised scheme is
+left untouched. Run the
 migration only after the new daemon is deployed and healthy: before that commit the old record
 and binary still authenticate, while after it the migration is one-way and a downgrade requires
 setting a new password on the older binary. The installer can retry the migration directly; it

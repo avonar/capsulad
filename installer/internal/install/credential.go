@@ -39,14 +39,19 @@ var ErrRetainedPasswordRejected = errors.New("the existing administrator passwor
 // is usable and the migration can be retried without redeploying.
 var ErrCredentialMigration = errors.New("the administrator credential could not be migrated")
 
+// ErrBase64PasswordUnsupported means the existing credential contains bytes
+// that cannot travel as one text line, but the target CLI predates the
+// explicit base64 stdin flag. Nothing is sent in a lossy line mode.
+var ErrBase64PasswordUnsupported = errors.New("the target CLI cannot carry this password's exact bytes")
+
 // MaxRetainedPasswordBytes is the released administrator-password ceiling. The
 // v1.0.0 CLI and store accepted up to 1024 bytes, so the retained-password
 // prompt must accept all of it rather than silently truncating.
 const MaxRetainedPasswordBytes = 1024
 
 // ValidateRetainedPassword checks the released credential bounds before either
-// command runs. The enabled base64 transport carries at most the same 1024
-// decoded bytes.
+// command runs. The explicit base64 transport carries any bytes, so line
+// breaks and other control bytes are accepted here.
 func ValidateRetainedPassword(password string) error {
 	if password == "" {
 		return errors.New("the existing administrator password is empty")
@@ -57,10 +62,10 @@ func ValidateRetainedPassword(password string) error {
 	return nil
 }
 
-// passwordFitsOneLine reports whether the exact bytes can travel as a single
-// printable-ASCII line. Anything else (CR, LF, NUL, other control bytes or
-// non-ASCII) uses the explicit base64 stdin flag, so a legacy ADB PTY cannot
-// retranslate the secret between the installer and the CLI.
+// passwordFitsOneLine reports whether the exact bytes can travel as one
+// printable-ASCII line. Anything else (CR, LF, NUL, tab, other control bytes or
+// non-ASCII, including invalid UTF-8) uses the explicit base64 stdin flag so a
+// legacy ADB PTY cannot retranslate the secret.
 func passwordFitsOneLine(password string) bool {
 	if password == "" {
 		return false
@@ -75,7 +80,7 @@ func passwordFitsOneLine(password string) bool {
 
 // passwordStdinArgs returns the argv and stdin that carry password exactly.
 // Ordinary printable-ASCII credentials keep the simple line mode; exceptional
-// bytes use the explicit base64 flag.
+// bytes use the explicit base64 flag. Ordinary line input is never decoded.
 func passwordStdinArgs(lineArgs, base64Args []string, password string) ([]string, []byte) {
 	if passwordFitsOneLine(password) {
 		return lineArgs, []byte(password + "\n")
@@ -465,10 +470,37 @@ func (i *Installer) ProbePasswordMigrationCLI(ctx context.Context, cli string) (
 	return strings.Contains(usage, "verify-password") && strings.Contains(usage, "migrate-password"), nil
 }
 
+// ProbeBase64PasswordCLI reports whether cli exposes the explicit base64 stdin
+// flag on both credential commands. A release without it must never receive an
+// exceptional password in the ordinary line mode.
+func (i *Installer) ProbeBase64PasswordCLI(ctx context.Context, cli string) (bool, error) {
+	flagHelp := true
+	for _, sub := range []string{"verify-password", "migrate-password"} {
+		res, err := i.Dev.Run(ctx, device.Command{
+			Args:      DeviceCLI(cli, i.DataDir, "auth", sub, "-h"),
+			MaxStdout: 64 << 10,
+		})
+		if err != nil {
+			return false, fmt.Errorf("inspect %s base64 support: %w", sub, err)
+		}
+		help := strings.ToLower(string(res.Stdout) + string(res.Stderr))
+		if !strings.Contains(help, "password-stdin-base64") {
+			flagHelp = false
+		}
+	}
+	if flagHelp {
+		return true, nil
+	}
+	res, err := i.Dev.Run(ctx, device.Command{Args: []string{cli, "-h"}, MaxStdout: 64 << 10})
+	if err != nil {
+		return false, fmt.Errorf("inspect auth base64 usage: %w", err)
+	}
+	return strings.Contains(strings.ToLower(string(res.Stdout)+string(res.Stderr)), "password-stdin-base64"), nil
+}
+
 // VerifyRetainedPassword checks a kept v1.0.0 password against the existing
 // credential with the pushed staged CLI, before anything is changed. The value
-// travels on stdin and is never included in an error or log. A credential with
-// bytes that cannot survive one text line uses the explicit base64 stdin flag.
+// travels on stdin and is never included in an error or log.
 func (i *Installer) VerifyRetainedPassword(ctx context.Context, cli, password string) error {
 	if err := ValidateRetainedPassword(password); err != nil {
 		return err
@@ -478,6 +510,15 @@ func (i *Installer) VerifyRetainedPassword(ctx context.Context, cli, password st
 		AuthVerifyPasswordBase64Args(cli, i.DataDir),
 		password,
 	)
+	if !passwordFitsOneLine(password) {
+		supported, err := i.ProbeBase64PasswordCLI(ctx, cli)
+		if err != nil {
+			return err
+		}
+		if !supported {
+			return fmt.Errorf("%w: this existing password needs -password-stdin-base64, which the staged CLI does not support; nothing was changed", ErrBase64PasswordUnsupported)
+		}
+	}
 	res, err := i.Dev.Run(ctx, device.Command{Args: args, Stdin: stdin})
 	if err != nil {
 		return fmt.Errorf("verify the existing administrator password: device command failed: %w", err)
@@ -501,6 +542,15 @@ func (i *Installer) MigrateRetainedPassword(ctx context.Context, password string
 		AuthMigratePasswordBase64Args(i.InstalledCLI(), i.DataDir),
 		password,
 	)
+	if !passwordFitsOneLine(password) {
+		supported, err := i.ProbeBase64PasswordCLI(ctx, i.InstalledCLI())
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCredentialMigration, err)
+		}
+		if !supported {
+			return fmt.Errorf("%w: the installed CLI does not support -password-stdin-base64, so this password's exact bytes cannot be re-hashed; the existing password still works", ErrCredentialMigration)
+		}
+	}
 	res, err := i.Dev.Run(ctx, device.Command{Args: args, Stdin: stdin})
 	if err != nil {
 		return fmt.Errorf("%w: device command failed: %v", ErrCredentialMigration, err)
@@ -509,6 +559,22 @@ func (i *Installer) MigrateRetainedPassword(ctx context.Context, password string
 		return fmt.Errorf("%w (exit %d); the existing password still works", ErrCredentialMigration, res.ExitCode)
 	}
 	i.logf("administrator credential re-hashed with the current password KDF")
+	return nil
+}
+
+// SetStartupSound persists whether the daemon keeps playing the startup jingle
+// after the installation one-shot. The deployer transactionally cleared the
+// one-shot marker after activation; this command only controls later boots and
+// is intentionally a separate, non-fatal step after the health gate.
+func (i *Installer) SetStartupSound(ctx context.Context, enabled bool) error {
+	if _, err := i.run(ctx, device.Command{Args: StartupSoundArgs(i.InstalledCLI(), i.DataDir, enabled)}); err != nil {
+		return fmt.Errorf("save startup jingle preference: %w", err)
+	}
+	if enabled {
+		i.logf("startup jingle kept enabled for later boots")
+	} else {
+		i.logf("startup jingle disabled for later boots")
+	}
 	return nil
 }
 

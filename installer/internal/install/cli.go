@@ -44,9 +44,9 @@ func AuthMigratePasswordArgs(cli, dataDir string) []string {
 }
 
 // AuthVerifyPasswordBase64Args checks a candidate whose bytes cannot travel as
-// one text line (CR, LF, NUL or other control bytes). The explicit base64 flag
-// carries the exact bytes over an ASCII-only stdin line; the secret is never in
-// argv.
+// one text line (CR, LF, NUL, tab, other control bytes or invalid UTF-8). The
+// explicit base64 flag carries the exact bytes over an ASCII stdin line; the
+// secret is never in argv.
 func AuthVerifyPasswordBase64Args(cli, dataDir string) []string {
 	return DeviceCLI(cli, dataDir, "auth", "verify-password", "-password-stdin-base64")
 }
@@ -76,6 +76,14 @@ func CertInitArgs(cli, dataDir, hostname, ip string) []string {
 
 // SettingsStdinArgs sets one setting from stdin using the CLI's KEY@- form.
 // The key name is the only value in argv; the value is one line on stdin.
+func StartupSoundArgs(cli, dataDir string, enabled bool) []string {
+	value := "off"
+	if enabled {
+		value = "on"
+	}
+	return DeviceCLI(cli, dataDir, "settings", "startup-sound", value)
+}
+
 func SettingsStdinArgs(cli, dataDir, appID, key string) []string {
 	return DeviceCLI(cli, dataDir, "settings", "app", appID, key+"@-")
 }

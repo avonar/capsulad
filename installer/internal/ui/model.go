@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -47,7 +48,6 @@ const (
 	screenDevice screen = iota
 	screenFirmware
 	screenAddress
-	screenUSB
 	screenConfirm
 	screenReview
 	screenKeptPassword
@@ -73,7 +73,7 @@ const (
 	opDeploy
 	opWiFiStatus
 	opWiFiConnect
-	opDiscoverUSB
+	opDiscoverADB
 	opApps
 	opMarusiaProbe
 	opMarusiaToken
@@ -108,6 +108,35 @@ type progressMsg struct {
 	done, total int64
 }
 
+// stepState is one row in the installation stepper. The TUI never derives it
+// from log text: the operation reports explicit checkpoints.
+type stepState int
+
+const (
+	stepPending stepState = iota
+	stepActive
+	stepDone
+	stepSkipped
+	stepFailed
+)
+
+type progressStep struct {
+	label  string
+	detail string
+	state  stepState
+}
+
+type stepMsg struct {
+	index  int
+	state  stepState
+	detail string
+}
+
+type deployPhaseMsg struct {
+	phase  install.DeployPhase
+	detail string
+}
+
 type hostKeyMsg struct {
 	host        string
 	fingerprint string
@@ -132,11 +161,13 @@ type opDoneMsg struct {
 	networks         []install.Network
 	results          []install.AppResult
 	marusia          install.MarusiaResult
-	usbDevices       []device.ADBDevice
+	adbDevices       []device.ADBDevice
+	adbScanSeq       uint64
 	migration        install.CredentialMigration
 	deployed         bool
 	migrated         bool
 	retainedRejected bool
+	startupSoundErr  error
 	err              error
 }
 
@@ -147,29 +178,46 @@ type model struct {
 	cancel  context.CancelFunc
 	fieldIx int
 
-	width, height int
-	screen        screen
-	prevScreen    screen
-	cursor        int
-	scroll        int
-	bodyWidth     int
-	lang          lang
-	cat           *catalog
-	firstIx       int
-	formIx        int
+	width, height  int
+	screen         screen
+	prevScreen     screen
+	cursor         int
+	scroll         int
+	bodyWidth      int
+	lang           lang
+	cat            *catalog
+	formIx         int
+	buttonFocus    bool
+	buttonIx       int
+	devFocus       int
+	langSelect     bubbleSelect
+	productSelect  bubbleSelect
+	firmwareSelect bubbleSelect
+	passSelect     bubbleSelect
+	adbSelect      bubbleSelect
+	wifiSelect     bubbleSelect
+	appsSelect     bubbleSelect
 
 	spinner  spinner.Model
+	bar      progress.Model
 	logs     []string
 	progress string
+	showLog  bool
+	steps    []progressStep
+	stepIx   int
 	busy     bool
 	op       opKind
 	opStart  time.Time
 	status   string
 
 	addrInput      textinput.Model
+	addrEditing    bool
+	addrRow        int
+	adbDevices     []device.ADBDevice
+	adbScanning    bool
+	adbScanSeq     uint64
+	adbErr         string
 	usbTransport   bool
-	usbDevices     []device.ADBDevice
-	usbIx          int
 	usbSerial      string
 	usbTransportID string
 	sshUserInput   textinput.Model
@@ -196,19 +244,19 @@ type model struct {
 	identityAck      bool
 	deploy           *install.DeployResult
 	deployTail       string
+	deployWarning    string
 	fingerprint      string
 
 	passMode      passwordMode
 	generated     string
 	passwordReady bool
 	passEditing   bool
-	jingle        bool
+	keepJingle    bool
 	forceInstall  bool
 
 	// migration is the upgrade's credential work; retainedPass is the existing
 	// v1.0.0 password held only in memory for the verification and post-health
-	// migration. It is never logged, copied or displayed. keepEncoded selects
-	// the explicit JSON-escaped input mode for bytes a single line cannot hold.
+	// migration. It is never logged, copied or displayed.
 	migration    install.CredentialMigration
 	retainedPass string
 	keepEncoded  bool
@@ -249,22 +297,29 @@ type model struct {
 
 func newModel(opts Options) *model {
 	m := &model{
-		opts:          opts,
-		screen:        screenDevice,
-		lang:          langEN,
-		cat:           catalogFor(langEN),
-		firstIx:       0,
-		spinner:       spinner.New(spinner.WithSpinner(spinner.Dot)),
-		appSelected:   map[string]bool{},
-		addrInput:     newInput("", false, 48),
-		sshUserInput:  newInput("", false, 32),
-		sshPassInput:  newInput("", true, 48),
-		sshKeyInput:   newInput("", false, 64),
-		customPass:    newInput("", true, 48),
-		keepPass:      newInput("", true, 48),
-		wifiSSIDInput: newInput("", false, 40),
-		wifiPassInput: newInput("", true, 48),
-		marusiaToken:  newInput("", true, 64),
+		opts:           opts,
+		screen:         screenDevice,
+		lang:           langEN,
+		cat:            catalogFor(langEN),
+		spinner:        spinner.New(spinner.WithSpinner(spinner.Dot)),
+		bar:            progress.New(progress.WithWidth(40), progress.WithoutPercentage()),
+		langSelect:     newBubbleSelect(),
+		productSelect:  newBubbleSelect(),
+		firmwareSelect: newBubbleSelect(),
+		passSelect:     newBubbleSelect(),
+		adbSelect:      newBubbleSelect(),
+		wifiSelect:     newBubbleSelect(),
+		appsSelect:     newBubbleSelect(),
+		appSelected:    map[string]bool{},
+		addrInput:      newInput("", false, 48),
+		sshUserInput:   newInput("", false, 32),
+		sshPassInput:   newInput("", true, 48),
+		sshKeyInput:    newInput("", false, 64),
+		customPass:     newInput("", true, 48),
+		keepPass:       newInput("", true, 48),
+		wifiSSIDInput:  newInput("", false, 40),
+		wifiPassInput:  newInput("", true, 48),
+		marusiaToken:   newInput("", true, 64),
 	}
 	m.sshUserInput.SetValue("root")
 	if opts.SSHKey != "" {
@@ -276,6 +331,7 @@ func newModel(opts Options) *model {
 	m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
 	m.viewport = viewport.New(76, 12)
 	m.viewport.Style = logStyle
+	m.syncSelects()
 	return m
 }
 
@@ -297,6 +353,7 @@ func (m *model) applyPlaceholders() {
 	m.sshPassInput.Placeholder = c.sshPassPlaceholder
 	m.sshKeyInput.Placeholder = c.keyPlaceholder
 	m.customPass.Placeholder = c.adminPassPlaceholder
+	m.keepPass.Placeholder = c.adminPassPlaceholder
 	m.wifiSSIDInput.Placeholder = c.wifiSSIDPlaceholder
 	m.wifiPassInput.Placeholder = c.wifiPassPlaceholder
 	m.marusiaToken.Placeholder = c.tokenPlaceholder
@@ -321,7 +378,7 @@ func Run(ctx context.Context, opts Options) error {
 	m := newModel(opts)
 	m.ctx, m.cancel = context.WithCancel(ctx)
 	defer m.cancel()
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
 	m.prog = p
 	final, err := p.Run()
 	if err != nil {
@@ -378,12 +435,25 @@ func (m *model) hostKeyPrompt(host, fingerprint string) bool {
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	prev := m.screen
+	m.ensureSoleQuitFocus()
 	model, cmd := m.update(msg)
 	if m.screen != prev {
 		m.scroll = 0
+		m.buttonFocus = false
+		m.buttonIx = 0
+		m.resetListCursors()
 		m.focusField()
 	}
+	m.ensureSoleQuitFocus()
 	return model, cmd
+}
+
+func (m *model) ensureSoleQuitFocus() {
+	buttons := m.buttons()
+	if len(buttons) == 1 && buttons[0].id == "quit" {
+		m.buttonFocus = true
+		m.buttonIx = 0
+	}
 }
 
 func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -395,13 +465,14 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m.ctrlC()
 		}
+		m.syncSelects()
 		if handled, cmd := m.key(msg); handled {
 			m.focusField()
 			return m, cmd
 		}
 		// Unhandled keys go to the focused text field below.
 	case spinner.TickMsg:
-		if !m.busy {
+		if !m.busy && !m.adbScanning && !m.hasActiveStep() {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -413,6 +484,14 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case progressMsg:
 		m.progress = fmt.Sprintf("%s  %s / %s", msg.label, install.BytesLabel(msg.done), install.BytesLabel(msg.total))
 		return m, nil
+	case stepMsg:
+		m.applyStep(msg)
+		return m, nil
+	case deployPhaseMsg:
+		m.applyDeployPhase(msg.phase, msg.detail)
+		return m, nil
+	case tea.MouseMsg:
+		return m.mouse(msg)
 	case hostKeyMsg:
 		m.hostKey = &msg
 		m.prevScreen = m.screen
@@ -470,23 +549,38 @@ func (m *model) stopAndQuit() tea.Cmd {
 }
 
 func (m *model) appendLog(line string) {
+	follow := len(m.logs) == 0 || m.viewport.AtBottom()
 	for _, part := range strings.Split(strings.TrimRight(line, "\n"), "\n") {
-		if strings.TrimSpace(part) == "" {
+		part = strings.TrimSpace(cleanText(part))
+		if part == "" {
 			continue
 		}
-		m.logs = append(m.logs, cleanText(part))
+		// Device log polling can repeat a line while a worker is busy. Keep
+		// the details pane readable by folding consecutive duplicates.
+		if len(m.logs) > 0 && m.logs[len(m.logs)-1] == part {
+			continue
+		}
+		m.logs = append(m.logs, part)
 	}
 	if len(m.logs) > 500 {
 		m.logs = m.logs[len(m.logs)-500:]
 	}
 	m.viewport.SetContent(strings.Join(m.logs, "\n"))
-	m.viewport.GotoBottom()
+	if follow {
+		m.viewport.GotoBottom()
+	}
 }
 
 func (m *model) focusedInput() *textinput.Model {
+	if m.buttonFocus {
+		return nil
+	}
 	switch m.screen {
 	case screenAddress:
-		if m.firmware == device.FirmwareStock && m.usbTransport {
+		if m.firmware == device.FirmwareStock {
+			if m.addrEditing {
+				return &m.addrInput
+			}
 			return nil
 		}
 		switch m.fieldIx {

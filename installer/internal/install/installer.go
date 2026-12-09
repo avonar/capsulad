@@ -38,9 +38,10 @@ type Installer struct {
 	TLSName          string   // certificate DNS identity for USB-forwarded health checks
 	CertificateNames []string // network-relevant SANs from the pinned leaf
 
-	Log   func(string, ...any)
-	Now   func() time.Time
-	Sleep func(context.Context, time.Duration) error
+	Log      func(string, ...any)
+	Progress func(DeployPhase, string)
+	Now      func() time.Time
+	Sleep    func(context.Context, time.Duration) error
 
 	ReconnectWindow time.Duration
 	HealthTimeout   time.Duration
@@ -54,7 +55,7 @@ func New(dev device.Device, provider release.Provider, platform device.Platform,
 		return nil, fmt.Errorf("unsupported platform %q", platform)
 	}
 	dataDir := platform.DataDir()
-	plan := device.NewDeployPlan(dataDir, platform, "deploy-bundle.tar.gz", false)
+	plan := device.NewDeployPlan(dataDir, platform, "deploy-bundle.tar.gz")
 	i := &Installer{
 		Dev:             dev,
 		Provider:        provider,
@@ -383,6 +384,25 @@ func (i *Installer) df(ctx context.Context, target string) (DFInfo, error) {
 	return ParseDF(string(res.Stdout))
 }
 
+// DeployPhase is a coarse checkpoint during deployment. The TUI uses it to
+// drive its progress stepper without parsing the deployer's log.
+type DeployPhase int
+
+const (
+	DeployValidating DeployPhase = iota
+	DeployStaging
+	DeployCredentials
+	DeployLaunching
+	DeployWaiting
+	DeployFinalizing
+)
+
+func (i *Installer) report(phase DeployPhase, detail string) {
+	if i.Progress != nil {
+		i.Progress(phase, detail)
+	}
+}
+
 // BeforeLaunch runs after the bundle, CLI and deploy script are pushed and the
 // startup marker is written, but before the detached deployer starts. It is
 // where credentials are created or changed: the stock daemon opens its HTTPS
@@ -445,17 +465,19 @@ func (e *DeployError) Error() string {
 	return msg
 }
 
-// Deploy pushes the bundle and device CLI, writes the startup-jingle
-// preference, runs beforeLaunch (credentials), clears the previous deploy log,
-// launches the deployment detached and waits for its exit line.
-func (i *Installer) Deploy(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch) (DeployResult, error) {
-	return i.deploy(ctx, jingle, beforeLaunch, nil)
+// Deploy pushes the bundle and device CLI, runs beforeLaunch (credentials),
+// clears the previous deploy log, launches the deployment detached and waits
+// for its exit line. When the bundled CLI advertises -rearm-startup-cue the
+// deployer clears the one-shot startup marker transactionally after its own
+// free-space and activation gates; an older bundle is left untouched.
+func (i *Installer) Deploy(ctx context.Context, beforeLaunch BeforeLaunch) (DeployResult, error) {
+	return i.deploy(ctx, beforeLaunch, nil)
 }
 
 // DeployWithPreflight is Deploy with an operation-scoped preflight check. The
 // callback is not stored on the Installer and cannot outlive this call.
-func (i *Installer) DeployWithPreflight(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch, preflight DeployPreflight) (DeployResult, error) {
-	return i.deploy(ctx, jingle, beforeLaunch, preflight)
+func (i *Installer) DeployWithPreflight(ctx context.Context, beforeLaunch BeforeLaunch, preflight DeployPreflight) (DeployResult, error) {
+	return i.deploy(ctx, beforeLaunch, preflight)
 }
 
 // deploy is the shared implementation. The launch is detached because the
@@ -463,13 +485,13 @@ func (i *Installer) DeployWithPreflight(ctx context.Context, jingle bool, before
 // would otherwise kill the deployer. The credential step must happen before the
 // launch: a fresh daemon only serves the Web UI when its certificate and admin
 // password exist at startup.
-func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch BeforeLaunch, preflight DeployPreflight) (result DeployResult, err error) {
-	i.Plan.Jingle = jingle
+func (i *Installer) deploy(ctx context.Context, beforeLaunch BeforeLaunch, preflight DeployPreflight) (result DeployResult, err error) {
 	attempt, err := device.NewAttemptID()
 	if err != nil {
 		return DeployResult{}, err
 	}
 	i.Plan = i.Plan.WithAttempt(attempt)
+	i.report(DeployValidating, "")
 	i.logf("device deployment log: %s", i.Plan.LogPath)
 	i.CLI = i.Plan.CLIPath
 	claimed := false
@@ -525,6 +547,7 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		return DeployResult{}, err
 	}
 	scriptLocal := filepath.Join(tmp, "deploy.sh")
+	i.report(DeployStaging, "")
 
 	if _, err := i.run(ctx, device.Command{Args: EnsureStagingArgs(i.Plan.RemoteDir), MaxStdout: 64 << 10}); err != nil {
 		return DeployResult{}, fmt.Errorf("prepare %s: %w", i.Plan.RemoteDir, err)
@@ -565,6 +588,7 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		return DeployResult{}, errors.New("the bundle's CLI does not support migration across stock platforms; rebuild the stock core artifacts with the current checkout")
 	}
 	i.Plan.DiscardArchive = strings.Contains(help, "-discard-staged-archive")
+	i.Plan.RearmStartupCue = strings.Contains(help, "-rearm-startup-cue")
 	if err := os.WriteFile(scriptLocal, []byte(device.DeployScript(i.Plan)), 0o755); err != nil {
 		return DeployResult{}, err
 	}
@@ -586,17 +610,14 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		migrationSupported = supported
 	}
 
-	// Startup jingle: the daemon owns the one-shot cue. Marking the preference
-	// before the deployment keeps a first boot silent when the user chose OFF.
-	// StartupMarker creates the data directory first.
-	marker := i.Plan
-	marker.DataDir = i.DataDir
-	if _, err := i.run(ctx, device.StartupMarker(marker)); err != nil {
-		return DeployResult{}, fmt.Errorf("startup jingle preference: %w", err)
-	}
+	// The one-shot startup cue is rearmed by the deployer itself, after its
+	// authoritative free-space and activation gates, so a rejected or rolled
+	// back deployment keeps the marker the previous daemon owned. Older
+	// bundles without that opt-in are simply left alone.
 
 	credentialsApplied := false
 	if beforeLaunch != nil {
+		i.report(DeployCredentials, "")
 		i.logf("creating or changing credentials before the daemon starts")
 		if err := beforeLaunch(ctx); err != nil {
 			return DeployResult{}, fmt.Errorf("credentials were not fully applied; the deployment was not started: %w", err)
@@ -613,6 +634,7 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 		return DeployResult{}, msg
 	}
 
+	i.report(DeployLaunching, "")
 	i.logf("starting the deployment detached (ADB/SSH will drop while the daemon stops)")
 	launched = false
 	for _, argv := range device.DetachedLaunch(i.Plan.ScriptPath) {
@@ -687,6 +709,7 @@ func (i *Installer) deploy(ctx context.Context, jingle bool, beforeLaunch Before
 	i.DataDir = i.Plan.DataDir
 	i.Plan.MigrateCapsdemo = false
 	i.AdoptInstalledCLI()
+	i.report(DeployFinalizing, "")
 	i.logf("deployment finished (exit 0)")
 	return result, nil
 }
@@ -702,8 +725,10 @@ func (i *Installer) waitDeploy(ctx context.Context) (string, int, error) {
 		window = defaultReconnectWindow
 	}
 	deadline := i.now().Add(window)
+	i.report(DeployWaiting, "")
 	var lastLog string
-	var lastProgress, lastOffline string
+	var emitted int
+	var lastOffline string
 	lostChecks := 0
 	for {
 		if ctx.Err() != nil {
@@ -720,13 +745,28 @@ func (i *Installer) waitDeploy(ctx context.Context) (string, int, error) {
 			}
 			if err == nil && res.ExitCode == 0 {
 				lostChecks = 0
-				lastLog = string(res.Stdout)
+				full := string(res.Stdout)
+				if lastLog != "" && !strings.HasPrefix(full, lastLog) {
+					// The attempt log was replaced or truncated; start over
+					// rather than replaying lines under a false prefix.
+					emitted = 0
+				}
+				complete := strings.Count(full, "\n")
+				lines := strings.Split(full, "\n")
+				if emitted > complete {
+					emitted = 0
+				}
+				for _, line := range lines[emitted:complete] {
+					line = strings.TrimSpace(line)
+					if line == "" || strings.HasPrefix(line, "exit=") {
+						continue
+					}
+					i.logf("deploy: %s", line)
+				}
+				emitted = complete
+				lastLog = full
 				if code, ok := device.ParseDeployExit(lastLog); ok {
 					return lastLog, code, nil
-				}
-				if line := lastLine(lastLog); line != lastProgress {
-					i.logf("deploy is still running: %s", line)
-					lastProgress = line
 				}
 			} else {
 				// The log is gone. Only the lock distinguishes a worker that
@@ -1411,12 +1451,4 @@ func artifactVersion(name string) string {
 		return base[i+1:]
 	}
 	return ""
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) == 0 {
-		return ""
-	}
-	return lines[len(lines)-1]
 }

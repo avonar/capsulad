@@ -44,14 +44,14 @@ type DeployPlan struct {
 	DataDir         string
 	Platform        Platform
 	Timeout         time.Duration
-	Jingle          bool
 	MigrateCapsdemo bool
 	DiscardArchive  bool
+	RearmStartupCue bool
 }
 
 // NewDeployPlan fills the conventional layout. Deploy replaces the shared
 // names with an attempt-specific plan before any artifact is pushed.
-func NewDeployPlan(dataDir string, platform Platform, bundleName string, jingle bool) DeployPlan {
+func NewDeployPlan(dataDir string, platform Platform, bundleName string) DeployPlan {
 	if bundleName == "" {
 		bundleName = "deploy-bundle.tar.gz"
 	}
@@ -66,7 +66,6 @@ func NewDeployPlan(dataDir string, platform Platform, bundleName string, jingle 
 		DataDir:     dataDir,
 		Platform:    platform,
 		Timeout:     DeployTimeout,
-		Jingle:      jingle,
 	}
 }
 
@@ -194,6 +193,9 @@ func DeployScript(p DeployPlan) string {
 	if p.DiscardArchive {
 		migrate += " -discard-staged-archive"
 	}
+	if p.RearmStartupCue {
+		migrate += " -rearm-startup-cue"
+	}
 	fmt.Fprintf(&b, "%s -data-dir %s deploy %s -platform %s -staging /run -timeout %ds%s > \"$LOG\" 2>&1 &\n",
 		ShellQuote(p.CLIPath), ShellQuote(p.DataDir), ShellQuote(p.BundlePath),
 		ShellQuote(string(p.Platform)), int(timeout.Seconds()), migrate)
@@ -222,21 +224,6 @@ func DetachedLaunch(script string) [][]string {
 		{"start-stop-daemon", "-S", "-b", "-x", script},
 		{"setsid", "sh", "-c", "sh " + ShellQuote(script) + " </dev/null >/dev/null 2>&1 &"},
 	}
-}
-
-// StartupMarker returns the command that writes or removes
-// <data>/startup-sound.played. The daemon plays its one-shot cue on the first
-// boot only; writing the marker before the deploy keeps the jingle off.
-//
-// The parent is created first: a fresh image may not have the data directory
-// until the deploy runs, and a silently failed touch would turn the jingle on.
-func StartupMarker(p DeployPlan) Command {
-	marker := path.Join(p.DataDir, "startup-sound.played")
-	if p.Jingle {
-		return Command{Args: []string{"rm", "-f", marker}}
-	}
-	script := "mkdir -p " + ShellQuote(p.DataDir) + " && touch " + ShellQuote(marker)
-	return Command{Args: []string{"sh", "-c", script}}
 }
 
 // ParseDeployExit finds the final `exit=N` line written by DeployScript.

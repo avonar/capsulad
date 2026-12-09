@@ -15,57 +15,81 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
 	"capsulad/installer/internal/release"
 )
 
-func TestFatCapsulaSelectionRouteAndMiniFirmware(t *testing.T) {
+func TestDeviceSelectsRouteToFirmwareAndAddress(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 
-	m.firstIx = 2
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
+	// Moving the cursor does not change the checked product; space does.
+	m.devFocus = 1
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp}); m.fatCapsula {
+		t.Fatal("moving the product cursor checked Fat Capsula")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); !m.fatCapsula || m.screen != screenDevice {
 		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	firmwareView := m.View()
-	if !strings.Contains(firmwareView, m.cat.firmwareStock) || strings.Contains(firmwareView, m.cat.firmwareAlpine) {
-		t.Fatalf("Fat firmware choices must be stock-only: %q", firmwareView)
+	if view := m.View(); !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
+		t.Fatalf("Fat Capsula limitations are missing from the device select: %q", view)
 	}
-	if !strings.Contains(firmwareView, "microphone") || !strings.Contains(firmwareView, "ring") {
-		t.Fatalf("Fat limitations must be shown before install: %q", firmwareView)
+
+	// The product select never submits, including on Enter.
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenDevice {
+		t.Fatalf("product select submitted on enter: screen=%v", m.screen)
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 0 {
-		t.Fatalf("Fat firmware cursor = %d, want stock only", m.firmwareIx)
+	// Only the Next button submits.
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("tab did not focus the Next button")
 	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
-		t.Fatalf("Fat firmware selection: screen=%v firmware=%v", m.screen, m.firmware)
+		t.Fatalf("Fat Next: screen=%v firmware=%v", m.screen, m.firmware)
 	}
 	if !strings.Contains(m.View(), "<address>:5555") {
 		t.Fatal("Fat Capsula should use the stock ADB address path")
 	}
 
-	m.setLanguage(langRU)
-	if !strings.Contains(m.View(), "Адрес устройства") {
-		t.Fatal("Russian address translation was not applied")
-	}
+	// The language cursor changes only on space; pressing it does not submit.
 	m.screen = screenDevice
-	m.firstIx = 2
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
-		t.Fatalf("Russian Fat Capsula route: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	m.devFocus = 0
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.lang != langEN {
+		t.Fatalf("moving the language cursor checked %v", m.lang)
 	}
-	if !strings.Contains(m.View(), "Известные ограничения") || !strings.Contains(m.View(), "микрофона") {
-		t.Fatalf("Russian Fat limitations are missing: %q", m.View())
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.lang != langRU || m.screen != screenDevice {
+		t.Fatalf("language select: lang=%v screen=%v", m.lang, m.screen)
 	}
-	m.screen = screenDevice
-	m.firstIx = 3
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || m.fatCapsula {
+	m.devFocus = 1
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); !m.fatCapsula {
+		t.Fatal("moving the product cursor unchecked Mini")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.fatCapsula || m.screen != screenDevice {
 		t.Fatalf("select Mini: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 1 {
-		t.Fatalf("Mini firmware cursor = %d, want Alpine option", m.firmwareIx)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("tab did not focus Next from the product select")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || m.fatCapsula {
+		t.Fatalf("Mini Next: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firmwareIx != 0 {
+		t.Fatalf("moving the firmware cursor checked option %d", m.firmwareIx)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.firmwareIx != 1 {
+		t.Fatalf("Mini firmware check = %d, want Alpine option", m.firmwareIx)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware {
+		t.Fatalf("firmware enter submitted instead of checking: screen=%v", m.screen)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("tab did not focus the firmware Continue button")
 	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareAlpine {
 		t.Fatalf("Mini Alpine route: screen=%v firmware=%v", m.screen, m.firmware)
@@ -75,12 +99,16 @@ func TestFatCapsulaSelectionRouteAndMiniFirmware(t *testing.T) {
 func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
 	m := newModel(Options{ConfigDir: t.TempDir()})
 	m.width, m.height = 100, 40
-	m.firstIx = 2
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware || !m.fatCapsula {
-		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
+	m.devFocus = 1
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !m.fatCapsula {
+		t.Fatal("Fat Capsula was not selected")
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.firmware != device.FirmwareStock {
-		t.Fatalf("select Fat stock: screen=%v firmware=%v", m.screen, m.firmware)
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.screen != screenAddress || m.firmware != device.FirmwareStock {
+		t.Fatalf("Fat Next: screen=%v firmware=%v", m.screen, m.firmware)
 	}
 	inst, err := install.New(noopDevice{}, nil, device.PlatformFatCapsulaStock, m.opts.ConfigDir)
 	if err != nil {
@@ -103,23 +131,6 @@ func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
 	view := m.View()
 	if !strings.Contains(view, "Fat Capsula") || !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
 		t.Fatalf("Fat limitations missing before install: %q", view)
-	}
-}
-func TestFatCapsulaRequiresARealReleaseBundle(t *testing.T) {
-	manifest := &release.Manifest{
-		Firmwares: map[string]release.Platform{
-			"rockchip-stock": {},
-		},
-	}
-	if err := requireFatCapsulaBundle(true, manifest); err == nil {
-		t.Fatal("Fat Capsula must not proceed when the selected release has no bundle")
-	}
-	manifest.Firmwares[string(device.PlatformFatCapsulaStock)] = release.Platform{}
-	if err := requireFatCapsulaBundle(true, manifest); err != nil {
-		t.Fatalf("Fat Capsula bundle in manifest rejected: %v", err)
-	}
-	if err := requireFatCapsulaBundle(false, manifest); err != nil {
-		t.Fatalf("Mini route should not require a Fat Capsula bundle: %v", err)
 	}
 }
 
@@ -180,6 +191,9 @@ func TestAllScreensRender(t *testing.T) {
 		view := m.View()
 		if strings.TrimSpace(view) == "" {
 			t.Fatalf("screen %v rendered nothing", s)
+		}
+		if got := len(strings.Split(view, "\n")); got != m.height {
+			t.Fatalf("screen %v rendered %d lines, want %d", s, got, m.height)
 		}
 	}
 }
@@ -476,10 +490,16 @@ func TestWiFiSecuritySelection(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 
-	// An open scan result joins with the explicit open mode.
+	// Enter only checks the network; the Join button submits.
 	m.screen = screenWiFi
 	m.networks = []install.Network{{SSID: "Cafe", Security: "", SignalDBM: -50}}
 	m.wifiIx = 0
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWiFi || m.wifiIx != 0 {
+		t.Fatalf("open selection submitted: security=%q screen=%v", m.wifiSecurity, m.screen)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("tab did not focus the Wi-Fi Join button")
+	}
 	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.wifiSecurity != "open" || m.screen != screenWorking {
 		t.Fatalf("open selection: security=%q screen=%v cmd=%v", m.wifiSecurity, m.screen, cmd)
 	}
@@ -489,6 +509,12 @@ func TestWiFiSecuritySelection(t *testing.T) {
 	m.screen = screenWiFi
 	m.networks = []install.Network{{SSID: "Home", Security: "WPA2", SignalDBM: -40}}
 	m.wifiIx = 0
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWiFi {
+		t.Fatalf("secured Enter submitted to %v", m.screen)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("tab did not focus the Wi-Fi Join button")
+	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWiFiPass || m.wifiSecurity != "WPA2" {
 		t.Fatalf("secured selection: security=%q screen=%v", m.wifiSecurity, m.screen)
 	}
@@ -511,29 +537,457 @@ func TestWiFiSecuritySelection(t *testing.T) {
 	}
 }
 
-func TestFirstScreenArrowOrderAndLanguage(t *testing.T) {
+func TestFirstScreenSelectOrderAndLanguage(t *testing.T) {
 	m := newModel(Options{})
-	if m.firstIx != 0 {
-		t.Fatalf("default row = %d, want English", m.firstIx)
+	if m.lang != langEN || m.devFocus != 0 {
+		t.Fatalf("defaults: lang=%v focus=%d", m.lang, m.devFocus)
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.firstIx != 1 {
-		t.Fatalf("down selected row %d, want Russian", m.firstIx)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.lang != langEN {
+		t.Fatalf("down changed language without space: %v", m.lang)
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.lang != langRU || m.screen != screenDevice {
-		t.Fatalf("selecting Russian: lang=%v screen=%v", m.lang, m.screen)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.lang != langRU || m.screen != screenDevice {
+		t.Fatalf("space selected language %v screen %v", m.lang, m.screen)
 	}
 	if !strings.Contains(m.View(), "Выберите язык и устройство") {
 		t.Fatal("Russian catalog was not applied")
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp}); m.firstIx != 0 {
-		t.Fatalf("row = %d, want English", m.firstIx)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp}); m.lang != langRU {
+		t.Fatalf("up changed language without space: %v", m.lang)
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.lang != langEN {
-		t.Fatalf("selecting English: lang=%v", m.lang)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.lang != langEN {
+		t.Fatalf("row = %v, want English", m.lang)
 	}
-	m.firstIx = 3
+	m.devFocus = 1
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); !m.buttonFocus {
+		t.Fatal("down did not focus Next")
+	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware {
-		t.Fatalf("enter on Mini -> %v, want firmware", m.screen)
+		t.Fatalf("next on Mini -> %v, want firmware", m.screen)
+	}
+}
+
+func TestDeviceArrowOnlyNavigation(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	if m.screen != screenDevice || m.devFocus != 0 || m.buttonFocus {
+		t.Fatalf("initial device state: screen=%v focus=%d/%v", m.screen, m.devFocus, m.buttonFocus)
+	}
+
+	// Move through the language rows, then cross to the device select.
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.lang != langEN || m.devFocus != 0 {
+		t.Fatalf("language down changed the check: lang=%v focus=%d", m.lang, m.devFocus)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if m.lang != langRU || m.devFocus != 0 {
+		t.Fatalf("language space: lang=%v focus=%d", m.lang, m.devFocus)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.devFocus != 1 || m.buttonFocus || m.productSelect.index() != 0 {
+		t.Fatalf("language bottom did not enter the device select at its top: focus=%d/%v index=%d", m.devFocus, m.buttonFocus, m.productSelect.index())
+	}
+
+	// Walk the device list from its top row and then into Next.
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.productSelect.index() != 1 || m.buttonFocus {
+		t.Fatalf("device down: index=%d focus=%v", m.productSelect.index(), m.buttonFocus)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("device bottom did not reach Next: focus=%v/%d", m.buttonFocus, m.buttonIx)
+	}
+
+	// Left/right traverse the sections without Tab.
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if m.buttonFocus || m.devFocus != 1 {
+		t.Fatalf("left from Next: focus=%v/%d", m.buttonFocus, m.devFocus)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if !m.buttonFocus {
+		t.Fatal("right did not return to Next")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.buttonFocus || m.devFocus != 1 {
+		t.Fatalf("up from Next: focus=%v/%d", m.buttonFocus, m.devFocus)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if m.devFocus != 0 || m.buttonFocus {
+		t.Fatalf("left did not reach language: focus=%d/%v", m.devFocus, m.buttonFocus)
+	}
+
+	// Down walks the device list from its top and then reaches the button.
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus {
+		t.Fatal("down did not focus Next")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenFirmware {
+		t.Fatalf("arrow-only Next -> %v, want firmware", m.screen)
+	}
+}
+
+func TestDeviceSectionLabelsAreNotSelectRows(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	view := m.View()
+	for _, label := range []string{"Language:", "Device:"} {
+		if !strings.Contains(view, label) {
+			t.Fatalf("section label %q missing: %q", label, view)
+		}
+		if strings.Contains(view, "▸ "+label) {
+			t.Fatalf("section label %q is styled as a selected row", label)
+		}
+	}
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	view = m.View()
+	if !strings.Contains(view, "Connected ADB devices:") {
+		t.Fatal("ADB section label is missing its heading styling")
+	}
+}
+
+func TestUnfocusedListsHideCursorArrow(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	language := "▸ [x] English (UK)"
+	product := "▸ [x] Capsula Mini"
+	check := func(stage string, languageArrow, productArrow bool) {
+		view := ansi.Strip(m.View())
+		if strings.Contains(view, language) != languageArrow {
+			t.Fatalf("%s: language arrow = %v, want %v", stage, !languageArrow, languageArrow)
+		}
+		if strings.Contains(view, product) != productArrow {
+			t.Fatalf("%s: product arrow = %v, want %v", stage, !productArrow, productArrow)
+		}
+	}
+	check("language focused", true, false)
+	m.devFocus = 1
+	check("product focused", false, true)
+	m.buttonFocus = true
+	check("buttons focused", false, false)
+}
+
+func TestDeviceListFocusHighlightsRow(t *testing.T) {
+	old := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(old)
+
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	before := m.View()
+	m.devFocus = 1
+	after := m.View()
+	if before == after {
+		t.Fatal("moving focus between the device lists did not highlight a row")
+	}
+}
+
+func TestSelectDelegateHighlightsFocusedRow(t *testing.T) {
+	old := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(old)
+
+	items := []list.Item{
+		selectItem{title: "first"},
+		selectItem{title: "second"},
+	}
+	model := list.New(items, selectDelegate{}, 20, 2)
+	var focused, plain strings.Builder
+	selectDelegate{focused: true}.Render(&focused, model, 0, items[0])
+	selectDelegate{focused: false}.Render(&plain, model, 0, items[0])
+	if focused.String() == plain.String() {
+		t.Fatal("focused row was not highlighted")
+	}
+}
+
+func TestListRowsUseCheckboxColumn(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] English") || !strings.Contains(view, "[ ] Русский") {
+		t.Fatalf("language checkboxes are missing: %q", view)
+	}
+
+	m.screen = screenFirmware
+	m.firmwareIx = 0
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] "+m.cat.firmwareStock) || !strings.Contains(view, "[ ] "+m.cat.firmwareAlpine) {
+		t.Fatalf("firmware checkboxes are missing: %q", view)
+	}
+
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	m.adbDevices = []device.ADBDevice{{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"}}
+	m.addrRow = 0
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] usb-one") || !strings.Contains(view, "[ ] "+m.cat.adbUseTCP) {
+		t.Fatalf("ADB/TCP checkboxes are missing: %q", view)
+	}
+	m.addrRow = 1
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] "+m.cat.adbUseTCP) {
+		t.Fatalf("TCP checkbox is missing when selected: %q", view)
+	}
+
+	m.screen = screenApps
+	m.appSelected[install.Catalogue[0].ID] = true
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] "+install.Catalogue[0].Name) {
+		t.Fatalf("app checkbox is missing: %q", view)
+	}
+}
+
+func TestWiFiAndADBListsCheckWithSpace(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenWiFi
+	m.networks = []install.Network{
+		{SSID: "one", Security: "WPA2", SignalDBM: -40},
+		{SSID: "two", Security: "WPA2", SignalDBM: -50},
+	}
+	m.wifiIx = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.wifiIx != 0 {
+		t.Fatalf("wifi cursor move checked %d", m.wifiIx)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if m.wifiIx != 1 {
+		t.Fatalf("wifi space checked %d", m.wifiIx)
+	}
+
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	m.adbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+		{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
+	}
+	m.addrRow = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.addrRow != 0 {
+		t.Fatalf("ADB cursor move checked row %d", m.addrRow)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if m.addrRow != 1 {
+		t.Fatalf("ADB space checked row %d", m.addrRow)
+	}
+
+	m.screen = screenApps
+	m.appIx = 0
+	m.appSelected = map[string]bool{}
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.appIx != 1 || m.appSelected[install.Catalogue[0].ID] {
+		t.Fatalf("app cursor move checked index=%d", m.appIx)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !m.appSelected[install.Catalogue[1].ID] {
+		t.Fatal("app space did not check the focused app")
+	}
+}
+
+func TestListEnterChecksWithoutSubmitting(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	m.adbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+		{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
+	}
+	m.addrRow = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.addrRow != 1 || m.screen != screenAddress || m.op != opNone {
+		t.Fatalf("address Enter selected row=%d screen=%v op=%v", m.addrRow, m.screen, m.op)
+	}
+
+	m.screen = screenApps
+	m.appIx = 0
+	m.appSelected = map[string]bool{}
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.appSelected[install.Catalogue[1].ID] || m.screen != screenApps {
+		t.Fatalf("app Enter checked=%v screen=%v", m.appSelected, m.screen)
+	}
+}
+
+func TestActionButtonsSubmitAfterListChecks(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	m.adbDevices = []device.ADBDevice{{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"}}
+	m.selectADBRow(0)
+	m.View()
+	m.buttonFocus = true
+	m.buttonIx = 0
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.op != opPrepare {
+		t.Fatalf("address Connect button: op=%v cmd=%v", m.op, cmd)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenApps
+	m.View()
+	m.buttonFocus = true
+	m.buttonIx = 0
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.screen != screenWorking || m.op != opApps {
+		t.Fatalf("apps Install button: screen=%v op=%v cmd=%v", m.screen, m.op, cmd)
+	}
+}
+
+func TestListBottomReachesButtons(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+
+	m.screen = screenFirmware
+	m.firmwareIx = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("firmware bottom did not reach buttons: focus=%v/%d", m.buttonFocus, m.buttonIx)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenAddress
+	m.firmware = device.FirmwareStock
+	m.adbDevices = []device.ADBDevice{{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"}}
+	m.addrRow = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("address bottom did not reach buttons: focus=%v/%d", m.buttonFocus, m.buttonIx)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenWiFi
+	m.networks = []install.Network{{SSID: "one", Security: "WPA2", SignalDBM: -40}, {SSID: "two", Security: "WPA2", SignalDBM: -50}}
+	m.wifiIx = 0
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("Wi-Fi bottom did not reach buttons: focus=%v/%d", m.buttonFocus, m.buttonIx)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenApps
+	m.appIx = len(install.Catalogue) - 1
+	m.View()
+	m.appsSelect.selectIndex(m.appIx)
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("apps bottom did not reach buttons: focus=%v/%d", m.buttonFocus, m.buttonIx)
+	}
+
+}
+
+func TestArrowsFocusButtonsOnPagesWithoutLists(t *testing.T) {
+	for _, screen := range []screen{screenReview, screenShowPassword, screenSummary, screenWorking} {
+		m := newModel(Options{})
+		m.width, m.height = 100, 40
+		m.screen = screen
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		if !m.buttonFocus {
+			t.Fatalf("screen %v: down did not focus the buttons", m.screen)
+		}
+	}
+
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenConfirm
+	m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus {
+		t.Fatal("form continue row did not lead down to the buttons")
+	}
+}
+
+func TestOptionsTakeSelectAndCheckboxStyles(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenConfirm
+	m.formIx = m.formRowIndex(rowPassGenerate)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "▸ [x] "+m.cat.passGenerate) || !strings.Contains(view, "[ ] "+m.cat.passCustom) {
+		t.Fatalf("password options are not the shared select style: %q", view)
+	}
+
+	m.formIx = m.formRowIndex(rowJingle)
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[ ] "+m.cat.optJingle) {
+		t.Fatalf("startup jingle is not an unchecked checkbox: %q", view)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] "+m.cat.optJingle) {
+		t.Fatalf("startup jingle did not toggle its checkbox: %q", view)
+	}
+}
+
+func TestModalScreensHaveNoBottomButtons(t *testing.T) {
+	for _, screen := range []screen{screenError, screenHostKey, screenAbort} {
+		m := newModel(Options{})
+		m.screen = screen
+		if got := len(m.buttons()); got != 0 {
+			t.Fatalf("screen %v has %d bottom buttons, want 0", screen, got)
+		}
+	}
+}
+
+func TestModalActionRowsMatchStopStyle(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.showError(opDoneMsg{kind: opDeploy, err: errors.New("boom")})
+	actions := m.errorActions()
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "▸ "+actions[0].label) {
+		t.Fatalf("error action is not the shared pointer style: %q", view)
+	}
+	if strings.Contains(view, "[ "+actions[0].label+" ]") {
+		t.Fatalf("error action is still styled as a boxed button: %q", view)
+	}
+
+	m.screen = screenHostKey
+	m.hostKey = &hostKeyMsg{host: "capsula", fingerprint: "SHA256:test", reply: make(chan bool, 1)}
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "▸ "+m.cat.trustContinue) || strings.Contains(view, "[y]") {
+		t.Fatalf("host-key choices are not the shared pointer style: %q", view)
+	}
+}
+
+func TestSoleQuitButtonAlwaysFocused(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenSummary
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.buttonIx != 0 || len(m.buttons()) != 1 {
+		t.Fatalf("sole quit button focus=%v/%d buttons=%d", m.buttonFocus, m.buttonIx, len(m.buttons()))
+	}
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyUp}, {Type: tea.KeyLeft}, {Type: tea.KeyRight}, {Type: tea.KeyTab},
+	} {
+		m.Update(key)
+		if !m.buttonFocus || m.buttonIx != 0 {
+			t.Fatalf("%s moved focus away from the sole quit button", key.String())
+		}
+	}
+	if !strings.Contains(ansi.Strip(m.View()), m.cat.hintComplete) {
+		t.Fatal("sole quit screen does not show the quit hint")
+	}
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil {
+		t.Fatal("enter on the sole quit button did not quit")
 	}
 }
 
@@ -667,8 +1121,11 @@ func TestManualSSIDThenPassphraseTyping(t *testing.T) {
 	m.networks = nil
 	m.wifiIx = 0
 
-	// Enter on the synthetic "manual" row opens the SSID form.
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWiFiManual {
+	// The Manual action opens the SSID form; Enter on an empty list only checks.
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWiFi {
+		t.Fatalf("enter on an empty Wi-Fi list submitted to %v", m.screen)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")}); m.screen != screenWiFiManual {
 		t.Fatalf("screen = %v, want manual SSID", m.screen)
 	}
 	if m.focusedInput() != &m.wifiSSIDInput {
@@ -791,8 +1248,14 @@ func TestErrorScreenMenuSelectsAction(t *testing.T) {
 		t.Fatalf("first action = %q, want retry", acts[0].key)
 	}
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); acts[m.errIx].key != "a" {
-		t.Fatalf("after down: %q, want change-address", acts[m.errIx].key)
+		t.Fatalf("down selected %q, want change-address", acts[m.errIx].key)
 	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); m.screen != screenAddress || m.fieldIx != 0 {
+		t.Fatalf("space on change-address: screen=%v field=%d", m.screen, m.fieldIx)
+	}
+
+	m.showError(opDoneMsg{kind: opDeploy, err: errors.New("boom")})
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.fieldIx != 0 {
 		t.Fatalf("enter on change-address: screen=%v field=%d", m.screen, m.fieldIx)
 	}
@@ -850,6 +1313,49 @@ func TestAddressTabMovesInputFocus(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
 	if m.sshUserInput.Value() == "root" {
 		t.Fatalf("typing went to the wrong field: ssh user = %q", m.sshUserInput.Value())
+	}
+}
+
+func TestTextFieldsMoveFocusWithArrows(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenAddress
+	m.firmware = device.FirmwareAlpine
+	m.focusField()
+	if m.focusedInput() != &m.addrInput {
+		t.Fatal("address field is not focused")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.fieldIx != 1 || m.focusedInput() != &m.sshUserInput {
+		t.Fatalf("down moved to field %d (%v)", m.fieldIx, m.focusedInput() == &m.sshUserInput)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.fieldIx != 0 || m.focusedInput() != &m.addrInput {
+		t.Fatalf("up moved to field %d", m.fieldIx)
+	}
+
+	m.screen = screenWiFiPass
+	m.focusField()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !m.buttonFocus || m.focusedInput() != nil {
+		t.Fatalf("Wi-Fi pass down: button=%v input=%v", m.buttonFocus, m.focusedInput())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.buttonFocus || m.focusedInput() != &m.wifiPassInput {
+		t.Fatalf("Wi-Fi pass up: button=%v input=%v", m.buttonFocus, m.focusedInput() == &m.wifiPassInput)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenConfirm
+	m.formIx = m.formRowIndex(rowPassCustom)
+	m.passMode = passCustom
+	m.passEditing = true
+	m.customPass.SetValue("a-long-password")
+	m.focusField()
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.passEditing || m.formIx != m.formRowIndex(rowJingle) {
+		t.Fatalf("custom password down: editing=%v row=%d", m.passEditing, m.formIx)
 	}
 }
 
@@ -923,14 +1429,14 @@ func TestFormHasNoLetterShortcuts(t *testing.T) {
 	m.screen = screenConfirm
 	m.authState = install.AuthState{Configured: true, Known: true}
 	m.formIx = m.formRowIndex(rowJingle)
-	jingle := m.jingle
+	jingle := m.keepJingle
 	for _, ch := range []string{"j", "a", "f", "x", "1", "2", "3"} {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(ch)})
 	}
-	if m.jingle != jingle || m.forceInstall || m.passEditing || m.formIx != m.formRowIndex(rowJingle) {
+	if m.keepJingle != jingle || m.forceInstall || m.passEditing || m.formIx != m.formRowIndex(rowJingle) {
 		t.Fatal("a letter shortcut changed the form")
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.jingle == jingle {
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.keepJingle == jingle {
 		t.Fatal("enter on the jingle row did not toggle it")
 	}
 	m.identityRequired = true
@@ -960,34 +1466,56 @@ func TestManualSSIDRejectsUnsafeValue(t *testing.T) {
 	}
 }
 
-func TestUSBDiscoveryOnlyAutoSelectsOneAuthorizedDevice(t *testing.T) {
+func TestADBDiscoveryListsDevicesWithoutAutoStarting(t *testing.T) {
 	m := newModel(Options{})
 	m.firmware = device.FirmwareStock
-	m.usbTransport = true
-	m.screen = screenWorking
-	m.usbDevices = []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true},
-		{Serial: "usb-two", State: device.ADBConnected, USB: true},
+	m.screen = screenAddress
+	m.adbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+		{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
 	}
-	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: m.usbDevices})
-	if m.screen != screenUSB || m.usbSerial != "" {
-		t.Fatalf("multiple devices selected silently: screen=%v serial=%q", m.screen, m.usbSerial)
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverADB, adbDevices: m.adbDevices})
+	if m.screen != screenAddress {
+		t.Fatalf("discovery changed screen to %v", m.screen)
 	}
-	m.screen = screenWorking
-	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true},
-		{Serial: "usb-two", State: device.ADBUnauthorized, USB: true},
-	}})
-	if m.screen != screenUSB || m.usbSerial != "" {
-		t.Fatalf("authorized and unauthorized devices require chooser: screen=%v serial=%q", m.screen, m.usbSerial)
+	if m.op != opNone {
+		t.Fatalf("discovery started operation %v without user confirmation", m.op)
 	}
+	if len(m.adbDevices) != 2 || m.usbSerial != "usb-one" {
+		t.Fatalf("devices = %+v serial=%q", m.adbDevices, m.usbSerial)
+	}
+	m.selectADBRow(1)
+	if m.usbSerial != "usb-two" || m.usbTransportID != "2" {
+		t.Fatalf("second device not selected: %+v", m)
+	}
+	if _, cmd := m.startSelectedADB(); cmd == nil || m.op != opPrepare {
+		t.Fatalf("selecting a connected device did not start prepare: op=%v cmd=%v", m.op, cmd)
+	}
+}
 
-	m.screen = screenWorking
-	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverUSB, usbDevices: []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true},
-	}})
-	if m.usbSerial != "usb-one" || m.op != opPrepare {
-		t.Fatalf("single eligible device = serial %q, op %v", m.usbSerial, m.op)
+func TestADBDiscoverySelectsManualTCPForEmptyList(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverADB, adbDevices: nil})
+	if !m.addrEditing || m.focusedInput() != &m.addrInput {
+		t.Fatal("empty discovery should focus the TCP address field")
+	}
+	if m.usbTransport {
+		t.Fatal("manual TCP unexpectedly selected a USB transport")
+	}
+}
+
+func TestADBDiscoveryErrorStaysOnAddressScreen(t *testing.T) {
+	m := newModel(Options{})
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	_, _ = m.applyOpDone(opDoneMsg{kind: opDiscoverADB, err: errors.New("adb missing")})
+	if m.screen != screenAddress || m.adbScanning {
+		t.Fatalf("discovery error screen=%v scanning=%v", m.screen, m.adbScanning)
+	}
+	if !strings.Contains(m.status, "adb missing") {
+		t.Fatalf("status = %q", m.status)
 	}
 }
 
@@ -1031,7 +1559,7 @@ func TestUSBWiFiSummaryKeepsDeviceLocalCLIEndpoint(t *testing.T) {
 
 func TestUSBDiscoveryErrorCanRetryOrReturnToTransport(t *testing.T) {
 	m := newModel(Options{})
-	m.showError(opDoneMsg{kind: opDiscoverUSB, err: errors.New("adb unavailable")})
+	m.showError(opDoneMsg{kind: opDiscoverADB, err: errors.New("adb unavailable")})
 	actions := m.errorActions()
 	if len(actions) < 3 || actions[0].key != "r" || actions[len(actions)-1].key != "q" {
 		t.Fatalf("USB discovery recovery actions = %#v", actions)
@@ -1198,32 +1726,6 @@ func TestRetainedPasswordAcceptsReleasedByteCeiling(t *testing.T) {
 	}
 }
 
-func TestRetainedPasswordEncodedModePreservesLineBreaks(t *testing.T) {
-	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true}
-	m.authState = install.AuthState{Configured: true, Known: true}
-	m.passMode = passKeep
-	m.screen = screenKeptPassword
-	m.focusField()
-
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
-		t.Fatal("ctrl+e did not switch to the explicit encoded mode")
-	}
-	if m.keepPass.CharLimit < maxKeptPasswordInputChars {
-		t.Fatalf("encoded input limit = %d", m.keepPass.CharLimit)
-	}
-	m.keepPass.SetValue(base64.StdEncoding.EncodeToString([]byte("first line\nsecond line")))
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "first line\nsecond line" {
-		t.Fatalf("retained password = %q", m.retainedPass)
-	}
-	if m.keepEncoded || m.keepPass.CharLimit != install.MaxRetainedPasswordBytes {
-		t.Fatal("the prompt did not return to ordinary one-line mode")
-	}
-	if m.screen != screenWorking || m.op != opDeploy {
-		t.Fatalf("encoded password did not start the deployment: screen=%v op=%v", m.screen, m.op)
-	}
-}
-
 func TestRetainedPasswordOrdinaryModeDoesNotInterpretEscapes(t *testing.T) {
 	m := newModel(Options{})
 	m.migration = install.CredentialMigration{Needed: true, Configured: true}
@@ -1240,77 +1742,472 @@ func TestRetainedPasswordOrdinaryModeDoesNotInterpretEscapes(t *testing.T) {
 	}
 }
 
-func TestRetainedPasswordEncodedModeRejectsInvalidBase64(t *testing.T) {
+func TestViewFitsEightyColumnsAndIsCentred(t *testing.T) {
 	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true}
-	m.passMode = passKeep
-	m.screen = screenKeptPassword
-	m.focusField()
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
-		t.Fatal("ctrl+e did not switch modes")
+	m.width, m.height = 140, 40
+	m.screen = screenDevice
+	view := m.View()
+	if got := len(strings.Split(view, "\n")); got != m.height {
+		t.Fatalf("view has %d lines, want exactly %d", got, m.height)
 	}
-	m.keepPass.SetValue("not base64!")
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" || m.screen != screenKeptPassword {
-		t.Fatal("invalid encoded input must not start a deployment")
+	left := len(view) - len(strings.TrimLeft(view, " "))
+	if left == 0 {
+		t.Fatal("view is not horizontally centred")
 	}
-	if m.status != m.cat.statusKeptPassEncodedInvalid {
-		t.Fatalf("invalid encoded status = %q", m.status)
+	for i, line := range strings.Split(view, "\n") {
+		if w := lipgloss.Width(strings.TrimRight(line, " ")); w > left+80 {
+			t.Fatalf("line %d is %d columns wide: %q", i, w, line)
+		}
+	}
+	if !strings.HasPrefix(view, "          ") {
+		t.Fatalf("block was not centred on a 140-column terminal: %q", view[:min(40, len(view))])
+	}
+
+	m.width = 60
+	view = m.View()
+	left = len(view) - len(strings.TrimLeft(view, " "))
+	for i, line := range strings.Split(view, "\n") {
+		if w := lipgloss.Width(strings.TrimRight(line, " ")); w > left+58 {
+			t.Fatalf("narrow line %d is %d columns wide: %q", i, w, line)
+		}
 	}
 }
 
-func TestRetainedPasswordEncodedModeEnforcesDecodedByteLimit(t *testing.T) {
+func TestButtonsAreKeyboardFocusableWithTabAndArrows(t *testing.T) {
 	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true}
-	m.passMode = passKeep
-	m.screen = screenKeptPassword
-	m.focusField()
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
-		t.Fatal("ctrl+e did not switch modes")
+	m.width, m.height = 100, 40
+	m.screen = screenFirmware
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus || m.buttonIx != 0 {
+		t.Fatalf("tab focus = %v/%d", m.buttonFocus, m.buttonIx)
 	}
-	m.keepPass.SetValue(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("A", install.MaxRetainedPasswordBytes+1))))
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" {
-		t.Fatal("an oversized decoded password must not be retained")
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight}); m.buttonIx != 1 {
+		t.Fatalf("right focus = %d", m.buttonIx)
 	}
-	if !strings.Contains(m.status, "1025") {
-		t.Fatalf("oversized encoded status = %q", m.status)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft}); m.buttonIx != 0 {
+		t.Fatalf("left focus = %d", m.buttonIx)
+	}
+	if !strings.Contains(m.View(), m.cat.hintButtons) {
+		t.Fatal("button focus hint is missing")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress {
+		t.Fatalf("focused Continue landed on %v", m.screen)
+	}
+	m.screen = screenWorking
+	m.resetDeploySteps()
+	m.markStep(stepInstall, stepActive, m.cat.detailInstall)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}); !m.buttonFocus {
+		t.Fatal("working screen buttons did not take focus")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); !m.showLog {
+		t.Fatal("focused Show log button did not open the log")
 	}
 }
 
-func TestRetainedPasswordEncodedModePreservesInvalidUTF8(t *testing.T) {
+func TestWorkingStepperHidesLogByDefaultAndToggles(t *testing.T) {
 	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true}
+	m.width, m.height = 100, 40
+	m.screen = screenWorking
+	m.status = m.cat.opDeploy
+	m.resetInstallSteps()
+	m.markStep(stepRelease, stepDone, "")
+	m.markStep(stepConnect, stepDone, "")
+	m.markStep(stepCheck, stepActive, m.cat.detailCheck)
+
+	view := m.View()
+	if !strings.Contains(view, m.cat.progressHeading) || !strings.Contains(view, m.cat.progressCheck) || !strings.Contains(view, m.cat.progressSpace) {
+		t.Fatalf("stepper is missing current/next items: %q", view)
+	}
+	if strings.Contains(view, m.cat.logHeading) {
+		t.Fatal("details log is visible by default")
+	}
+	if !strings.Contains(view, "[ "+m.cat.buttonDetails+" ]") {
+		t.Fatal("Show log button is missing")
+	}
+	m.appendLog("deploy: installed daemon")
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("l")})
+	opened := m.View()
+	if strings.Contains(opened, m.cat.progressHeading) {
+		t.Fatal("stepper is still visible in the full-screen log")
+	}
+	if !strings.Contains(opened, "deploy: installed daemon") {
+		t.Fatal("log content did not open after l")
+	}
+}
+
+func TestAddressListsADBDevicesAboveTCP(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	m.adbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+		{Serial: "192.168.1.50:5555", State: device.ADBConnected, Platform: "Capsule-15"},
+	}
+	m.addrRow = 0
+	view := m.View()
+	usb := strings.Index(view, "usb-one")
+	tcp := strings.Index(view, m.cat.adbUseTCP)
+	if usb < 0 || tcp < 0 || usb > tcp {
+		t.Fatalf("ADB list is not above TCP: usb=%d tcp=%d\n%s", usb, tcp, view)
+	}
+	if !strings.Contains(view, "Capsule-14") {
+		t.Fatal("verified platform is not shown in the device list")
+	}
+}
+
+func TestUnverifiedTransportCannotStartInstallation(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	m.adbDevices = []device.ADBDevice{{Serial: "desk-phone", State: device.ADBConnected, USB: true, TransportID: "1"}}
+	m.addrRow = 0
+	m.usbSerial = "desk-phone"
+	m.usbTransport = true
+	if _, cmd := m.startSelectedADB(); cmd != nil || m.op != opNone {
+		t.Fatalf("unverified transport started %v", m.op)
+	}
+	if m.status != m.cat.adbNotCapsula {
+		t.Fatalf("status = %q", m.status)
+	}
+}
+
+func TestMouseActivatesVisibleButton(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenFirmware
+	m.firmwareIx = 0
+	_, spans := m.buttonLayout(m.frameWidth())
+	var continueSpan buttonSpan
+	for _, span := range spans {
+		if span.id == "continue" {
+			continueSpan = span
+		}
+	}
+	if continueSpan.end == 0 {
+		t.Fatal("continue button was not laid out")
+	}
+	_, _ = m.Update(tea.MouseMsg{
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+		X:      continueSpan.start + 1,
+		Y:      m.height - 3,
+	})
+	if m.screen != screenAddress {
+		t.Fatalf("mouse click on Continue landed on %v", m.screen)
+	}
+}
+
+func TestConfirmContinueButtonDoesNotToggleTheSelectedRow(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenConfirm
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.generated = "generated-password-1234"
+	m.passwordReady = true
+	m.formIx = 0
+	jingle := m.keepJingle
+	_, spans := m.buttonLayout(m.frameWidth())
+	var continueSpan buttonSpan
+	for _, span := range spans {
+		if span.id == "continue" {
+			continueSpan = span
+		}
+	}
+	if continueSpan.end == 0 {
+		t.Fatal("continue button was not laid out")
+	}
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: continueSpan.start + 1, Y: m.height - 3})
+	if m.screen != screenReview {
+		t.Fatalf("continue button landed on %v", m.screen)
+	}
+	if m.keepJingle != jingle {
+		t.Fatal("continue button toggled the selected form row")
+	}
+}
+
+func TestWiFiSkipKeepsTheEventLoopResponsive(t *testing.T) {
+	programCtx, cancelProgram := context.WithCancel(context.Background())
+	defer cancelProgram()
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenWiFi
+	observed := &observeReviewModel{model: m, keys: make(chan reviewObservation, 4)}
+	p := tea.NewProgram(observed, tea.WithContext(programCtx), tea.WithInput(nil), tea.WithOutput(io.Discard))
+	m.prog = p
+	done := make(chan struct{})
+	go func() {
+		_, _ = p.Run()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancelProgram()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("installer program did not exit during cleanup")
+		}
+	})
+	go p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	select {
+	case got := <-observed.keys:
+		if got.screen != screenApps {
+			t.Fatalf("skip landed on %v", got.screen)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wi-Fi skip blocked the event loop")
+	}
+}
+
+func TestAppendLogDeduplicatesConsecutiveLines(t *testing.T) {
+	m := newModel(Options{})
+	m.appendLog("same line")
+	m.appendLog("same line")
+	m.appendLog("next line")
+	if len(m.logs) != 2 || m.logs[0] != "same line" || m.logs[1] != "next line" {
+		t.Fatalf("logs = %#v", m.logs)
+	}
+}
+
+func TestADBDiscoveryDelayedDuringPreparationDoesNotEndIt(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	cmd := m.startADBDiscovery()
+	seq := m.adbScanSeq
+	if cmd == nil || seq == 0 || !m.adbScanning {
+		t.Fatalf("scan did not start: seq=%d scanning=%v", seq, m.adbScanning)
+	}
+	m.busy = true
+	m.op = opPrepare
+	m.screen = screenWorking
+	_, _ = m.applyOpDone(opDoneMsg{
+		kind: opDiscoverADB, adbScanSeq: seq,
+		adbDevices: []device.ADBDevice{{Serial: "late", State: device.ADBConnected}},
+	})
+	if !m.busy || m.op != opPrepare || m.screen != screenWorking {
+		t.Fatalf("a delayed scan changed the active preparation: busy=%v op=%v screen=%v", m.busy, m.op, m.screen)
+	}
+	if m.adbScanning {
+		t.Fatal("the newest scan did not finish")
+	}
+	if len(m.adbDevices) != 0 {
+		t.Fatalf("a scan under preparation adopted devices: %+v", m.adbDevices)
+	}
+}
+
+func TestADBDiscoverySupersededResultIsIgnored(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	_ = m.startADBDiscovery()
+	first := m.adbScanSeq
+	_ = m.startADBDiscovery()
+	second := m.adbScanSeq
+	_, _ = m.applyOpDone(opDoneMsg{
+		kind: opDiscoverADB, adbScanSeq: first,
+		adbDevices: []device.ADBDevice{{Serial: "stale", State: device.ADBConnected}},
+	})
+	if len(m.adbDevices) != 0 || !m.adbScanning {
+		t.Fatalf("stale scan was applied: devices=%+v scanning=%v", m.adbDevices, m.adbScanning)
+	}
+	_, _ = m.applyOpDone(opDoneMsg{
+		kind: opDiscoverADB, adbScanSeq: second,
+		adbDevices: []device.ADBDevice{{Serial: "fresh", State: device.ADBConnected, Platform: "Capsule-14"}},
+	})
+	if len(m.adbDevices) != 1 || m.adbDevices[0].Serial != "fresh" || m.adbScanning {
+		t.Fatalf("newest scan was not applied: devices=%+v scanning=%v", m.adbDevices, m.adbScanning)
+	}
+}
+
+func TestDeviceSelectionCommitsOnlyTheFocusedPicker(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenDevice
+	m.fatCapsula = true
+	m.syncSelects()
+
+	// Product has a pending cursor; language owns focus. Committing the
+	// language must not also commit Mini.
+	m.productSelect.selectIndex(1)
+	m.devFocus = 0
+	m.langSelect.selectIndex(int(langRU))
+	m.applyDeviceSelection()
+	if m.lang != langRU || !m.fatCapsula {
+		t.Fatalf("language commit changed the product: lang=%v fat=%v", m.lang, m.fatCapsula)
+	}
+	m.syncSelects()
+	if got := m.productSelect.index(); got != 1 {
+		t.Fatalf("pending product cursor was lost after the catalog rebuilt: %d", got)
+	}
+
+	// Language has a pending cursor; product owns focus. Committing the
+	// product must not also commit Russian.
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenDevice
+	m.fatCapsula = true
+	m.syncSelects()
+	m.langSelect.selectIndex(int(langRU))
+	m.devFocus = 1
+	m.productSelect.selectIndex(1)
+	m.applyDeviceSelection()
+	if m.lang != langEN || m.fatCapsula {
+		t.Fatalf("product commit changed the language: lang=%v fat=%v", m.lang, m.fatCapsula)
+	}
+	m.syncSelects()
+	if got := m.langSelect.index(); got != int(langRU) {
+		t.Fatalf("pending language cursor was lost after the product commit: %d", got)
+	}
+}
+
+func TestStockManualTCPConnectSubmitsAfterDown(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	m.adbDevices = nil
+	m.addrRow = 0
+	m.addrEditing = true
+	m.addrInput.SetValue("192.168.1.50:5555")
+	m.focusField()
+
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); m.addrEditing || !m.buttonFocus {
+		t.Fatalf("down did not leave the field: editing=%v buttons=%v", m.addrEditing, m.buttonFocus)
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.op != opPrepare || !m.busy {
+		t.Fatalf("Connect did not submit the populated address: op=%v busy=%v editing=%v", m.op, m.busy, m.addrEditing)
+	}
+}
+
+func TestFatCapsulaAddressBackReturnsToDeviceSelection(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.fatCapsula = true
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenDevice || m.devFocus != 1 {
+		t.Fatalf("Fat address Back -> screen=%v focus=%d", m.screen, m.devFocus)
+	}
+
+	m = newModel(Options{})
+	m.fatCapsula = false
+	m.firmware = device.FirmwareStock
+	m.screen = screenAddress
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenFirmware {
+		t.Fatalf("Mini address Back -> %v", m.screen)
+	}
+}
+
+func clickButton(t *testing.T, m *model, id string) {
+	t.Helper()
+	_, spans := m.buttonLayout(m.frameWidth())
+	for _, span := range spans {
+		if span.id != id {
+			continue
+		}
+		_, _ = m.Update(tea.MouseMsg{
+			Action: tea.MouseActionPress,
+			Button: tea.MouseButtonLeft,
+			X:      span.start + 1,
+			Y:      m.height - 3,
+		})
+		return
+	}
+	t.Fatalf("button %q was not laid out", id)
+}
+
+func TestWiFiAndAppsBackNavigateWithKeyAndMouse(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenWiFi
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenShowPassword {
+		t.Fatalf("Wi-Fi esc -> %v", m.screen)
+	}
+	m.screen = screenApps
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenWiFi {
+		t.Fatalf("Apps esc -> %v", m.screen)
+	}
+
+	m = newModel(Options{})
+	m.width, m.height = 100, 40
+	m.screen = screenWiFi
+	clickButton(t, m, "back")
+	if m.screen != screenShowPassword {
+		t.Fatalf("Wi-Fi Back click -> %v", m.screen)
+	}
+	m.screen = screenApps
+	clickButton(t, m, "back")
+	if m.screen != screenWiFi {
+		t.Fatalf("Apps Back click -> %v", m.screen)
+	}
+}
+
+func TestDeployStartupSoundFailureWarnsWithoutBlockingSetup(t *testing.T) {
+	for _, failure := range []struct {
+		name string
+		err  error
+	}{
+		{"older bundle lacks the command", errors.New("unknown settings command")},
+		{"transient command failure", errors.New("connection reset")},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			m := newModel(Options{})
+			m.width, m.height = 100, 40
+			m.screen = screenWorking
+			m.busy = true
+			m.op = opDeploy
+			m.generated = "generated-password-1234"
+			_, _ = m.Update(opDoneMsg{
+				kind:            opDeploy,
+				deployed:        true,
+				deploy:          &install.DeployResult{Exit: 0},
+				fingerprint:     "AA:BB",
+				startupSoundErr: failure.err,
+			})
+			if m.screen != screenShowPassword || m.generated != "generated-password-1234" {
+				t.Fatalf("warning displaced the password screen: screen=%v generated=%q", m.screen, m.generated)
+			}
+			if m.deployWarning == "" || !strings.Contains(m.View(), "startup jingle preference") {
+				t.Fatalf("startup warning is not visible: %q", m.deployWarning)
+			}
+			m.passwordAcked = true
+			if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking || m.op != opWiFiStatus {
+				t.Fatalf("setup did not continue after the warning: screen=%v op=%v", m.screen, m.op)
+			}
+		})
+	}
+}
+
+func TestRetainedPasswordEncodedModeIsExplicit(t *testing.T) {
+	m := newModel(Options{})
+	m.width, m.height = 100, 40
+	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+	m.authState = install.AuthState{Configured: true, Known: true}
 	m.passMode = passKeep
 	m.screen = screenKeptPassword
-	m.focusField()
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
-		t.Fatal("ctrl+e did not switch modes")
+	m.keepPass.Focus()
+
+	password := "first line\r\nsecond\tline\x00\xff"
+	encoded := base64.StdEncoding.EncodeToString([]byte(password))
+	m.keepPass.SetValue(encoded)
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != encoded || m.keepEncoded {
+		t.Fatalf("ordinary input was decoded: retained=%q encoded=%v", m.retainedPass, m.keepEncoded)
 	}
-	// The released ceiling, with bytes JSON strings cannot represent.
-	want := []byte(strings.Repeat("A", 1020) + "\xff\xff\r\n")
-	encoded := base64.StdEncoding.EncodeToString(want)
-	if len(encoded) != maxKeptPasswordInputChars {
-		t.Fatalf("encoded length = %d", len(encoded))
+
+	m.retainedPass = ""
+	m.screen = screenKeptPassword
+	m.keepPass.Focus()
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded || m.keepPass.CharLimit != 1368 {
+		t.Fatalf("ctrl+e did not enter encoded mode: encoded=%v limit=%d", m.keepEncoded, m.keepPass.CharLimit)
+	}
+	if m.status != m.cat.keptPassEncodedLabel {
+		t.Fatalf("encoded status = %q", m.status)
 	}
 	m.keepPass.SetValue(encoded)
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != string(want) {
-		t.Fatalf("retained bytes = %x", []byte(m.retainedPass))
-	}
-}
-
-func TestRetainedPasswordEncodedModeRejectsNonCanonicalBase64(t *testing.T) {
-	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true}
-	m.passMode = passKeep
-	m.screen = screenKeptPassword
-	m.focusField()
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlE}); !m.keepEncoded {
-		t.Fatal("ctrl+e did not switch modes")
-	}
-	// Unpadded and whitespace-bearing frames are not the canonical protocol.
-	for _, input := range []string{"QQ", "QR==", "QQ== ", "Q Q=="} {
-		m.keepPass.SetValue(input)
-		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != "" {
-			t.Fatalf("non-canonical input %q was accepted", input)
-		}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.retainedPass != password || m.keepEncoded {
+		t.Fatalf("encoded bytes were not preserved: retained=%q encoded=%v", m.retainedPass, m.keepEncoded)
 	}
 }

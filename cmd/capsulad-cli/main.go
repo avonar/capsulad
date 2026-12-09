@@ -148,6 +148,7 @@ Commands:
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
+  settings startup-sound on|off  keep or disable the startup jingle on later boots
   settings app APPID [k=v ... | KEY@-]  show or update one application's settings (KEY@- reads the value from stdin)
   logs [-app ID] [-n N]          recent structured logs
   media list                     players published via the media contract
@@ -162,6 +163,7 @@ Commands:
                                  prove the current admin password (read-only)
   auth migrate-password [-password-stdin | -password-stdin-base64]
                                  migrate a legacy password record to pbkdf2-sha256
+                                 (-password-stdin-base64 carries exact bytes)
   auth key create NAME           create a static API key (printed once)
                                  [--scope status|assistant|operator] (repeatable; default status)
   auth key list                  list API keys, revocation state and scopes
@@ -535,12 +537,43 @@ func checkPackageELF(dir, abi, max, arch string) error {
 	return checkELFTree(dir, want, max, arch, false, "")
 }
 
+func runStartupSound(args []string, socket string) error {
+	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
+		return fmt.Errorf("usage: capsulad-cli settings startup-sound on|off")
+	}
+	on := args[0] == "on"
+	conn, err := dial(socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := frameworkv1.NewSettingsServiceClient(conn)
+	// One field is owned by this update. A global revision CAS would fail if
+	// an unrelated setting changed between a read and this write; the field
+	// mask already prevents clobbering anything else, so expected_revision 0
+	// (unconditional) is the safe choice for this idempotent preference.
+	if _, err := client.UpdateSettings(ctx, &frameworkv1.UpdateSettingsRequest{
+		ExpectedRevision: 0,
+		Values:           &frameworkv1.UserSettings{StartupSoundEnabled: on},
+		UpdateFields:     []string{"startup_sound_enabled"},
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("startup sound %s\n", args[0])
+	return nil
+}
+
 func runSettings(args []string, socket string, jsonOut bool) error {
 	if len(args) > 0 && args[0] == "app" {
 		return runAppSettings(args[1:], socket, jsonOut)
 	}
+	if len(args) > 0 && args[0] == "startup-sound" {
+		return runStartupSound(args[1:], socket)
+	}
 	if len(args) == 0 || args[0] != "show" {
-		return fmt.Errorf("usage: capsulad-cli settings show\n       capsulad-cli settings app APPID [key=value ... | key@-]")
+		return fmt.Errorf("usage: capsulad-cli settings show\n       capsulad-cli settings startup-sound on|off\n       capsulad-cli settings app APPID [key=value ... | key@-]")
 	}
 	conn, err := dial(socket)
 	if err != nil {
@@ -929,7 +962,7 @@ func runAuth(args []string, dataDir, securityDir string) error {
 	case "verify-password", "migrate-password":
 		fs := flag.NewFlagSet("auth "+args[0], flag.ContinueOnError)
 		passwordStdin := fs.Bool("password-stdin", false, "read the admin password from the first stdin line")
-		passwordStdinBase64 := fs.Bool("password-stdin-base64", false, "read one base64-encoded admin password line from stdin")
+		passwordStdinBase64 := fs.Bool("password-stdin-base64", false, "read one canonical base64-encoded admin password line from stdin")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -1076,6 +1109,10 @@ func passwordFromFlags(password string, stdinFlag bool, prompt string) (string, 
 	return line, nil
 }
 
+// maxStdinSecretLine mirrors the previous bufio.Scanner token limit for the
+// plain one-line mode. It keeps an unbounded pipe from being read into memory.
+const maxStdinSecretLine = 64 << 10
+
 // maxStdinBase64PasswordLen is the canonical padded standard base64 length of
 // the largest accepted credential: ceil(1024/3)*4 == 1368 characters.
 const maxStdinBase64PasswordLen = 1368
@@ -1084,17 +1121,12 @@ const maxStdinBase64PasswordLen = 1368
 // line without padding decodes to 1026 bytes, so both limits are enforced.
 const maxAdminPasswordBytes = 1024
 
-// maxStdinSecretLine mirrors the previous bufio.Scanner token limit for the
-// plain one-line mode. It keeps an unbounded pipe from being read into memory.
-const maxStdinSecretLine = 64 << 10
-
 // requiredStdinPassword reads a password for commands whose input is never an
 // argv secret. An interactive terminal prompts without echo; a pipe must use
 // -password-stdin or -password-stdin-base64. The line mode keeps the payload
-// bytes after removing one CRLF or LF line ending, matching what
-// `auth set-password -password-stdin` stores. The base64 mode exists for
-// credentials containing bytes a single-line text transport cannot carry
-// (CR, LF, NUL).
+// bytes after removing one CRLF or LF line ending and never decodes them. The
+// base64 mode exists for credentials containing bytes a single-line text
+// transport cannot carry (CR, LF, NUL, tabs, invalid UTF-8).
 func requiredStdinPassword(stdinFlag, base64Flag bool) (string, error) {
 	if stdinFlag && base64Flag {
 		return "", fmt.Errorf("use either -password-stdin or -password-stdin-base64, not both")
@@ -1124,8 +1156,7 @@ func readBase64StdinPassword() (string, error) {
 		case errors.Is(err, errNoStdinLine):
 			return "", fmt.Errorf("no password on stdin")
 		case errors.Is(err, errStdinLineTooLong):
-			return "", fmt.Errorf("base64 password on stdin is too long (maximum %d characters)",
-				maxStdinBase64PasswordLen)
+			return "", fmt.Errorf("base64 password on stdin is too long (maximum %d characters)", maxStdinBase64PasswordLen)
 		}
 		return "", err
 	}
@@ -1141,10 +1172,9 @@ func decodeBase64Password(line string) (string, error) {
 		return "", fmt.Errorf("base64 password on stdin is empty")
 	}
 	if len(line) > maxStdinBase64PasswordLen {
-		return "", fmt.Errorf("base64 password on stdin is too long: %d characters (maximum %d)",
-			len(line), maxStdinBase64PasswordLen)
+		return "", fmt.Errorf("base64 password on stdin is too long: %d characters (maximum %d)", len(line), maxStdinBase64PasswordLen)
 	}
-	for i := range line {
+	for i := range len(line) {
 		c := line[i]
 		switch {
 		case c >= 'A' && c <= 'Z':
@@ -1163,8 +1193,7 @@ func decodeBase64Password(line string) (string, error) {
 		return "", fmt.Errorf("base64 password on stdin is malformed")
 	}
 	if len(raw) == 0 || len(raw) > maxAdminPasswordBytes {
-		return "", fmt.Errorf("base64 password on stdin decodes to %d bytes (want 1-%d)",
-			len(raw), maxAdminPasswordBytes)
+		return "", fmt.Errorf("base64 password on stdin decodes to %d bytes (want 1-%d)", len(raw), maxAdminPasswordBytes)
 	}
 	if base64.StdEncoding.EncodeToString(raw) != line {
 		return "", fmt.Errorf("base64 password on stdin is not canonical")
@@ -1173,8 +1202,8 @@ func decodeBase64Password(line string) (string, error) {
 }
 
 // readSecretFromStdin reads one secret line. On a terminal it reads in
-// non-canonical mode without echo, so a long encoded frame is not truncated by
-// the line discipline's canonical limit; elsewhere it reads a bounded line.
+// non-canonical mode without echo, so a long password is not truncated by the
+// line discipline's canonical limit; elsewhere it reads a bounded line.
 func readSecretFromStdin(prompt string) (string, error) {
 	return readSecretLine(prompt, maxStdinSecretLine)
 }

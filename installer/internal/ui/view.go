@@ -14,20 +14,24 @@ import (
 )
 
 var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
-	subtitleStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	itemStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	okStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	errStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("203"))
-	labelStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
-	valueStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	boxStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("238")).Padding(0, 1)
-	logStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
-	footerStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
-	stepStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
-	ruleStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	titleStyle         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	subtitleStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	itemStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	selectedStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	okStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	warnStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	errStyle           = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("203"))
+	labelStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
+	sectionStyle       = labelStyle.Bold(true)
+	valueStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	boxStyle           = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("238")).Padding(0, 1)
+	logStyle           = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
+	footerStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
+	stepStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
+	ruleStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	buttonStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("236")).Padding(0, 0)
+	primaryButtonStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("33")).Padding(0, 0)
+	focusedButtonStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214")).Underline(true).Padding(0, 0)
 )
 
 const minBodyLines = 3
@@ -36,15 +40,14 @@ const minBodyLines = 3
 // terminal, then the status line and key hints. The footer never scrolls away,
 // so the action for every screen stays discoverable.
 func (m *model) View() string {
-	width := m.width
-	if width <= 0 {
-		width = 92
-	}
+	m.syncSelects()
 	height := m.height
 	if height <= 0 {
 		height = 30
 	}
-	cw := m.contentWidth()
+	width := m.frameWidth()
+	inner := max(10, width)
+	m.bodyWidth = inner
 
 	status := strings.TrimSpace(m.status)
 	if m.screen == screenWorking || m.screen == screenAbort {
@@ -53,35 +56,56 @@ func (m *model) View() string {
 	}
 	var statusLines []string
 	if status != "" {
-		wrapped := ansi.Wordwrap(cleanLine(status), max(10, cw-2), "")
+		wrapped := ansi.Wordwrap(cleanLine(status), inner, "")
 		statusLines = strings.Split(wrapped, "\n")
-		if len(statusLines) > 3 {
-			statusLines = statusLines[:3]
-			statusLines[2] = ansi.Truncate(statusLines[2]+"…", max(1, cw-4), "…")
+		if len(statusLines) > 2 {
+			statusLines = statusLines[:2]
+			statusLines[1] = ansi.Truncate(statusLines[1]+"…", inner, "…")
 		}
 	}
-	// One leading blank, header, rule, gap, body, gap, status, footer.
-	avail := height - 6 - len(statusLines)
+	// header, rule, gap, body, gap, status, gap, buttons, gap, hint.
+	avail := height - 8 - len(statusLines)
+	if len(statusLines) > 0 {
+		avail--
+	}
 	if avail < minBodyLines {
 		avail = minBodyLines
 	}
-	body := m.bodyView(avail, cw)
+	body := m.bodyView(avail, inner)
 	overflow := len(splitLines(body)) > avail
 
 	lines := make([]string, 0, height)
-	lines = append(lines,
-		"",
-		m.headerLine(cw),
-		ruleStyle.Render(strings.Repeat("─", cw)),
-		"",
-	)
-	lines = append(lines, splitLines(m.scrolledBody(body, avail, cw))...)
 	lines = append(lines, "")
-	for _, ln := range statusLines {
-		lines = append(lines, warnStyle.Render("! "+ln))
+	lines = append(lines, m.headerLine(inner), ruleStyle.Render(strings.Repeat("─", inner)), "")
+	lines = append(lines, strings.Split(m.scrolledBody(body, avail, inner), "\n")...)
+	lines = append(lines, "")
+	if len(statusLines) > 0 {
+		for _, ln := range statusLines {
+			lines = append(lines, warnStyle.Render("! "+ln))
+		}
+		lines = append(lines, "")
 	}
-	lines = append(lines, m.hint(overflow, cw))
-	return strings.Join(lines, "\n")
+	buttons, _ := m.buttonLayout(inner)
+	lines = append(lines, buttons)
+	lines = append(lines, "")
+	lines = append(lines, m.hint(overflow, inner))
+
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	// Keep every line inside the 80-column frame, then centre the whole
+	// block on wider terminals.
+	for i, line := range lines {
+		lines[i] = padRightANSI(ansi.Truncate(line, width, "…"), width)
+	}
+	return lipgloss.PlaceHorizontal(max(m.width, width), lipgloss.Center, strings.Join(lines, "\n"))
+}
+
+func padRightANSI(s string, width int) string {
+	if w := lipgloss.Width(s); w < width {
+		return s + strings.Repeat(" ", width-w)
+	}
+	return s
 }
 
 func (m *model) headerLine(width int) string {
@@ -105,7 +129,7 @@ func (m *model) stepLabel() string {
 		n, title = 1, m.cat.stepLanguageDevice
 	case screenFirmware:
 		n, title = 2, m.cat.stepFirmware
-	case screenAddress, screenUSB:
+	case screenAddress:
 		n, title = 3, m.cat.stepAddress
 	case screenConfirm:
 		n, title = 4, m.cat.stepOptions
@@ -114,6 +138,12 @@ func (m *model) stepLabel() string {
 	case screenKeptPassword:
 		n, title = 5, m.cat.stepKeptPassword
 	case screenWorking:
+		if m.showLog {
+			return m.cat.logHeading
+		}
+		if len(m.steps) > 0 {
+			return fmt.Sprintf("%s · %d/%d", m.cat.progressHeading, m.stepIx+1, len(m.steps))
+		}
 		return m.cat.stepWorking
 	case screenShowPassword, screenChangePassword:
 		n, title = 6, m.cat.stepPassword
@@ -143,10 +173,7 @@ func (m *model) footerVersion() string {
 }
 
 func (m *model) contentWidth() int {
-	if m.width <= 0 {
-		return 88
-	}
-	return max(20, min(m.width-2, 88))
+	return max(20, m.frameWidth()-2)
 }
 
 // bodyView dispatches to the current screen. Screens that embed a scrolling
@@ -155,13 +182,11 @@ func (m *model) bodyView(avail, width int) string {
 	m.bodyWidth = width
 	switch m.screen {
 	case screenDevice:
-		return m.viewDevice()
+		return m.viewDevice(width)
 	case screenFirmware:
-		return m.viewFirmware()
+		return m.viewFirmware(width)
 	case screenAddress:
-		return m.viewAddress()
-	case screenUSB:
-		return m.viewUSB()
+		return m.viewAddress(width)
 	case screenConfirm:
 		return m.viewForm(width)
 	case screenReview:
@@ -175,13 +200,13 @@ func (m *model) bodyView(avail, width int) string {
 	case screenChangePassword:
 		return m.viewChangePassword()
 	case screenWiFi:
-		return m.viewWiFi()
+		return m.viewWiFi(width)
 	case screenWiFiPass:
 		return m.viewWiFiPass()
 	case screenWiFiManual:
 		return m.viewWiFiManual()
 	case screenApps:
-		return m.viewApps()
+		return m.viewApps(width)
 	case screenMarusia:
 		return m.viewMarusia()
 	case screenSummary:
@@ -243,6 +268,20 @@ func splitLines(s string) []string {
 
 func (m *model) hint(overflow bool, width int) string {
 	var suffix string
+	if m.buttonFocus {
+		suffix = m.cat.hintButtons
+		if len(m.buttons()) == 1 && m.buttons()[0].id == "quit" {
+			suffix = m.cat.hintComplete
+		}
+		switch m.screen {
+		case screenWorking:
+			suffix = m.cat.hintButtons
+		}
+		if overflow {
+			suffix += " · " + m.cat.hintScroll
+		}
+		return footerStyle.Render(ansi.Truncate(suffix, width, "…"))
+	}
 	switch m.screen {
 	case screenDevice:
 		suffix = m.cat.hintDevice
@@ -251,11 +290,11 @@ func (m *model) hint(overflow bool, width int) string {
 	case screenAddress:
 		if m.firmware == device.FirmwareAlpine {
 			suffix = m.cat.hintAddressAlpine
+		} else if m.addrEditing {
+			suffix = m.cat.hintAddressEditing
 		} else {
 			suffix = m.cat.hintAddressStock
 		}
-	case screenUSB:
-		suffix = m.cat.hintUSB
 	case screenConfirm:
 		if m.passEditing {
 			suffix = m.cat.hintFormEditing
@@ -301,14 +340,6 @@ func (m *model) hint(overflow bool, width int) string {
 	return footerStyle.Render(ansi.Truncate(suffix, width, "…"))
 }
 
-func (m *model) firstRow(ix int, active bool, label, suffix string) string {
-	row := radio(active, label, suffix)
-	if ix == m.firstIx {
-		return "▸ " + row
-	}
-	return "  " + row
-}
-
 // wrapText wraps a paragraph to the content width.
 func (m *model) wrapText(s string) string {
 	w := m.bodyWidth
@@ -328,86 +359,82 @@ func (m *model) wrapIndented(s string, indent int) string {
 	return strings.ReplaceAll(wrapped, "\n", "\n"+strings.Repeat(" ", indent))
 }
 
-func (m *model) viewDevice() string {
+func sectionLabel(text string) string {
+	return sectionStyle.Render(text + ":")
+}
+
+func (m *model) viewDevice(width int) string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.deviceHeading) + "\n\n")
-	b.WriteString(labelStyle.Render(m.cat.languageLabel) + "\n")
-	b.WriteString(m.firstRow(0, m.lang == langEN, m.cat.langEnglish, "") + "\n")
-	b.WriteString(m.firstRow(1, m.lang == langRU, m.cat.langRussian, "") + "\n\n")
-	b.WriteString(labelStyle.Render(m.cat.deviceLabel) + "\n")
-	b.WriteString(m.firstRow(2, m.fatCapsula, m.cat.deviceOriginal, m.cat.supported) + "\n")
-	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.originalNote, 4)) + "\n\n")
-	b.WriteString(m.firstRow(3, !m.fatCapsula, m.cat.deviceMini, m.cat.supported) + "\n")
-	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.miniNote, 4)) + "\n\n")
+	b.WriteString(sectionLabel(m.cat.languageLabel) + "\n")
+	b.WriteString(m.langSelect.view(width, !m.buttonFocus && m.devFocus == 0) + "\n\n")
+	b.WriteString(sectionLabel(m.cat.deviceLabel) + "\n")
+	b.WriteString(m.productSelect.view(width, !m.buttonFocus && m.devFocus == 1) + "\n\n")
+	if m.fatCapsula {
+		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.originalNote, 2)) + "\n")
+		b.WriteString(warnStyle.Render(m.wrapIndented(m.cat.fatLimitations, 2)) + "\n")
+	} else {
+		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.miniNote, 2)) + "\n")
+	}
 	return b.String()
 }
 
-func (m *model) viewFirmware() string {
+func (m *model) viewFirmware(width int) string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.firmwareHeading) + "\n\n")
-	b.WriteString(radio(m.firmwareIx == 0, m.cat.firmwareStock, "") + "\n")
-	b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareStockNote, 4)) + "\n\n")
-	if !m.fatCapsula {
-		b.WriteString(radio(m.firmwareIx == 1, m.cat.firmwareAlpine, "") + "\n")
-		b.WriteString("    " + subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 4)) + "\n\n")
-	}
-	if m.fatCapsula {
-		b.WriteString(warnStyle.Render(m.wrapText(m.cat.fatLimitations)) + "\n")
+	b.WriteString(m.firmwareSelect.view(width, !m.buttonFocus) + "\n\n")
+	if m.firmwareIx == 0 {
+		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.firmwareStockNote, 2)) + "\n")
+	} else {
+		b.WriteString(subtitleStyle.Render(m.wrapIndented(m.cat.firmwareAlpineNote, 2)) + "\n")
 	}
 	return b.String()
 }
 
-func (m *model) viewAddress() string {
+func (m *model) viewAddress(width int) string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.addressHeading) + "\n\n")
-	if m.firmware == device.FirmwareStock {
-		b.WriteString(labelStyle.Render(m.cat.adbTransportLabel) + "\n")
-		b.WriteString(radio(!m.usbTransport, m.cat.transportNetwork, "") + "\n")
-		b.WriteString(radio(m.usbTransport, m.cat.transportUSB, "") + "\n\n")
-		if m.usbTransport {
-			b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbPrerequisite)) + "\n")
-			return b.String()
-		}
+	if m.firmware != device.FirmwareStock {
 		b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
 		b.WriteString(m.field(0, &m.addrInput) + "\n\n")
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
+		b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
+		b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
+		b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
+		b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
+		b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
+		b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
+		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
 		return b.String()
 	}
-	b.WriteString(labelStyle.Render(m.cat.addressLabel) + "\n")
-	b.WriteString(m.field(0, &m.addrInput) + "\n\n")
-	b.WriteString(labelStyle.Render(m.cat.sshUserLabel) + "\n")
-	b.WriteString(m.field(1, &m.sshUserInput) + "\n\n")
-	b.WriteString(labelStyle.Render(m.cat.sshPasswordLabel) + "\n")
-	b.WriteString(m.field(2, &m.sshPassInput) + "\n\n")
-	b.WriteString(labelStyle.Render(m.cat.keyLabel) + "\n")
-	b.WriteString(m.field(3, &m.sshKeyInput) + "\n\n")
-	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.addressAlpineNote)))
-	return b.String()
-}
 
-func (m *model) viewUSB() string {
-	var b strings.Builder
-	b.WriteString(titleStyle.Render(m.cat.usbHeading) + "\n\n")
-	if len(m.usbDevices) == 0 {
-		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.usbEmpty)) + "\n")
-		return b.String()
+	b.WriteString(sectionLabel(m.cat.adbDevicesHeading) + "\n")
+	if m.adbScanning {
+		b.WriteString("  " + m.spinner.View() + " " + subtitleStyle.Render(m.cat.adbScanning) + "\n\n")
+	} else if len(m.adbDevices) == 0 {
+		b.WriteString("  " + subtitleStyle.Render(m.wrapText(m.cat.adbNoDevices)) + "\n\n")
 	}
-	for i, d := range m.usbDevices {
-		state := m.cat.usbOffline
-		switch d.State {
-		case device.ADBConnected:
-			state = m.cat.usbAuthorized
-		case device.ADBUnauthorized:
-			state = m.cat.usbUnauthorized
-		}
-		line := fmt.Sprintf("%s  [%s]", cleanLine(d.Serial), state)
-		if i == m.usbIx {
-			b.WriteString(selectedStyle.Render("▸ "+line) + "\n")
+	b.WriteString(m.adbSelect.view(width, !m.buttonFocus && !m.addrEditing) + "\n\n")
+	if m.useTCPRow() {
+		b.WriteString("\n" + labelStyle.Render(m.cat.addressLabel) + "\n")
+		if m.addrEditing {
+			b.WriteString(selectedStyle.Render("▸ ") + m.addrInput.View() + "\n")
 		} else {
-			b.WriteString("  " + itemStyle.Render(line) + "\n")
+			b.WriteString("  " + m.addrInput.View() + "\n")
+		}
+		b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.adbTCPHint)))
+		b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.addressStockNote)))
+	} else if d, ok := m.selectedADBDevice(); ok {
+		if d.USB {
+			b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.adbSelectedNote)) + "\n")
+		} else {
+			b.WriteString("\n" + labelStyle.Render(m.cat.addressLabel) + "\n")
+			b.WriteString("  " + valueStyle.Render(cleanLine(d.Serial)) + "\n")
+			b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.adbTCPHint)) + "\n")
 		}
 	}
-	b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.usbSelectHint)))
+	if m.adbErr != "" {
+		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.adbErr)) + "\n")
+	}
 	return b.String()
 }
 
@@ -454,34 +481,42 @@ func (m *model) viewForm(width int) string {
 	}
 	line := func(k formRow, text string) string {
 		if sel == k {
-			return "▸ " + text
+			if m.buttonFocus {
+				return "  " + text
+			}
+			return selectedStyle.Render("▸ " + text)
 		}
 		return "  " + text
 	}
 
-	b.WriteString(line(rowPassGenerate, radio(m.passMode == passGenerate, m.cat.passGenerate, m.cat.passRecommended)) + "\n")
-	b.WriteString(line(rowPassCustom, radio(m.passMode == passCustom, m.cat.passCustom, "")) + "\n")
-	if m.authState.Configured {
-		b.WriteString(line(rowPassKeep, radio(m.passMode == passKeep, m.cat.passKeep, "")) + "\n")
+	if isPasswordRow(sel) {
+		m.passSelect.selectIndex(passwordRowIndex(sel))
 	}
+	passFocused := !m.buttonFocus && !m.passEditing && isPasswordRow(sel)
+	b.WriteString(m.passSelect.view(width, passFocused) + "\n")
 	if m.passEditing {
 		b.WriteString("\n  " + m.customPass.View() + "\n")
 		b.WriteString(subtitleStyle.Render("  "+m.wrapIndented(m.cat.passCustomHint, 2)) + "\n")
 	}
 	b.WriteString("\n")
 
-	opt := func(k formRow, label, state string) string {
-		return line(k, fmt.Sprintf("%-*s %s", m.cat.optLabelWidth, label, state))
+	opt := func(k formRow, label string, checked bool) string {
+		return line(k, checkbox(checked)+" "+label)
 	}
-	b.WriteString(opt(rowJingle, m.cat.optJingle, m.onOff(m.jingle)) + "\n")
+	b.WriteString(opt(rowJingle, m.cat.optJingle, m.keepJingle) + "\n")
 	if m.identityRequired {
-		b.WriteString(opt(rowIdentityAck, m.cat.optIdentity, checkbox(m.identityAck)) + "\n")
+		b.WriteString(opt(rowIdentityAck, m.cat.optIdentity, m.identityAck) + "\n")
 	}
 	if m.space != nil && !m.space.OK {
-		b.WriteString(opt(rowForce, m.cat.optForce, checkbox(m.forceInstall)) + "\n")
+		b.WriteString(opt(rowForce, m.cat.optForce, m.forceInstall) + "\n")
 	}
-	b.WriteString("\n")
-	b.WriteString(line(rowContinue, selectedStyle.Render(m.cat.formContinue)) + "\n")
+	if sel == rowContinue {
+		if m.buttonFocus {
+			b.WriteString("\n  " + itemStyle.Render(m.cat.formContinue) + "\n")
+		} else {
+			b.WriteString("\n" + selectedStyle.Render("▸ "+m.cat.formContinue) + "\n")
+		}
+	}
 	return b.String()
 }
 
@@ -504,14 +539,10 @@ func (m *model) viewReview(width int) string {
 	if m.inst != nil && m.inst.Plan.MigrateCapsdemo {
 		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.legacyMigrationNote)) + "\n")
 	}
-	if m.migration.Needed && m.passMode == passKeep {
-		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.legacyCredentialReviewNote)) + "\n")
-	}
 	b.WriteString("\n")
 	b.WriteString(m.spaceLines())
 	b.WriteString("\n")
-	b.WriteString(selectedStyle.Render("▸ "+m.cat.installAction) + subtitleStyle.Render("   "+m.cat.installActionHint) + "\n")
-	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)))
+	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.deployDetachedNote)) + "\n")
 	if m.usbTransport && m.firmware == device.FirmwareStock {
 		b.WriteString("\n" + warnStyle.Render(m.wrapText(m.cat.usbClockNote)) + "\n")
 	}
@@ -559,6 +590,22 @@ func (m *model) spaceLines() string {
 }
 
 func (m *model) viewWorking(avail, width int) string {
+	if m.showLog {
+		barWidth := min(max(20, width-10), 64)
+		m.bar.Width = barWidth
+		pct := m.stepPercent()
+		var b strings.Builder
+		b.WriteString(m.bar.ViewAs(pct) + " " + subtitleStyle.Render(fmt.Sprintf("%d%%", int(pct*100+0.5))) + "\n")
+		m.viewport.Width = max(20, width-4)
+		m.viewport.Height = max(1, avail-3)
+		if len(m.logs) == 0 {
+			b.WriteString(subtitleStyle.Render(m.cat.logEmpty))
+		} else {
+			b.WriteString(boxStyle.Render(m.viewport.View()))
+		}
+		return b.String()
+	}
+
 	var b strings.Builder
 	elapsed := ""
 	if !m.opStart.IsZero() {
@@ -567,15 +614,13 @@ func (m *model) viewWorking(avail, width int) string {
 	fmt.Fprintf(&b, "%s %s%s\n", m.spinner.View(), titleStyle.Render(cleanLine(m.status)), subtitleStyle.Render(elapsed))
 	if m.progress != "" {
 		b.WriteString("  " + subtitleStyle.Render(cleanLine(m.progress)) + "\n")
-	} else {
-		b.WriteString("  \n")
 	}
 	b.WriteString("\n")
-	if avail >= 8 {
-		m.viewport.Width = max(20, width-4)
-		m.viewport.Height = avail - 5
-		b.WriteString(boxStyle.Render(m.viewport.View()))
+	remaining := avail - 3
+	if remaining < 3 {
+		remaining = 3
 	}
+	b.WriteString(m.viewSteps(remaining, width))
 	return b.String()
 }
 
@@ -589,6 +634,9 @@ func shortDuration(d time.Duration) string {
 func (m *model) viewShowPassword() string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.passwordScreenHeading) + "\n\n")
+	if m.deployWarning != "" {
+		b.WriteString(warnStyle.Render(m.wrapText(m.deployWarning)) + "\n\n")
+	}
 	pw := m.chosenPassword()
 	if pw == "" {
 		b.WriteString(valueStyle.Render(m.cat.keepingPassword) + "\n\n")
@@ -626,12 +674,12 @@ func (m *model) viewKeptPassword() string {
 	}
 	b.WriteString("  " + m.keepPass.View() + "\n")
 	if m.keepEncoded {
-		b.WriteString("\n" + subtitleStyle.Render(wrapIndent(m.cat.keptPassEncodedLabel, m.contentWidth(), 0)))
+		b.WriteString("\n" + subtitleStyle.Render(m.wrapText(m.cat.keptPassEncodedLabel)))
 	}
 	return b.String()
 }
 
-func (m *model) viewWiFi() string {
+func (m *model) viewWiFi(width int) string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.wifiHeading) + "\n\n")
 	fmt.Fprintf(&b, "%s\n", m.row(m.cat.wifiStateLabel, valueStyle.Render(m.orUnknown(m.wifi.State))))
@@ -650,13 +698,9 @@ func (m *model) viewWiFi() string {
 	b.WriteString("\n")
 	if len(m.networks) == 0 {
 		b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.wifiNoScan)) + "\n\n")
+	} else {
+		b.WriteString(m.wifiSelect.view(width, !m.buttonFocus) + "\n\n")
 	}
-	for i, n := range m.networks {
-		label := fmt.Sprintf("%s  %s  %d dBm  %s", cleanLine(n.SSID),
-			m.securityLabel(n.Security), n.SignalDBM, m.signalLabel(n.SignalDBM))
-		b.WriteString(item(i == m.wifiIx, label) + "\n")
-	}
-	b.WriteString(item(m.wifiIx == len(m.networks), m.cat.wifiManual) + "\n")
 	return b.String()
 }
 
@@ -691,21 +735,10 @@ func (m *model) viewWiFiManual() string {
 	return b.String()
 }
 
-func (m *model) viewApps() string {
+func (m *model) viewApps(width int) string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(m.cat.appsHeading) + "\n\n")
-	for i, a := range install.Catalogue {
-		mark := "[ ]"
-		if m.appSelected[a.ID] {
-			mark = "[x]"
-		}
-		line := fmt.Sprintf("%s %-18s %s", mark, a.Name, subtitleStyle.Render(m.appDescription(a)))
-		if i == m.appIx {
-			b.WriteString(selectedStyle.Render("▸ "+line) + "\n")
-		} else {
-			b.WriteString("  " + line + "\n")
-		}
-	}
+	b.WriteString(m.appsSelect.view(width, !m.buttonFocus) + "\n")
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "%s", labelStyle.Render(fmt.Sprintf(m.cat.appsSelectedFormat, countSelected(m.appSelected))))
 	if m.inst != nil && m.inst.Provider != nil {
@@ -729,6 +762,9 @@ func (m *model) viewMarusia() string {
 
 func (m *model) viewSummary(width int) string {
 	var b strings.Builder
+	if m.deployWarning != "" {
+		b.WriteString(warnStyle.Render(m.wrapText(m.deployWarning)) + "\n\n")
+	}
 	if m.appError != "" {
 		b.WriteString(warnStyle.Render(m.cat.finishedWithErrors) + "\n\n")
 		b.WriteString(errStyle.Render(ansi.Wordwrap(cleanLine(m.appError), max(20, width-2), "")) + "\n\n")
@@ -808,16 +844,17 @@ func (m *model) viewError(width int) string {
 	b.WriteString(errStyle.Render(m.cat.errorHeading) + "\n\n")
 	b.WriteString(valueStyle.Render(ansi.Wordwrap(cleanLine(m.errText), max(20, width-2), "")) + "\n\n")
 
-	// The recovery choices come first: they are the reason this screen exists.
+	// The recovery choices come first: each one is an action button.
 	b.WriteString(titleStyle.Render(m.cat.whatNextHeading) + "\n")
-	acts := m.errorActions()
-	sel := min(m.errIx, len(acts)-1)
-	for i, a := range acts {
-		line := fmt.Sprintf("[%s] %s", a.key, a.label)
-		if i == sel {
-			b.WriteString(selectedStyle.Render("▸ "+line) + "\n")
+	actions := m.errorActions()
+	if m.errIx >= len(actions) {
+		m.errIx = max(0, len(actions)-1)
+	}
+	for i, a := range actions {
+		if i == m.errIx {
+			b.WriteString(selectedStyle.Render("▸ "+a.label) + "\n")
 		} else {
-			b.WriteString("  " + itemStyle.Render(line) + "\n")
+			b.WriteString("  " + itemStyle.Render(a.label) + "\n")
 		}
 	}
 	b.WriteString("\n" + titleStyle.Render(m.cat.detailsHeading) + "\n")
@@ -856,8 +893,8 @@ func (m *model) viewHostKey() string {
 	b.WriteString(m.row(m.cat.fingerprintLabel, selectedStyle.Render(cleanLine(m.hostKey.fingerprint))) + "\n\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.hostKeyTOFU)) + "\n")
 	b.WriteString(subtitleStyle.Render(m.wrapText(m.cat.hostKeyMismatch)) + "\n\n")
-	b.WriteString(selectedStyle.Render("▸ [y] "+m.cat.trustContinue) + "\n")
-	b.WriteString("  " + itemStyle.Render("[n] "+m.cat.refuse) + "\n")
+	b.WriteString(selectedStyle.Render("▸ "+m.cat.trustContinue) + "\n")
+	b.WriteString("  " + itemStyle.Render(m.cat.refuse) + "\n")
 	return b.String()
 }
 
@@ -888,13 +925,6 @@ func (m *model) viewAbort() string {
 	return b.String()
 }
 
-func (m *model) onOff(on bool) string {
-	if on {
-		return m.cat.onOn
-	}
-	return m.cat.onOff
-}
-
 func (m *model) orUnknown(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return m.cat.wifiUnknown
@@ -907,28 +937,6 @@ func (m *model) securityLabel(s string) string {
 		return m.cat.securityOpen
 	}
 	return strings.ToUpper(s)
-}
-
-func radio(active bool, label, suffix string) string {
-	marker := "○"
-	if active {
-		marker = "●"
-	}
-	line := marker + " " + label
-	if suffix != "" {
-		line += "  " + subtitleStyle.Render("("+suffix+")")
-	}
-	if active {
-		return selectedStyle.Render(line)
-	}
-	return itemStyle.Render(line)
-}
-
-func item(active bool, label string) string {
-	if active {
-		return selectedStyle.Render("▸ " + label)
-	}
-	return "  " + itemStyle.Render(label)
 }
 
 func checkbox(on bool) string {

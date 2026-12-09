@@ -471,8 +471,9 @@ func TestCreateBackupSentinel(t *testing.T) {
 	}
 }
 
-func TestDeployScriptAndMarker(t *testing.T) {
-	p := NewDeployPlan("/data/capsdemo", PlatformRockchipStock, "deploy-bundle.tar.gz", false).WithAttempt("abc123")
+func TestDeployScriptRearmStartupCue(t *testing.T) {
+	p := NewDeployPlan("/data/capsdemo", PlatformRockchipStock, "deploy-bundle.tar.gz").WithAttempt("abc123")
+	p.RearmStartupCue = true
 	script := DeployScript(p)
 	for _, want := range []string{
 		"umask 022",
@@ -489,7 +490,7 @@ func TestDeployScriptAndMarker(t *testing.T) {
 		"tail -c \"$MAXLOG\" \"$LOG\"",
 		"rm -f \"$SCRIPT\" \"$CLI\" \"$BUNDLE\" \"$RELEASE\"",
 		"trap 'terminate 143' TERM",
-		"/tmp/capsulad-installer/capsulad-cli-abc123 -data-dir /data/capsdemo deploy /tmp/capsulad-installer/bundle-abc123.tar.gz -platform rockchip-stock -staging /run -timeout 180s > \"$LOG\" 2>&1 &",
+		"/tmp/capsulad-installer/capsulad-cli-abc123 -data-dir /data/capsdemo deploy /tmp/capsulad-installer/bundle-abc123.tar.gz -platform rockchip-stock -staging /run -timeout 180s -rearm-startup-cue > \"$LOG\" 2>&1 &",
 		"printf 'exit=%s\\n' \"$1\" >> \"$LOG\"",
 		"/tmp/capsulad-installer/deploy-abc123.log",
 	} {
@@ -506,18 +507,9 @@ func TestDeployScriptAndMarker(t *testing.T) {
 		t.Fatalf("fallback launch = %v", launch[1])
 	}
 
-	off := StartupMarker(p)
-	want := "sh -c mkdir -p /data/capsdemo && touch /data/capsdemo/startup-sound.played"
-	if strings.Join(off.Args, " ") != want {
-		t.Fatalf("jingle-off marker = %v", off.Args)
-	}
-	if !strings.Contains(strings.Join(off.Args, " "), "mkdir -p /data/capsdemo") {
-		t.Fatalf("marker must create the data directory first: %v", off.Args)
-	}
-	p.Jingle = true
-	on := StartupMarker(p)
-	if strings.Join(on.Args, " ") != "rm -f /data/capsdemo/startup-sound.played" {
-		t.Fatalf("jingle-on marker = %v", on.Args)
+	plain := DeployScript(NewDeployPlan("/data/capsdemo", PlatformRockchipStock, "deploy-bundle.tar.gz").WithAttempt("abc123"))
+	if strings.Contains(plain, "-rearm-startup-cue") || strings.Contains(plain, "startup-sound.played") {
+		t.Fatalf("an older-bundle plan must not write the startup marker:\n%s", plain)
 	}
 
 	log := "step 1\nstep 2\nexit=0\n"
@@ -672,6 +664,8 @@ case "$*" in
     printf '%s\n' 'List of devices attached' 'usb-ready device product:occam model:Nexus_4 transport_id:1 usb:32-3.1' '192.168.1.50:5555 device product:occam model:Nexus_4 transport_id:2' 'usb-unauthorized unauthorized usb:32-3.2' 'usb-offline offline usb:32-3.3'
     ;;
   "-s usb-ready get-state") echo device ;;
+  "-s usb-ready shell devinfo") printf 'MODEL=_\nPLATFORM=Capsule-14\n' ;;
+  "-s 192.168.1.50:5555 shell devinfo") printf 'PLATFORM=Capsule-15\n' ;;
   "-s usb-unauthorized get-state") echo unauthorized; exit 1 ;;
   "-s usb-offline get-state") echo offline; exit 1 ;;
   "connect 192.168.1.50:5555") echo 'connected to 192.168.1.50:5555' ;;
@@ -686,6 +680,55 @@ esac
 	}
 	t.Setenv("ADB_LOG", logPath)
 	return path, logPath
+}
+
+func TestListADBDevicesAllIncludesNetworkPeers(t *testing.T) {
+	path, _ := fakeADB(t)
+	all, err := ListADBDevicesAll(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("all devices = %#v", all)
+	}
+	if all[0].Serial != "usb-ready" || !all[0].USB {
+		t.Fatalf("first row = %#v", all[0])
+	}
+	if all[1].Serial != "192.168.1.50:5555" || all[1].USB {
+		t.Fatalf("network row = %#v", all[1])
+	}
+}
+
+func TestParseDevinfoPlatformAndVKCapsulaCheck(t *testing.T) {
+	if got := ParseDevinfoPlatform("MODEL=x\nPLATFORM=Capsule-14\r\n"); got != "Capsule-14" {
+		t.Fatalf("platform = %q", got)
+	}
+	if got := ParseDevinfoPlatform("MODEL=x\n"); got != "" {
+		t.Fatalf("missing platform = %q", got)
+	}
+	if !IsVKCapsula("Capsule-14") || !IsVKCapsula("VK Capsula Mini") || IsVKCapsula("Pixel 7") {
+		t.Fatal("VK Capsula check is wrong")
+	}
+}
+
+func TestListADBDevicesVerifiedProbesConnectedDevices(t *testing.T) {
+	path, _ := fakeADB(t)
+	devices, err := ListADBDevicesVerified(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 4 {
+		t.Fatalf("devices = %#v", devices)
+	}
+	if devices[0].Platform != "Capsule-14" {
+		t.Fatalf("USB platform = %q", devices[0].Platform)
+	}
+	if devices[1].Platform != "Capsule-15" {
+		t.Fatalf("network platform = %q", devices[1].Platform)
+	}
+	if devices[2].Platform != "" || devices[3].Platform != "" {
+		t.Fatalf("unauthorised/offline devices were probed: %#v", devices[2:])
+	}
 }
 
 func TestUSBADBDiscoveryAndPinnedSerialTransport(t *testing.T) {
@@ -890,7 +933,7 @@ func TestDeployScriptSerializesCompetingAttempts(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nsleep 0.4\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	first := base.WithAttempt("aaaaaaaa")
 	second := base.WithAttempt("bbbbbbbb")
@@ -941,7 +984,7 @@ func TestDeployLockIsNeverAutoReclaimed(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("new")
 	p.CLIPath = cli
@@ -966,7 +1009,7 @@ func TestDeployArtifactsRemovedAndLogBoundedAfterRelease(t *testing.T) {
 	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("lifecycle")
 	p.CLIPath = cli
@@ -1002,7 +1045,7 @@ func TestDeployArtifactsRemovedAndLogBoundedAfterRelease(t *testing.T) {
 }
 
 func TestDeployAttemptPathsAreIsolated(t *testing.T) {
-	base := NewDeployPlan("/data/capsulad", PlatformRockchipStock, "deploy-bundle.tar.gz", false)
+	base := NewDeployPlan("/data/capsulad", PlatformRockchipStock, "deploy-bundle.tar.gz")
 	a := base.WithAttempt("one")
 	b := base.WithAttempt("two")
 	for _, pair := range [][2]string{
@@ -1023,7 +1066,7 @@ func TestDeployAttemptPathsAreIsolated(t *testing.T) {
 
 func TestDeployScriptRejectsDuplicateWrapperWithoutWritingResult(t *testing.T) {
 	dir := t.TempDir()
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("single-use")
 	writeDeployAttempt(t, p)
@@ -1098,7 +1141,7 @@ func TestSignalLeavesDeploymentUnconfirmedAndOwned(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("signalled")
 	p.CLIPath = cli
@@ -1159,7 +1202,7 @@ func TestCleanupInvalidatesTokenBeforeWorkerClaim(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("delayed-wrap")
 	p.CLIPath = cli
@@ -1216,7 +1259,7 @@ func TestTerminalResultSurvivesSignalUntilHostRelease(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("terminal-signal")
 	p.CLIPath = cli
@@ -1257,7 +1300,7 @@ func TestDirectChildSignalPublishesNoReleasableResult(t *testing.T) {
 	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle", false)
+	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
 	base.RemoteDir = dir
 	p := base.WithAttempt("child-signal")
 	p.CLIPath = cli

@@ -67,10 +67,30 @@ type ADBDevice struct {
 	State       ADBState
 	USB         bool
 	TransportID string
+	// Platform is the vendor devinfo PLATFORM value (for example Capsule-14).
+	// It is empty when the device is not connected or did not answer.
+	Platform string
 }
 
-// ListADBDevices reads attached transports without connecting to any device.
+// ListADBDevices reads attached USB transports without connecting to any
+// device. It is the pinned-USB discovery used by the deployment path.
 func ListADBDevices(ctx context.Context, path string) ([]ADBDevice, error) {
+	devices, err := ListADBDevicesAll(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	out := devices[:0]
+	for _, d := range devices {
+		if d.USB {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// ListADBDevicesAll reads every attached transport, including network ADB
+// peers, so the address screen can offer the devices the host already knows.
+func ListADBDevicesAll(ctx context.Context, path string) ([]ADBDevice, error) {
 	if strings.TrimSpace(path) == "" {
 		path = "adb"
 	}
@@ -79,12 +99,68 @@ func ListADBDevices(ctx context.Context, path string) ([]ADBDevice, error) {
 	if err != nil {
 		return nil, fmt.Errorf("adb devices: %w", err)
 	}
-	return ParseADBDevices(string(out)), nil
+	return ParseADBDevicesAll(string(out)), nil
 }
 
-// ParseADBDevices retains transport metadata and status but intentionally
-// ignores model/product text: those values can be misleading or duplicated.
+// ParseADBDevices retains only USB transports. The installer's deployment
+// code binds a USB serial and must not treat a network peer as one.
 func ParseADBDevices(out string) []ADBDevice {
+	devices := ParseADBDevicesAll(out)
+	result := devices[:0]
+	for _, d := range devices {
+		if d.USB {
+			result = append(result, d)
+		}
+	}
+	return result
+}
+
+// ParseADBDevicesAll retains transport metadata and status but intentionally
+// ignores model/product text: those values can be misleading or duplicated.
+// ParseDevinfoPlatform extracts the PLATFORM field from vendor devinfo output.
+func ParseDevinfoPlatform(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if value, ok := strings.CutPrefix(line, "PLATFORM="); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// IsVKCapsula reports whether a devinfo PLATFORM value identifies a VK Capsula
+// rather than an unrelated Android transport.
+func IsVKCapsula(platform string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(platform)), "capsul")
+}
+
+// ListADBDevicesVerified lists attached transports and probes each connected
+// device's vendor devinfo for its PLATFORM value. Other transports are still
+// returned with their state and an empty platform.
+func ListADBDevicesVerified(ctx context.Context, path string) ([]ADBDevice, error) {
+	if strings.TrimSpace(path) == "" {
+		path = "adb"
+	}
+	devices, err := ListADBDevicesAll(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	for i := range devices {
+		if devices[i].State != ADBConnected {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, err := exec.CommandContext(cctx, path, "-s", devices[i].Serial, "shell", "devinfo").CombinedOutput()
+		cancel()
+		if err != nil {
+			continue
+		}
+		devices[i].Platform = ParseDevinfoPlatform(string(out))
+	}
+	return devices, nil
+}
+
+func ParseADBDevicesAll(out string) []ADBDevice {
 	var devices []ADBDevice
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
@@ -110,9 +186,7 @@ func ParseADBDevices(out string) []ADBDevice {
 				row.TransportID = strings.TrimPrefix(field, "transport_id:")
 			}
 		}
-		if row.USB {
-			devices = append(devices, row)
-		}
+		devices = append(devices, row)
 	}
 	return devices
 }
@@ -194,7 +268,7 @@ func (a *ADB) RemoveForward(ctx context.Context, localPort int) error {
 // ConnectArgs is the adb command that attaches a network device.
 func ConnectArgs(addr string) []string { return []string{"connect", addr} }
 
-// GetStateArgs is the adb command that reports authorization state.
+// GetStateArgs is the adb command that reports the transport state.
 func GetStateArgs(addr string) []string { return []string{"-s", addr, "get-state"} }
 
 // ShellArgs builds the adb invocation for a remote argv. The remote argv is
@@ -308,34 +382,6 @@ func (a *ADB) Connect(ctx context.Context) error {
 	return a.checkState(ctx)
 }
 
-// WaitAuthorized polls until the device trusts this host or ctx expires. The
-// caller is expected to explain the on-device "Allow USB debugging?" prompt.
-func (a *ADB) WaitAuthorized(ctx context.Context) error {
-	interval := a.Interval
-	if interval <= 0 {
-		interval = 2 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		err := a.checkState(ctx)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrUnreachable) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			if a.USB {
-				return fmt.Errorf("%w: still unauthorized after waiting; accept the on-device USB debugging prompt and keep the cable connected", ctx.Err())
-			}
-			return fmt.Errorf("%w: still unauthorized after waiting; accept the on-device debugging prompt and check that the device remains reachable", ctx.Err())
-		case <-ticker.C:
-		}
-	}
-}
-
 func (a *ADB) checkState(ctx context.Context) error {
 	out, err := a.exec(ctx, GetStateArgs(a.Address))
 	if err != nil {
@@ -354,8 +400,8 @@ func (a *ADB) checkState(ctx context.Context) error {
 }
 
 // classifyADBStateFailure reads the non-zero `adb get-state` case. An
-// unauthorized device exits non-zero with "unauthorized" on stdout, so the
-// status text, not the exit alone, decides whether to wait for the prompt.
+// unauthorised device exits non-zero with "unauthorized" on stdout, so the
+// status text, not the exit alone, classifies the failure.
 func classifyADBStateFailure(out string, err error) error {
 	low := strings.ToLower(out)
 	switch {

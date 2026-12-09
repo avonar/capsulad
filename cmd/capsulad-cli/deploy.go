@@ -256,9 +256,22 @@ type deployment struct {
 	runtimeBackup  *runtimeBackup
 	runtimeChanged bool
 	keepStaging    bool
+	// rearmStartupCue makes activation transactional for the daemon's one-shot
+	// startup cue: clear the marker only after the activation gate, and put the
+	// previous marker back when the deployment rolls back.
+	rearmStartupCue bool
+	startupMarker   *startupCueMarker
+	startupRearmed  bool
 	// hook is the replaced boot hook, kept as <init-script>.prev only until
 	// the health gate accepts the deployment.
 	hook *activation
+}
+
+// startupCueMarker is the previous state of <data-dir>/startup-sound.played.
+type startupCueMarker struct {
+	existed bool
+	data    []byte
+	mode    fs.FileMode
 }
 
 // runDeploy applies a deployment bundle: validate, stop the daemon, install
@@ -287,6 +300,7 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	timeout := fs.Duration("timeout", 45*time.Second, "time to wait for a healthy daemon after restart")
 	migrate := fs.Bool("migrate-capsdemo", false, "migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh")
 	discardArchive := fs.Bool("discard-staged-archive", false, "remove a disposable input archive after extraction to free staging memory")
+	rearmStartupCue := fs.Bool("rearm-startup-cue", false, "clear the one-shot startup cue marker after activation; restore it if deployment rolls back")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -366,16 +380,17 @@ Flags:
 		}
 	}
 	d := &deployment{
-		bundlePath:     positional[0],
-		platform:       *platformName,
-		dataDir:        resolvedDataDir,
-		socket:         resolveSocket(resolvedDataDir, socket),
-		preAccept:      preAccept,
-		initScript:     *initScript,
-		restart:        *restartMode,
-		dryRun:         *dryRun,
-		timeout:        *timeout,
-		discardArchive: *discardArchive,
+		bundlePath:      positional[0],
+		platform:        *platformName,
+		dataDir:         resolvedDataDir,
+		socket:          resolveSocket(resolvedDataDir, socket),
+		preAccept:       preAccept,
+		initScript:      *initScript,
+		restart:         *restartMode,
+		dryRun:          *dryRun,
+		timeout:         *timeout,
+		discardArchive:  *discardArchive,
+		rearmStartupCue: *rearmStartupCue,
 	}
 	d.legacy = legacy
 	// Staging lives outside the data directory. An archive has to be unpacked
@@ -1018,6 +1033,9 @@ func (d *deployment) printPlan(w io.Writer) {
 	if d.libSrc != "" {
 		fmt.Fprintf(w, "lib: %d files -> %s\n", d.libFiles, filepath.Join(d.dataDir, "lib"))
 	}
+	if d.rearmStartupCue {
+		fmt.Fprintln(w, "startup cue: rearm once after activation (restored on rollback)")
+	}
 	if d.daemonStaged != "" {
 		fmt.Fprintf(w, "daemon: %s -> %s\n", d.daemonSrc, d.daemonPath())
 		if d.dryRun {
@@ -1149,8 +1167,13 @@ func (d *deployment) apply() error {
 		if d.stopped {
 			return d.rollback(activated, cause)
 		}
-		if problems := restoreActivations(activated); len(problems) > 0 {
-			return fmt.Errorf("%w; restoring the replaced files failed: %s", cause, strings.Join(problems, "; "))
+		var problems []string
+		if err := d.restoreStartupCue(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		problems = append(problems, restoreActivations(activated)...)
+		if len(problems) > 0 {
+			return fmt.Errorf("%w; restoring the previous state failed: %s", cause, strings.Join(problems, "; "))
 		}
 		return cause
 	}
@@ -1268,6 +1291,12 @@ func (d *deployment) apply() error {
 	if d.daemonStaged != "" {
 		fmt.Printf("installed daemon %s\n", d.daemonPath())
 	}
+	// Activation succeeded, including its free-space checks, so the new daemon
+	// is now the one that will boot. Clear the one-shot cue only here; a
+	// rollback below restores the previous marker.
+	if err := d.rearmStartupCueMarker(); err != nil {
+		return fail(err)
+	}
 	if d.needRestart {
 		action := "restart"
 		if d.freshService {
@@ -1343,6 +1372,67 @@ func (d *deployment) apply() error {
 	// The deployment is accepted: the transient replacements are no longer
 	// needed for recovery.
 	d.accept(activated)
+	return nil
+}
+
+// rearmStartupCue clears <data-dir>/startup-sound.played only after activation
+// succeeded, saving the previous marker so a rollback can restore it. A
+// pre-activation rejection (including the authoritative free-space check)
+// leaves the marker untouched. Legacy /data/capsdemo has already been moved
+// into data-dir by this point, so the marker read here is the one the old
+// daemon owned.
+func (d *deployment) rearmStartupCueMarker() error {
+	if !d.rearmStartupCue || d.startupRearmed {
+		return nil
+	}
+	marker := filepath.Join(d.dataDir, "startup-sound.played")
+	info, err := os.Lstat(marker)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("startup cue marker %s is not a regular file", marker)
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil {
+			return fmt.Errorf("read the previous startup cue marker: %w", err)
+		}
+		d.startupMarker = &startupCueMarker{existed: true, data: data, mode: info.Mode().Perm()}
+	case errors.Is(err, fs.ErrNotExist):
+		d.startupMarker = &startupCueMarker{}
+	default:
+		return fmt.Errorf("inspect the startup cue marker: %w", err)
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		d.startupMarker = nil
+		return fmt.Errorf("clear the one-shot startup cue marker: %w", err)
+	}
+	d.startupRearmed = true
+	return nil
+}
+
+// restoreStartupCue puts the pre-deployment marker back after a rollback. It
+// is idempotent and a no-op before the marker was cleared.
+func (d *deployment) restoreStartupCue() error {
+	if !d.startupRearmed || d.startupMarker == nil {
+		return nil
+	}
+	marker := filepath.Join(d.dataDir, "startup-sound.played")
+	if d.startupMarker.existed {
+		// Remove any marker the new daemon wrote first: WriteFile keeps the
+		// existing file's mode, and a symlink must not be followed.
+		if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("replace the superseded startup cue marker: %w", err)
+		}
+		if err := os.WriteFile(marker, d.startupMarker.data, d.startupMarker.mode); err != nil {
+			return fmt.Errorf("restore the previous startup cue marker: %w", err)
+		}
+		if err := os.Chmod(marker, d.startupMarker.mode); err != nil {
+			return fmt.Errorf("restore the previous startup cue marker mode: %w", err)
+		}
+	} else if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove the superseded startup cue marker: %w", err)
+	}
+	d.startupRearmed = false
 	return nil
 }
 
@@ -1882,6 +1972,11 @@ func (d *deployment) rollback(activated []activation, cause error) error {
 			d.keepStaging = true
 			problems = append(problems, fmt.Sprintf("restore native runtime (backup at %s): %v", d.runtimeBackup.path, err))
 		}
+	}
+	// Restore the startup cue marker before a legacy rollback moves the data
+	// directory back; the restored file then travels with the tree.
+	if err := d.restoreStartupCue(); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%w; rollback incomplete: %s", cause, strings.Join(problems, "; "))

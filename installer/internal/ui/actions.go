@@ -41,6 +41,13 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			}
 		}
 	}
+	if handled, cmd := m.buttonsKey(s); handled {
+		return true, cmd
+	}
+	if (s == "up" || s == "down") && m.focusedInput() != nil && m.moveTextFocus(s == "up") {
+		return true, nil
+	}
+
 	switch m.screen {
 	case screenHostKey:
 		switch s {
@@ -63,7 +70,7 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			m.abortIx = 1 - m.abortIx
 		case "y", "Y":
 			return true, m.stopAndQuit()
-		case "enter":
+		case "enter", " ":
 			if m.abortIx == 1 {
 				return true, m.stopAndQuit()
 			}
@@ -76,27 +83,45 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 	case screenDevice:
 		switch s {
 		case "up", "k":
-			if m.firstIx > 0 {
-				m.firstIx--
+			if m.devFocus == 0 {
+				m.langSelect.nav(k)
+			} else {
+				before := m.productSelect.index()
+				m.productSelect.nav(k)
+				if m.productSelect.index() == before {
+					m.devFocus = 0
+					m.langSelect.selectIndex(len(m.langSelect.items) - 1)
+				}
 			}
-			m.status = ""
 		case "down", "j":
-			if m.firstIx < 3 {
-				m.firstIx++
+			if m.devFocus == 0 {
+				before := m.langSelect.index()
+				m.langSelect.nav(k)
+				if m.langSelect.index() == before {
+					m.devFocus = 1
+					m.productSelect.selectIndex(0)
+				}
+			} else {
+				before := m.productSelect.index()
+				m.productSelect.nav(k)
+				if m.productSelect.index() == before {
+					m.focusNextButton()
+				}
 			}
-			m.status = ""
+		case "left", "h":
+			if m.devFocus == 1 {
+				m.devFocus = 0
+				m.langSelect.selectIndex(len(m.langSelect.items) - 1)
+			}
+		case "right", "l":
+			if m.devFocus == 0 {
+				m.devFocus = 1
+				m.productSelect.selectIndex(0)
+			} else {
+				m.focusNextButton()
+			}
 		case "enter", " ":
-			switch m.firstIx {
-			case 0:
-				m.setLanguage(langEN)
-			case 1:
-				m.setLanguage(langRU)
-			case 2, 3:
-				m.fatCapsula = m.firstIx == 2
-				m.firmwareIx = 0
-				m.screen = screenFirmware
-				m.status = ""
-			}
+			m.applyDeviceSelection()
 		case "esc", "q":
 			return true, tea.Quit
 		}
@@ -104,57 +129,85 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 
 	case screenFirmware:
 		switch s {
-		case "up", "k":
-			m.firmwareIx = 0
-		case "down", "j":
-			if !m.fatCapsula {
-				m.firmwareIx = 1
+		case "up", "k", "down", "j":
+			before := m.firmwareSelect.index()
+			m.firmwareSelect.nav(k)
+			if (s == "down" || s == "j") && m.firmwareSelect.index() == before {
+				m.focusButtons()
 			}
-		case "enter":
-			m.firmware = device.FirmwareStock
-			if !m.fatCapsula && m.firmwareIx == 1 {
+		case "enter", " ":
+			m.firmwareIx = m.firmwareSelect.index()
+			if m.firmwareIx == 1 {
 				m.firmware = device.FirmwareAlpine
+			} else {
+				m.firmware = device.FirmwareStock
 			}
-			m.screen = screenAddress
-			m.fieldIx = 0
-			m.status = ""
 		case "esc":
 			m.screen = screenDevice
+			m.devFocus = 1
 		}
 		return true, nil
 
 	case screenAddress:
 		if m.firmware == device.FirmwareStock {
-			switch s {
-			case "tab":
-				if m.usbTransport {
-					if m.addrInput.Value() == m.usbSerial {
-						m.addrInput.SetValue("")
+			if m.addrEditing {
+				switch s {
+				case "tab":
+					m.addrEditing = false
+					m.addrInput.Blur()
+					if len(m.adbDevices) > 0 {
+						m.adbSelect.selectIndex(0)
 					}
-					m.usbSerial = ""
-					m.usbTransportID = ""
+					return true, nil
+				case "enter":
+					if strings.TrimSpace(m.addrInput.Value()) == "" {
+						m.status = m.cat.statusAddressEmpty
+						return true, nil
+					}
+					m.status = ""
+					m.addrEditing = false
+					m.addrInput.Blur()
 					m.usbTransport = false
-				} else {
-					m.usbTransport = true
-				}
-				m.status = ""
-				return true, nil
-			case "enter":
-				m.status = ""
-				if m.usbTransport {
-					m.usbDevices = nil
-					return true, m.startOp(opDiscoverUSB)
-				}
-				if strings.TrimSpace(m.addrInput.Value()) == "" {
-					m.status = m.cat.statusAddressEmpty
+					return true, m.startOp(opPrepare)
+				case "esc":
+					m.addrEditing = false
+					m.addrInput.Blur()
+					m.status = ""
 					return true, nil
 				}
-				return true, m.startOp(opPrepare)
+				return false, nil
+			}
+			switch s {
+			case "up", "k", "down", "j":
+				before := m.adbSelect.index()
+				m.adbSelect.nav(k)
+				if (s == "down" || s == "j") && m.adbSelect.index() == before {
+					m.focusButtons()
+				}
+			case "enter", " ":
+				m.selectADBRow(m.adbSelect.index())
+				if m.useTCPRow() {
+					m.addrEditing = true
+					m.addrInput.Focus()
+				}
+			case "r":
+				return true, m.startADBDiscovery()
 			case "esc":
-				m.screen = screenFirmware
+				m.addrEditing = false
+				m.addrInput.Blur()
+				if m.fatCapsula {
+					// Fat Capsula has no separate firmware choice: stock is
+					// the only supported image, so Back returns to the
+					// product/language picker rather than an unsupported
+					// Firmware screen.
+					m.screen = screenDevice
+					m.devFocus = 1
+				} else {
+					m.screen = screenFirmware
+				}
 				return true, nil
 			}
-			return false, nil
+			return true, nil
 		}
 		if s == "enter" {
 			if strings.TrimSpace(m.addrInput.Value()) == "" {
@@ -182,40 +235,13 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		}
 		return false, nil
 
-	case screenUSB:
-		switch s {
-		case "up", "k":
-			if m.usbIx > 0 {
-				m.usbIx--
-			}
-		case "down", "j":
-			if m.usbIx < len(m.usbDevices)-1 {
-				m.usbIx++
-			}
-		case "enter":
-			if m.usbIx >= 0 && m.usbIx < len(m.usbDevices) {
-				m.usbSerial = m.usbDevices[m.usbIx].Serial
-				m.usbTransportID = m.usbDevices[m.usbIx].TransportID
-				return true, m.startOp(opPrepare)
-			}
-		case "esc":
-			m.screen = screenAddress
-		}
-		return true, nil
-
 	case screenConfirm:
 		if m.passEditing {
 			switch s {
 			case "enter", "tab":
-				pw := m.customPass.Value()
-				if err := install.ValidatePassword(pw); err != nil {
-					m.status = m.passwordError(pw, err)
+				if !m.captureCustomPassword() {
 					return true, nil
 				}
-				m.passwordReady = true
-				m.passEditing = false
-				m.customPass.Blur()
-				m.status = m.cat.passwordCaptured
 				return true, nil
 			case "esc":
 				m.passEditing = false
@@ -246,6 +272,8 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		case "down":
 			if m.formIx < len(rows)-1 {
 				m.formIx++
+			} else {
+				m.focusButtons()
 			}
 		case "home":
 			m.formIx = 0
@@ -269,7 +297,7 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 				m.passMode = passKeep
 				m.passwordReady = true
 			case rowJingle:
-				m.jingle = !m.jingle
+				m.keepJingle = !m.keepJingle
 			case rowIdentityAck:
 				m.identityAck = !m.identityAck
 			case rowForce:
@@ -287,6 +315,9 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 
 	case screenReview:
 		switch s {
+		case "up", "down", "left", "right":
+			m.focusButtons()
+			return true, nil
 		case "enter", "i":
 			m.status = ""
 			return true, m.beginDeploy()
@@ -300,20 +331,17 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		switch s {
 		case "ctrl+e":
 			// Explicit alternate mode: the next value is canonical padded
-			// standard Base64, so bytes such as CR, LF, NUL and invalid UTF-8
-			// can be entered without being interpreted in ordinary mode.
+			// standard Base64, so CR, LF, NUL, tabs and invalid UTF-8 can be
+			// supplied without ordinary input ever being decoded.
 			m.keepEncoded = !m.keepEncoded
 			if m.keepEncoded {
 				m.keepPass.CharLimit = maxKeptPasswordInputChars
-			} else {
-				m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
-			}
-			m.keepPass.SetValue("")
-			if m.keepEncoded {
 				m.status = m.cat.keptPassEncodedLabel
 			} else {
+				m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
 				m.status = ""
 			}
+			m.keepPass.SetValue("")
 			return true, nil
 		case "enter":
 			raw := m.keepPass.Value()
@@ -330,7 +358,7 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 				}
 				pw = decoded
 			} else if strings.ContainsAny(raw, "\r\n") {
-				m.status = m.cat.errPasswordNewline
+				m.status = m.cat.statusKeptPassLineBreak
 				return true, nil
 			}
 			if pw == "" {
@@ -353,7 +381,15 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		return false, nil
 
 	case screenWorking:
-		if s == "pgup" || s == "pgdown" || s == "up" || s == "down" {
+		if s == "l" {
+			m.showLog = !m.showLog
+			return true, nil
+		}
+		if !m.showLog && (s == "up" || s == "down" || s == "left" || s == "right") {
+			m.focusButtons()
+			return true, nil
+		}
+		if m.showLog && (s == "pgup" || s == "pgdown" || s == "up" || s == "down") {
 			var cmd tea.Cmd
 			m.viewport, cmd = m.viewport.Update(k)
 			return true, cmd
@@ -367,6 +403,9 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 
 	case screenShowPassword:
 		switch s {
+		case "up", "down", "left", "right":
+			m.focusButtons()
+			return true, nil
 		case "c":
 			if m.chosenPassword() != "" {
 				m.copied = true
@@ -415,33 +454,17 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		return false, nil
 
 	case screenWiFi:
-		total := len(m.networks) + 1
+		total := len(m.networks)
 		switch s {
-		case "up", "k":
-			if m.wifiIx > 0 {
-				m.wifiIx--
+		case "up", "k", "down", "j":
+			before := m.wifiSelect.index()
+			m.wifiSelect.nav(k)
+			if (s == "down" || s == "j") && m.wifiSelect.index() == before {
+				m.focusButtons()
 			}
-		case "down", "j":
-			if m.wifiIx < total-1 {
-				m.wifiIx++
-			}
-		case "enter":
-			if m.wifiIx == len(m.networks) {
-				m.wifiManual = true
-				m.screen = screenWiFiManual
-				return true, nil
-			}
-			if m.wifiIx < len(m.networks) {
-				n := m.networks[m.wifiIx]
-				m.wifiManual = false
-				m.wifiSecurity = install.SecurityMode(n.Security)
-				if install.SecurityNeedsPassword(n.Security) {
-					m.wifiPassInput.SetValue("")
-					m.screen = screenWiFiPass
-					return true, nil
-				}
-				m.screen = screenWorking
-				return true, m.startWiFiConnect(n.SSID, m.wifiSecurity, "")
+		case "enter", " ":
+			if total > 0 {
+				m.wifiIx = m.wifiSelect.index()
 			}
 		case "m":
 			m.wifiManual = true
@@ -452,8 +475,10 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 		case "s":
 			m.wifiSkip = true
 			m.screen = screenApps
-			m.logFunc()(m.cat.logWiFiSkipped)
+			m.appendLog(m.cat.logWiFiSkipped)
 		case "b":
+			m.screen = screenShowPassword
+		case "esc":
 			m.screen = screenShowPassword
 		}
 		return true, nil
@@ -506,15 +531,14 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 
 	case screenApps:
 		switch s {
-		case "up", "k":
-			if m.appIx > 0 {
-				m.appIx--
+		case "up", "k", "down", "j":
+			before := m.appsSelect.index()
+			m.appsSelect.nav(k)
+			m.appIx = m.appsSelect.index()
+			if (s == "down" || s == "j") && m.appIx == before {
+				m.focusButtons()
 			}
-		case "down", "j":
-			if m.appIx < len(install.Catalogue)-1 {
-				m.appIx++
-			}
-		case " ":
+		case "enter", " ":
 			id := install.Catalogue[m.appIx].ID
 			m.appSelected[id] = !m.appSelected[id]
 		case "a":
@@ -523,14 +547,13 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			}
 		case "n":
 			m.appSelected = map[string]bool{}
-		case "enter":
-			m.screen = screenWorking
-			return true, m.startOp(opApps)
 		case "s":
 			m.appSelected = map[string]bool{}
 			m.screen = screenWorking
 			return true, m.startOp(opApps)
 		case "b":
+			m.screen = screenWiFi
+		case "esc":
 			m.screen = screenWiFi
 		}
 		return true, nil
@@ -547,6 +570,9 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 
 	case screenSummary:
 		switch s {
+		case "up", "down", "left", "right":
+			m.focusButtons()
+			return true, nil
 		case "enter", "q", "esc":
 			return true, tea.Quit
 		}
@@ -563,8 +589,8 @@ func (m *model) key(k tea.KeyMsg) (bool, tea.Cmd) {
 			if m.errIx < len(acts)-1 {
 				m.errIx++
 			}
-		case "enter":
-			if m.errIx < len(acts) {
+		case "enter", " ":
+			if m.errIx >= 0 && m.errIx < len(acts) {
 				return m.runErrAction(acts[m.errIx].key)
 			}
 		case "r", "b", "a", "s", "q":
@@ -645,6 +671,35 @@ func (m *model) runErrAction(key string) (bool, tea.Cmd) {
 		return true, tea.Quit
 	}
 	return true, nil
+}
+
+func isPasswordRow(row formRow) bool {
+	return row == rowPassGenerate || row == rowPassCustom || row == rowPassKeep
+}
+
+func passwordRowIndex(row formRow) int {
+	switch row {
+	case rowPassGenerate:
+		return 0
+	case rowPassCustom:
+		return 1
+	case rowPassKeep:
+		return 2
+	}
+	return 0
+}
+
+func (m *model) captureCustomPassword() bool {
+	pw := m.customPass.Value()
+	if err := install.ValidatePassword(pw); err != nil {
+		m.status = m.passwordError(pw, err)
+		return false
+	}
+	m.passwordReady = true
+	m.passEditing = false
+	m.customPass.Blur()
+	m.status = m.cat.passwordCaptured
+	return true
 }
 
 // formRows lists the focusable rows of the options form in display order.
@@ -774,7 +829,8 @@ func osc52(s string) string {
 // the largest released credential: ceil(1024/3)*4 == 1368 characters.
 const maxKeptPasswordInputChars = 1368
 
-// resetKeptPasswordInput returns the prompt to its ordinary one-line mode.
+// resetKeptPasswordInput clears the single-line retained-password prompt and
+// returns it to ordinary (non-decoded) mode.
 func (m *model) resetKeptPasswordInput() {
 	m.keepEncoded = false
 	m.keepPass.CharLimit = install.MaxRetainedPasswordBytes
@@ -784,8 +840,7 @@ func (m *model) resetKeptPasswordInput() {
 
 // decodeEncodedRetainedPassword parses the explicit Base64 mode. It requires
 // canonical padded standard Base64 and returns the exact bytes, including
-// invalid UTF-8 that v1.0.0 accepted. It is never applied to ordinary prompt
-// input.
+// invalid UTF-8 that v1.0.0 accepted. Ordinary prompt input never reaches it.
 func decodeEncodedRetainedPassword(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("empty encoded password")
@@ -824,50 +879,94 @@ func (m *model) beginDeploy() tea.Cmd {
 }
 
 func (m *model) startOp(kind opKind) tea.Cmd {
+	// Device discovery is advisory even when it is retried from an error
+	// screen: it must not claim busy or a working screen that another
+	// operation may own.
+	if kind == opDiscoverADB {
+		m.op = opNone
+		m.screen = screenAddress
+		m.status = ""
+		return m.startADBDiscovery()
+	}
 	m.busy = true
+	m.showLog = false
 	m.op = kind
 	m.opStart = time.Now()
 	m.screen = screenWorking
 	m.status = m.opLabel(kind)
 	m.progress = ""
+	var cmd tea.Cmd
 	switch kind {
 	case opPrepare:
-		return m.prepareCmd()
-	case opDiscoverUSB:
-		return m.discoverUSBCmd()
+		m.resetInstallSteps()
+		cmd = m.prepareCmd()
 	case opDeploy:
-		return m.deployCmd()
-	case opWiFiStatus:
-		return m.wifiStatusCmd()
-	case opWiFiConnect:
-		return m.wifiConnectCmd(m.selectedSSID(), m.wifiSecurity, m.wifiPassInput.Value())
+		m.resetDeploySteps()
+		cmd = m.deployCmd()
+	case opWiFiStatus, opWiFiConnect:
+		if len(m.steps) != 4 {
+			m.resetSetupSteps()
+		}
+		if kind == opWiFiConnect {
+			m.markSetup(0, stepActive, m.cat.opWiFiConnect)
+			cmd = m.wifiConnectCmd(m.selectedSSID(), m.wifiSecurity, m.wifiPassInput.Value())
+		} else {
+			m.markSetup(0, stepActive, m.cat.opWiFiStatus)
+			cmd = m.wifiStatusCmd()
+		}
 	case opApps:
-		return m.appsCmd()
-	case opMarusiaProbe:
-		return m.marusiaCmd("")
-	case opMarusiaToken:
-		return m.marusiaCmd(m.marusiaToken.Value())
+		if len(m.steps) != 4 {
+			m.resetSetupSteps()
+		}
+		if m.wifiSkip {
+			m.markSetup(0, stepSkipped, "")
+		} else {
+			m.markSetup(0, stepDone, "")
+		}
+		m.markSetup(1, stepActive, m.cat.opApps)
+		cmd = m.appsCmd()
+	case opMarusiaProbe, opMarusiaToken:
+		if len(m.steps) != 4 {
+			m.resetSetupSteps()
+		}
+		m.markSetup(0, stepDone, "")
+		m.markSetup(1, stepDone, "")
+		m.markSetup(2, stepActive, m.cat.opMarusia)
+		if kind == opMarusiaProbe {
+			cmd = m.marusiaCmd("")
+		} else {
+			cmd = m.marusiaCmd(m.marusiaToken.Value())
+		}
 	case opChangePassword:
-		return m.changePasswordCmd()
+		m.steps = nil
+		cmd = m.changePasswordCmd()
 	}
-	return nil
+	if cmd == nil {
+		return m.spinner.Tick
+	}
+	return tea.Batch(m.spinner.Tick, cmd)
 }
 
 func (m *model) startWiFiConnect(ssid, security, pass string) tea.Cmd {
+	m.showLog = false
+	if len(m.steps) != 4 {
+		m.resetSetupSteps()
+	}
+	m.markSetup(0, stepActive, m.cat.opWiFiConnect)
 	m.busy = true
 	m.op = opWiFiConnect
 	m.opStart = time.Now()
 	m.screen = screenWorking
 	m.status = m.cat.connectingWiFi
-	return m.wifiConnectCmd(ssid, security, pass)
+	return tea.Batch(m.spinner.Tick, m.wifiConnectCmd(ssid, security, pass))
 }
 
 func (m *model) opLabel(kind opKind) string {
 	switch kind {
 	case opPrepare:
 		return m.cat.opPrepare
-	case opDiscoverUSB:
-		return m.cat.opDiscoverUSB
+	case opDiscoverADB:
+		return m.cat.opDiscoverADB
 	case opDeploy:
 		return m.cat.opDeploy
 	case opWiFiStatus:
@@ -907,15 +1006,6 @@ func requireFatCapsulaBundle(selected bool, manifest *release.Manifest) error {
 	return nil
 }
 
-func (m *model) discoverUSBCmd() tea.Cmd {
-	ctx := m.ctx
-	path := m.opts.ADBPath
-	return func() tea.Msg {
-		devices, err := device.ListADBDevices(ctx, path)
-		return opDoneMsg{kind: opDiscoverUSB, usbDevices: devices, err: err}
-	}
-}
-
 func (m *model) prepareCmd() tea.Cmd {
 	opts := m.opts
 	firmware := m.firmware
@@ -932,9 +1022,12 @@ func (m *model) prepareCmd() tea.Cmd {
 	ctx := m.ctx
 	logf := m.logFunc()
 	progress := m.progressFunc()
+	stepf := m.stepFunc()
+	cat := m.cat
 	prompt := m.hostKeyPrompt
 	return func() tea.Msg {
 		res := opDoneMsg{kind: opPrepare}
+		stepf(stepRelease, stepActive, cat.detailRelease)
 		if addr == "" {
 			res.err = errors.New("device address is required")
 			return res
@@ -998,6 +1091,9 @@ func (m *model) prepareCmd() tea.Cmd {
 			}
 		}
 
+		stepf(stepRelease, stepDone, "")
+		stepf(stepConnect, stepActive, cat.detailConnect)
+
 		var dev device.Device
 		switch firmware {
 		case device.FirmwareAlpine:
@@ -1033,20 +1129,12 @@ func (m *model) prepareCmd() tea.Cmd {
 		}
 
 		err := dev.Connect(ctx)
-		if errors.Is(err, device.ErrUnauthorized) {
-			logf(m.cat.logAcceptDebugging)
-			if waiter, ok := dev.(interface {
-				WaitAuthorized(context.Context) error
-			}); ok {
-				authCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-				err = waiter.WaitAuthorized(authCtx)
-				cancel()
-			}
-		}
 		if err != nil {
 			res.err = err
 			return res
 		}
+		stepf(stepConnect, stepDone, "")
+		stepf(stepCheck, stepActive, cat.detailCheck)
 		det, err := device.Detect(ctx, dev)
 		if err != nil {
 			res.err = err
@@ -1100,31 +1188,39 @@ func (m *model) prepareCmd() tea.Cmd {
 		host := inst.Hostname(ctx)
 		res.inst, res.det, res.auth, res.host = inst, det, auth, host
 		res.migration = migration
+		stepf(stepCheck, stepDone, "")
 
 		if det.Platform.Stock() {
+			stepf(stepBackup, stepActive, cat.detailBackup)
 			b, err := inst.Backup(ctx, addr)
 			if err != nil {
 				res.err = err
 				return res
 			}
 			res.backup = &b
+			stepf(stepBackup, stepDone, "")
+			stepf(stepSpace, stepActive, cat.detailSpace)
 			check, err := inst.PreflightStock(ctx)
 			if err != nil {
 				res.err = err
 				return res
 			}
 			res.space = &check
+			stepf(stepSpace, stepDone, "")
 			if !check.OK {
 				apps, _ := inst.InstalledApps(ctx)
 				res.appsOff = apps
 			}
 		} else {
+			stepf(stepBackup, stepSkipped, "")
+			stepf(stepSpace, stepActive, cat.detailSpace)
 			check, err := inst.PreflightAlpine(ctx, nil)
 			if err != nil {
 				res.err = err
 				return res
 			}
 			res.space = &check
+			stepf(stepSpace, stepDone, "")
 		}
 		return res
 	}
@@ -1141,10 +1237,13 @@ func (m *model) deployCmd() tea.Cmd {
 	mode := m.passMode
 	configured := m.authState.Configured
 	hostname := m.hostname
-	jingle := m.jingle
+	keepJingle := m.keepJingle
 	addr := strings.TrimSpace(m.addrInput.Value())
 	ctx := m.ctx
 	logf := m.logFunc()
+	stepf := m.stepFunc()
+	prog := m.prog
+	cat := m.cat
 	expectedIdentity := m.identity
 	migration := m.migration
 	retained := m.retainedPass
@@ -1235,9 +1334,15 @@ func (m *model) deployCmd() tea.Cmd {
 			}
 		}
 
+		inst.Progress = func(phase install.DeployPhase, detail string) {
+			if prog != nil {
+				prog.Send(deployPhaseMsg{phase: phase, detail: detail})
+			}
+		}
+		stepf(stepPrepare, stepActive, cat.detailPrepare)
 		// Credentials are created before the detached launch: a fresh daemon
 		// only opens its HTTPS listener when they exist at startup.
-		dep, err := inst.DeployWithPreflight(ctx, jingle, before, preflight)
+		dep, err := inst.DeployWithPreflight(ctx, before, preflight)
 		res.deploy = &dep
 		if dep.Launched && !dep.Unconfirmed {
 			// The worker published a terminal result, so it has stopped its
@@ -1278,6 +1383,9 @@ func (m *model) deployCmd() tea.Cmd {
 			return res
 		}
 		res.fingerprint = fp
+		stepf(stepWait, stepDone, "")
+		stepf(stepVerify, stepDone, "")
+		stepf(stepFinish, stepActive, cat.detailFinish)
 
 		if deferReplacement {
 			if err := inst.SetPasswordInstalled(ctx, password); err != nil {
@@ -1295,6 +1403,15 @@ func (m *model) deployCmd() tea.Cmd {
 				res.migrated = true
 			}
 		}
+		if err := inst.SetStartupSound(ctx, keepJingle); err != nil {
+			// The deployment and the credential are complete. An older bundle
+			// may not have the settings command at all, and a transient
+			// failure must not send the user away from the password they need:
+			// report the preference separately and continue.
+			res.startupSoundErr = err
+			logf("warning: the deployment succeeded but the startup jingle preference was not saved: %v", err)
+		}
+		stepf(stepFinish, stepDone, "")
 		res.deployed = true
 		return res
 	}
@@ -1413,13 +1530,61 @@ func (m *model) handleOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 	model, cmd := m.applyOpDone(msg)
 	// A step can finish while the user is deciding whether to stop. Keep the
 	// result rather than silently yanking them back to the stop dialog.
-	if wasAbort && msg.err == nil && m.screen != screenWorking {
+	if msg.kind != opDiscoverADB && wasAbort && msg.err == nil && m.screen != screenWorking {
 		m.status = m.cat.statusFinishedBeforeStop
 	}
 	return model, cmd
 }
 
+// applyADBDiscovery adopts the result only when it belongs to the newest scan,
+// the user is still on the address screen and no other operation is active.
+// It never changes the screen: a scan that began before a preparation or a
+// navigation must not pull the user back.
+func (m *model) applyADBDiscovery(msg opDoneMsg) {
+	if msg.adbScanSeq != m.adbScanSeq {
+		return
+	}
+	m.adbScanning = false
+	if msg.err != nil {
+		m.adbErr = msg.err.Error()
+		if m.busy || m.screen != screenAddress || m.addrEditing {
+			return
+		}
+		m.status = fmt.Sprintf(m.cat.adbScanFailedFormat, msg.err)
+		return
+	}
+	if m.busy || m.screen != screenAddress || m.addrEditing {
+		// Do not replace devices or a typed manual address under an active
+		// operation or while the user is editing.
+		return
+	}
+	m.adbDevices = msg.adbDevices
+	m.adbErr = ""
+	m.status = ""
+	if len(m.adbDevices) == 0 {
+		m.addrRow = 0
+		m.addrEditing = true
+		m.addrInput.Focus()
+		return
+	}
+	row := 0
+	for i, d := range m.adbDevices {
+		if d.State == device.ADBConnected && device.IsVKCapsula(d.Platform) {
+			row = i
+			break
+		}
+	}
+	m.selectADBRow(row)
+}
+
 func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
+	// Discovery is advisory and never owns the busy flag, the status line or
+	// the working screen. Handle it separately so a delayed scan cannot end a
+	// preparation that started after it.
+	if msg.kind == opDiscoverADB {
+		m.applyADBDiscovery(msg)
+		return m, nil
+	}
 	m.busy = false
 	m.opStart = time.Time{}
 	m.status = ""
@@ -1455,25 +1620,11 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.kind {
-	case opDiscoverUSB:
-		m.usbDevices = msg.usbDevices
-		m.usbIx = 0
-		if len(msg.usbDevices) == 1 && msg.usbDevices[0].State == device.ADBConnected {
-			m.usbSerial = msg.usbDevices[0].Serial
-			m.usbTransportID = msg.usbDevices[0].TransportID
-			return m, m.startOp(opPrepare)
-		}
-		for i, d := range m.usbDevices {
-			if d.State == device.ADBConnected {
-				m.usbIx = i
-				break
-			}
-		}
-		m.screen = screenUSB
 	case opPrepare:
 		m.det = msg.det
 		m.authState = msg.auth
 		m.migration = msg.migration
+		m.deployWarning = ""
 		// A new review is a new device state: never carry a retained password
 		// from an earlier review.
 		m.retainedPass = ""
@@ -1508,10 +1659,17 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.appError = ""
 		m.marusia = install.MarusiaResult{}
 		m.wifiSkip = false
+		m.completeSteps()
 		m.screen = screenConfirm
 	case opDeploy:
 		m.deploy = msg.deploy
 		m.fingerprint = msg.fingerprint
+		m.deployWarning = ""
+		if msg.startupSoundErr != nil {
+			m.deployWarning = fmt.Sprintf("%s\n%s",
+				fmt.Sprintf(m.cat.warningStartupSoundFormat, msg.startupSoundErr),
+				m.cat.warningStartupSoundHint)
+		}
 		if msg.deployed {
 			m.migration.Needed = false
 			m.migration.Recover = false
@@ -1520,6 +1678,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.resetKeptPasswordInput()
 		m.passwordAcked = false
 		m.copied = false
+		m.completeSteps()
 		m.screen = screenShowPassword
 	case opWiFiStatus:
 		m.wifi = msg.wifi
@@ -1532,10 +1691,12 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.screen = screenWiFi
 	case opWiFiConnect:
 		m.wifi = msg.wifi
+		m.completeSteps()
 		m.screen = screenApps
 	case opApps:
 		m.appResults = msg.results
 		m.appError = ""
+		m.completeSteps()
 		if m.space == nil && msg.space != nil {
 			m.space = msg.space
 		}
@@ -1553,6 +1714,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		m.screen = screenSummary
 	case opMarusiaToken:
 		m.marusia = msg.marusia
+		m.completeSteps()
 		m.screen = screenSummary
 	case opChangePassword:
 		m.generated = m.pendingPass
@@ -1567,6 +1729,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) showError(msg opDoneMsg) {
+	m.applyStepperError()
 	m.errText = msg.err.Error()
 	m.errOp = msg.kind
 	m.errIx = 0
@@ -1576,7 +1739,7 @@ func (m *model) showError(msg opDoneMsg) {
 	m.errCanSkip = false
 	m.errCanAddr = false
 	switch msg.kind {
-	case opPrepare, opDiscoverUSB:
+	case opPrepare, opDiscoverADB:
 		m.backScreen = screenAddress
 		m.errCanBack = true
 	case opDeploy:
