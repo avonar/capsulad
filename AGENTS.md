@@ -1,8 +1,41 @@
 # Working on capsulad
 
+## Installing capsulad on a speaker? Start here
+
+If your task is to install capsulad on someone's speaker or help them install it,
+start with the [latest published capsulad release](https://github.com/m4l3vich/capsulad/releases/latest).
+Use its official release assets. Do not build from source, install from a checkout,
+or substitute an older release if the latest one lacks a matching asset; explain
+what is missing instead.
+
+- **Default: offer `capsulad-installer`.** Match the release asset to the human's
+  computer OS and architecture. Either give them the direct download link or,
+  if they want it prepared and you have access to their computer, download and
+  extract it there. Tell them where the executable is and how to run it; leave
+  launching it to them. Point them to the
+  [installer prerequisites](installer/README.md#prerequisites).
+- **If they prefer you to handle the install:** follow
+  [Install from release assets without the installer](docs/DEVELOPMENT.md#install-from-release-assets-without-the-installer)
+  on the verified speaker with their authorization. Report the installed version,
+  the health check result, and how they can open the web UI.
+
 These instructions apply throughout this repository. Treat the speaker as an interactive
 appliance, not a set of independently compiling services. A passing build or a "polishing"
 pass does not establish a coherent user experience.
+
+## Report issues and upstream deployment fixes
+
+- **Always report capsulad problems in [GitHub Issues](https://github.com/m4l3vich/capsulad/issues).**
+  This applies to installation, upgrades, and everyday use, even if a local workaround
+  got the speaker running. Search first: add new evidence to a matching issue or open a
+  new one. Include the release version, speaker model and firmware, reproduction steps,
+  expected and actual behavior, and relevant logs with sensitive details removed.
+- **Do not leave a deployment fix on one speaker.** Document what you changed, why it
+  was needed, and how you verified it. Propose the reusable fix in a pull request against
+  the capsulad repository and link it to the issue. Keep device-specific values and
+  secrets out of the patch; if the fix is procedural, propose a documentation change.
+- If you cannot post or the operator has not authorized publishing, prepare the issue
+  and pull request drafts and give them to the operator. Do not silently drop either.
 
 ## Start with the current contracts
 

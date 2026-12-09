@@ -573,6 +573,80 @@ and `GET /api/update/status`. The latter returns `state`, optional `version`
 and `error`, and `updated_at`. States are `idle`, `starting`, `downloading`,
 `deploying`, `succeeded`, and `failed`; HTTP 202 means only that a worker was
 started. Errors are JSON objects with an `error` string.
+
+### Install from release assets without the installer
+
+Use this procedure when the owner authorizes you to install capsulad for them.
+It assumes the speaker already runs supported firmware; it does not jailbreak
+or flash the device.
+
+1. **Identify the target.** Use `adb devices -l` and pin the serial with
+   `adb -s SERIAL` on jailbroken stock firmware. Prefer USB so a Wi-Fi interruption
+   does not also cut off recovery access. On Alpine, use root SSH and verify the host
+   key before trusting it. Check `id -u` for root, and confirm the speaker's model,
+   identity and firmware using `/etc/os-release`, `/proc/device-tree/compatible`
+   and `uname -m`. See [the installer's discovery and backup steps](../installer/README.md#what-the-interface-does)
+   for identity sources and platform checks, including how to distinguish Fat
+   Capsula from a Rockchip Mini. Stop if the target is unconfirmed or unsupported.
+2. **Get the matching release bundle.** From the
+   [latest core release](https://github.com/m4l3vich/capsulad/releases/latest),
+   download `release.json`. Under `firmwares`, select the detected platform:
+   `rockchip-stock`, `amlogic-stock`, `fat-capsula-stock`, or `amlogic-alpine`.
+   Download its `bundle.path` from that same release tag and verify the archive
+   against `bundle.sha256` before extracting it. Use the `capsulad-cli` inside
+   that bundle, not a local build or the CLI from another release.
+3. **Back up and stage.** On stock, stream the vendor userspace backup to the
+   host before changing the device. Use the paths in the installer's
+   **Discovery and backup** step above; check the transfer succeeded and the
+   archive is readable before proceeding. If replacing an existing install,
+   also back up its capsulad state off-device. Extract the verified bundle on
+   the host, then push the extracted directory with `adb -s SERIAL push` or
+   copy it over verified SSH (for example with `scp -r`) into a fresh root-only
+   staging directory under `/tmp` on the speaker, never into the data directory.
+4. **Validate and deploy.** Run the commands below in the root device shell.
+   Set `bundle` to the absolute path of the staged directory, `platform` to the
+   detected manifest key, and `data_dir` to `/data/capsulad` on stock or
+   `/var/lib/capsulad` on Alpine (keep the existing data directory if customized).
+   Do not treat a legacy `/data/capsdemo` layout as a fresh install: review the
+   `-migrate-capsdemo` procedure under [Manual deployment](#manual-deployment).
+   For a v1.0.0 upgrade, follow the
+   [credential migration procedure](../installer/README.md#upgrading-from-v100).
+
+   ```sh
+   chmod 0755 "$bundle/capsulad-cli"
+   "$bundle/capsulad-cli" -data-dir "$data_dir" deploy "$bundle" \
+     -platform "$platform" -staging /run -timeout 180s -dry-run
+   ```
+
+   Only proceed if validation succeeds. On a fresh install, initialize the admin
+   password and certificate **before** starting the daemon. Run
+   `"$bundle/capsulad-cli" -data-dir "$data_dir" auth init -hostname "$web_host" -password-stdin`
+   with the password supplied privately on stdin and `web_host` set to the DNS name
+   the owner will use. For access by a known IP, include `-ip` with that IP so the
+   certificate covers it. Do not log the password or put it in command arguments.
+   Preserve existing credentials unless the owner requested a change.
+
+   Rerun the deploy command without `-dry-run`, with `umask 022`. If stopping the
+   daemon can drop the connection (especially over network ADB), run that command
+   in the [detached deployment script](#over-adb) and check its logged exit status
+   after reconnecting. Never retry while the previous deployment might still be running.
+5. **Verify and hand off.** Reconfirm the speaker identity after reconnecting.
+   Check the installed version and health:
+
+   ```sh
+   "$data_dir/capsulad" -version
+   "$data_dir/capsulad" -health -socket "$data_dir/run/hal.sock"
+   ```
+
+   Check the web UI at `https://HOST:8443/` using a reachable name or IP covered by
+   the certificate. Use `"$data_dir/capsulad-cli" -data-dir "$data_dir" cert status`
+   to check the certificate names and fingerprint. If Wi-Fi setup is needed and the
+   owner authorized it, use the installed CLI's `wifi scan`, `wifi connect` and
+   `wifi status` commands; send secured-network passwords on stdin and wait for a
+   connected state with an IP. Report what actually worked, including the version,
+   the web UI address if reachable, and the backup location. Keep recovery files
+   on a failed or uncertain deployment; remove temporary staged files after success.
+
 ### Manual deployment
 
 
