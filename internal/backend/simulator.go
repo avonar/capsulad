@@ -12,15 +12,16 @@ import (
 // and test mode. It has no physical side effects and exposes injection hooks
 // for tests and the local development admin socket.
 type Simulator struct {
-	mu      sync.Mutex
-	info    DeviceInfo
-	segment *simSegment
-	ring    *simRing
-	audio   *simAudio
-	touch   *simTouch
-	sensors *simSensors
-	caps    []SubsystemStatus
-	closed  bool
+	mu        sync.Mutex
+	info      DeviceInfo
+	segment   *simSegment
+	ring      *simRing
+	audio     *simAudio
+	touch     *simTouch
+	sensors   *simSensors
+	indicator *simIndicator
+	caps      []SubsystemStatus
+	closed    bool
 }
 
 func NewSimulator(opts SimulatorOptions) *Simulator {
@@ -38,11 +39,12 @@ func NewSimulator(opts SimulatorOptions) *Simulator {
 			Firmware:      "capsulad-simulator",
 			Platform:      PlatformSimulator,
 		},
-		segment: newSimSegment(),
-		ring:    newSimRing(),
-		audio:   newSimAudio(),
-		touch:   newSimTouch(),
-		sensors: newSimSensors(),
+		segment:   newSimSegment(),
+		ring:      newSimRing(),
+		audio:     newSimAudio(),
+		touch:     newSimTouch(),
+		sensors:   newSimSensors(),
+		indicator: newSimIndicator(),
 	}
 	if opts.DeviceID == "" {
 		s.info.DeviceID = "simulator-0001"
@@ -50,6 +52,7 @@ func NewSimulator(opts SimulatorOptions) *Simulator {
 	s.caps = []SubsystemStatus{
 		{Subsystem: "segment", BackendID: "sim.segment", Status: Available, Detail: "4-digit 7-segment virtual display"},
 		{Subsystem: "ring", BackendID: "sim.ring", Status: Available, Detail: "12-pixel RGB virtual ring"},
+		{Subsystem: "indicator", BackendID: "sim.indicator", Status: Available, Detail: "single RGB virtual top indicator"},
 		{Subsystem: "touch", BackendID: "sim.evdev", Status: Available, Detail: "virtual contact/gesture surface"},
 		{Subsystem: "audio", BackendID: "sim.audio", Status: Available, Detail: "virtual 16 kHz capture / 48 kHz stereo playback"},
 		{Subsystem: "sensors", BackendID: "sim.sensors", Status: Available, Detail: "virtual ambient light sensor"},
@@ -68,11 +71,12 @@ func (s *Simulator) Info() DeviceInfo   { return s.info }
 func (s *Simulator) Capabilities() []SubsystemStatus {
 	return append([]SubsystemStatus(nil), s.caps...)
 }
-func (s *Simulator) Segment() SegmentDevice { return s.segment }
-func (s *Simulator) Ring() RingDevice       { return s.ring }
-func (s *Simulator) Audio() AudioDevice     { return s.audio }
-func (s *Simulator) Touch() TouchDevice     { return s.touch }
-func (s *Simulator) Sensors() Sensors       { return s.sensors }
+func (s *Simulator) Segment() SegmentDevice     { return s.segment }
+func (s *Simulator) Ring() RingDevice           { return s.ring }
+func (s *Simulator) Indicator() IndicatorDevice { return s.indicator }
+func (s *Simulator) Audio() AudioDevice         { return s.audio }
+func (s *Simulator) Touch() TouchDevice         { return s.touch }
+func (s *Simulator) Sensors() Sensors           { return s.sensors }
 
 func (s *Simulator) Close() error {
 	s.mu.Lock()
@@ -86,9 +90,11 @@ func (s *Simulator) Close() error {
 
 // SegmentSnapshot returns the most recent virtual hardware frame.
 func (s *Simulator) SegmentSnapshot() SegmentFrame { return s.segment.Snapshot() }
-
 // RingSnapshot returns the most recent virtual ring frame.
 func (s *Simulator) RingSnapshot() RingFrame { return s.ring.Snapshot() }
+
+// IndicatorSnapshot returns the most recent virtual indicator frame.
+func (s *Simulator) IndicatorSnapshot() IndicatorFrame { return s.indicator.Snapshot() }
 
 // InjectPCM feeds the virtual microphone for wakeword/mic tests.
 func (s *Simulator) InjectPCM(pcm []byte) { s.audio.InjectPCM(pcm) }
@@ -164,6 +170,31 @@ func (r *simRing) Snapshot() RingFrame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return RingFrame{Pixels: append([]RGB(nil), r.frame.Pixels...), Brightness: r.frame.Brightness}
+}
+
+// --- indicator -------------------------------------------------------------
+
+type simIndicator struct {
+	mu    sync.Mutex
+	frame IndicatorFrame
+}
+
+func newSimIndicator() *simIndicator { return &simIndicator{} }
+
+func (i *simIndicator) Caps() IndicatorCaps { return IndicatorCaps{SupportsRGB: true} }
+func (i *simIndicator) ResourceID() string  { return "light.indicator.top" }
+func (i *simIndicator) WriteIndicator(f IndicatorFrame) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.frame = f
+	return nil
+}
+
+// Snapshot returns the most recent indicator frame for diagnostics/tests.
+func (i *simIndicator) Snapshot() IndicatorFrame {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.frame
 }
 
 // --- audio -----------------------------------------------------------------

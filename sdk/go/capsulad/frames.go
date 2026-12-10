@@ -22,6 +22,10 @@ type ringFrame struct {
 	Pixels []RGB `json:"pixels,omitempty"`
 }
 
+type indicatorFrame struct {
+	Color RGB `json:"color,omitempty"`
+}
+
 type ringEffectFrame struct {
 	EffectID  string           `json:"effectId,omitempty"`
 	Arguments []PresetArgument `json:"arguments,omitempty"`
@@ -39,6 +43,7 @@ type presentationFrame struct {
 	Ring        *ringFrame        `json:"ring,omitempty"`
 	RingEffect  *ringEffectFrame  `json:"ringEffect,omitempty"`
 	SegmentFace *segmentFaceFrame `json:"segmentFace,omitempty"`
+	Indicator   *indicatorFrame   `json:"indicator,omitempty"`
 	Blank       *blankFrame       `json:"blank,omitempty"`
 }
 

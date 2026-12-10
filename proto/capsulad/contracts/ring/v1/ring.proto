@@ -46,6 +46,10 @@ message RingSettings {
   // bounds mean the whole day.
   string schedule_start = 6;
   string schedule_end = 7;
+  // Extend the rendered ring effect by one logical pixel and show that pixel
+  // on the separate top indicator. Raw app presentations on the indicator
+  // resource always take priority.
+  bool extend_to_indicator = 8;
 }
 
 message RingSettingsSnapshot {
@@ -78,4 +82,5 @@ message RingState {
   string schedule_end = 10;
   // Ring pixel count derived from the advertised ring capability.
   uint32 pixel_count = 11;
+  bool extend_to_indicator = 12;
 }

@@ -170,6 +170,8 @@ func ringManifest() *manifest.Manifest {
 				Min: numberPtr(0), Max: numberPtr(1)},
 			{Key: "speed", Label: "Speed", Type: "number", Default: 1.0,
 				Min: numberPtr(0.1), Max: numberPtr(4)},
+			{Key: "extend_to_indicator", Label: "Extend to top indicator", Type: "boolean", Default: false,
+				Description: "Append one logical pixel to the rendered effect and show it on the separate top indicator. Raw app presentations on the indicator take priority."},
 			{Key: "schedule_enabled", Label: "Active window", Type: "boolean", Default: false,
 				Description: "Light the ring only between the start and end times. Volume, mute and alert indications still use the ring."},
 			{Key: "schedule_start", Label: "Active from", Type: "text", Default: "22:00",

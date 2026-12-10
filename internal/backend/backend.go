@@ -103,6 +103,26 @@ type RingDevice interface {
 	ResourceID() string
 }
 
+// IndicatorCaps describes the separate single-RGB indicator.
+type IndicatorCaps struct {
+	SupportsRGB bool
+}
+
+// IndicatorFrame is one fully resolved indicator colour. Brightness has already
+// been selected by the framework.
+type IndicatorFrame struct {
+	Color      RGB
+	Brightness float64
+}
+
+// IndicatorDevice drives a separate single RGB indicator that is not part of
+// the ring. A backend without one returns nil.
+type IndicatorDevice interface {
+	WriteIndicator(frame IndicatorFrame) error
+	Caps() IndicatorCaps
+	ResourceID() string
+}
+
 type SampleFormat string
 
 const (
@@ -227,7 +247,6 @@ type TouchDevice interface {
 	Close() error
 }
 
-
 type SensorInfo struct {
 	ID   string
 	Unit string
@@ -247,6 +266,7 @@ type Backend interface {
 	Capabilities() []SubsystemStatus
 	Segment() SegmentDevice
 	Ring() RingDevice
+	Indicator() IndicatorDevice
 	Audio() AudioDevice
 	Touch() TouchDevice
 	Sensors() Sensors

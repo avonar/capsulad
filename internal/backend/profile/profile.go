@@ -81,6 +81,11 @@ type LED struct {
 	// RingChannelPrefix names the 1-based monochrome LED class channels of a
 	// calibrated RGB ring. Empty means this profile has no such ring.
 	RingChannelPrefix string
+	// IndicatorChannelPrefix names the 1-based LED class channels of a
+	// separate single RGB indicator. Channels are ordered R, G, B. Empty means
+	// this profile has no separate indicator.
+	IndicatorChannelPrefix string
+	IndicatorChannels      [3]int
 	// StockVolumeAnimation is the vendor-provided volume frame table, when
 	// present on the stock image. It is not distributed with capsulad.
 	StockVolumeAnimation     string
@@ -99,11 +104,11 @@ type LED struct {
 	// StockAssistantFrameEntries is the colour-entry count of the vendor
 	// assistant frames: 12 on Mini, 13 on Fat. It selects the recovered
 	// source-to-pixel table and rejects the other layout.
-	StockAssistantFrameEntries  int
-	StockAssistantReady          string
-	StockAssistantThinking       string
-	StockAssistantSpeaking       string
-	StockAssistantError          string
+	StockAssistantFrameEntries int
+	StockAssistantReady        string
+	StockAssistantThinking     string
+	StockAssistantSpeaking     string
+	StockAssistantError        string
 
 	WS2812Channels    int
 	WS2812Pixels      int
@@ -442,26 +447,28 @@ var RK3308FatStock = Profile{
 		CaptureChannels:  1,
 	},
 	LED: LED{
-		TopLEDsPath:              "",
-		MultiCtrlPath:            "",
-		SysfsClassDir:            "/sys/class/leds",
-		DefaultPath:              "",
-		RingChannelPrefix:        "led",
-		StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
-		StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
-		StockVolumeFrameEntries:  13,
-		StockAssistantListening:  "/usr/share/voice-agent/led/listening.json",
+		TopLEDsPath:                "",
+		MultiCtrlPath:              "",
+		SysfsClassDir:              "/sys/class/leds",
+		DefaultPath:                "",
+		RingChannelPrefix:          "led",
+		IndicatorChannelPrefix:     "led",
+		IndicatorChannels:          [3]int{37, 38, 39},
+		StockVolumeAnimation:       "/usr/share/voice-agent/led/volume.json",
+		StockVolumeMuteAnimation:   "/usr/share/voice-agent/led/volume_mute.json",
+		StockVolumeFrameEntries:    13,
+		StockAssistantListening:    "/usr/share/voice-agent/led/listening.json",
 		StockAssistantFrameEntries: 13,
-		StockAssistantReady:      "/usr/share/voice-agent/led/ready.json",
-		StockAssistantThinking:   "/usr/share/voice-agent/led/thinking_loop.json",
-		StockAssistantSpeaking:   "/usr/share/voice-agent/led/speaking.json",
-		StockAssistantError:      "/usr/share/voice-agent/led/speaking_error.json",
-		WS2812Channels:           36,
-		WS2812Pixels:             12,
-		MultiCtrlChannels:        0,
-		SegmentDigits:            0,
-		SegmentsPerDigit:         0,
-		Gamma:                    2.2,
+		StockAssistantReady:        "/usr/share/voice-agent/led/ready.json",
+		StockAssistantThinking:     "/usr/share/voice-agent/led/thinking_loop.json",
+		StockAssistantSpeaking:     "/usr/share/voice-agent/led/speaking.json",
+		StockAssistantError:        "/usr/share/voice-agent/led/speaking_error.json",
+		WS2812Channels:             36,
+		WS2812Pixels:               12,
+		MultiCtrlChannels:          0,
+		SegmentDigits:              0,
+		SegmentsPerDigit:           0,
+		Gamma:                      2.2,
 	},
 	Input: Input{
 		EventDir:               "/dev/input",

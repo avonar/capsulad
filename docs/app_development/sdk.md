@@ -520,7 +520,7 @@ if !authorized {
 
 | Helper | Purpose |
 |---|---|
-| `OpenPresentation(ctx, resourceID)` → `*Presentation` | publish output; `Segment`, `SegmentDots`, `Ring`, `Effect`, `Face`, `Blank`, `Close`, `ID`, `Visible` |
+| `OpenPresentation(ctx, resourceID)` → `*Presentation` | publish output; `Segment`, `SegmentDots`, `Ring`, `Indicator`, `Effect`, `Face`, `Blank`, `Close`, `ID`, `Visible` |
 | `ListPresets(ctx, resourceID)` | built-in effects and faces with typed parameters |
 | `OpenCapture(ctx, resourceID, presentationID, mode)` → `*Capture` | routing capture; `Events()`, `Info()`, `Close()` |
 | `OpenCapturePresentation(ctx, resourceID)` → `*Presentation` | presentation eligible only for explicit capture; never a configured baseline or microphone indication |

@@ -29,6 +29,7 @@ func (s *diagnosticsService) GetSnapshot(ctx context.Context, _ *frameworkv1.Get
 		switch res.Kind {
 		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY,
 			frameworkv1.ResourceKind_RESOURCE_LED_RING,
+			frameworkv1.ResourceKind_RESOURCE_INDICATOR,
 			frameworkv1.ResourceKind_RESOURCE_TOUCH,
 			frameworkv1.ResourceKind_RESOURCE_VOICE_ASSISTANT_ROLE:
 			sel, caps := s.d.router.State(res.ResourceId)

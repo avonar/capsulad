@@ -62,6 +62,8 @@ type Config struct {
 	LEDMultiCtrlPath     string
 	LEDSysfsClassDir     string
 	LEDRingChannelPrefix string
+	LEDIndicatorPrefix   string
+	LEDIndicatorChannels [3]int
 	LEDWS2812Channels    int
 	LEDWS2812Pixels      int
 	LEDMultiCtrlChannels int
@@ -102,6 +104,8 @@ func ConfigFor(p profile.Profile) Config {
 		LEDMultiCtrlPath:      p.LED.MultiCtrlPath,
 		LEDSysfsClassDir:      p.LED.SysfsClassDir,
 		LEDRingChannelPrefix:  p.LED.RingChannelPrefix,
+		LEDIndicatorPrefix:    p.LED.IndicatorChannelPrefix,
+		LEDIndicatorChannels:  p.LED.IndicatorChannels,
 		LEDWS2812Channels:     p.LED.WS2812Channels,
 		LEDWS2812Pixels:       p.LED.WS2812Pixels,
 		LEDMultiCtrlChannels:  p.LED.MultiCtrlChannels,
@@ -124,14 +128,15 @@ func ConfigFor(p profile.Profile) Config {
 func DefaultConfig() Config { return ConfigFor(profile.RK3308Rev4Stock) }
 
 type Backend struct {
-	cfg     Config
-	info    backend.DeviceInfo
-	caps    []backend.SubsystemStatus
-	seg     backend.SegmentDevice
-	ring    backend.RingDevice
-	audio   backend.AudioDevice
-	touch   backend.TouchDevice
-	sensors backend.Sensors
+	cfg       Config
+	info      backend.DeviceInfo
+	caps      []backend.SubsystemStatus
+	seg       backend.SegmentDevice
+	ring      backend.RingDevice
+	indicator backend.IndicatorDevice
+	audio     backend.AudioDevice
+	touch     backend.TouchDevice
+	sensors   backend.Sensors
 }
 
 func New(cfg Config) (*Backend, error) {
@@ -249,6 +254,21 @@ func New(cfg Config) (*Backend, error) {
 			b.caps = append(b.caps, backend.SubsystemStatus{
 				Subsystem: "ring", BackendID: "rockchip.sysfs.channel-ring", Status: backend.Unavailable,
 				Detail: fmt.Sprintf("LED class ring unavailable: %v", err),
+			})
+		}
+	}
+	if cfg.LEDIndicatorPrefix != "" {
+		indicator, err := openChannelIndicator(cfg)
+		if err == nil {
+			b.indicator = indicator
+			b.caps = append(b.caps, backend.SubsystemStatus{
+				Subsystem: "indicator", BackendID: "rockchip.sysfs.channel-indicator", Status: backend.Partial,
+				Detail: "single RGB indicator via LED class channels 37–39; mapping measured on Capsule-14, Capsule-15 unverified",
+			})
+		} else {
+			b.caps = append(b.caps, backend.SubsystemStatus{
+				Subsystem: "indicator", BackendID: "rockchip.sysfs.channel-indicator", Status: backend.Unavailable,
+				Detail: fmt.Sprintf("LED class indicator unavailable: %v", err),
 			})
 		}
 	}
@@ -400,14 +420,18 @@ func (b *Backend) Info() backend.DeviceInfo   { return b.info }
 func (b *Backend) Capabilities() []backend.SubsystemStatus {
 	return append([]backend.SubsystemStatus(nil), b.caps...)
 }
-func (b *Backend) Segment() backend.SegmentDevice { return b.seg }
-func (b *Backend) Ring() backend.RingDevice       { return b.ring }
-func (b *Backend) Audio() backend.AudioDevice     { return b.audio }
-func (b *Backend) Touch() backend.TouchDevice     { return b.touch }
-func (b *Backend) Sensors() backend.Sensors       { return b.sensors }
+func (b *Backend) Segment() backend.SegmentDevice     { return b.seg }
+func (b *Backend) Ring() backend.RingDevice           { return b.ring }
+func (b *Backend) Indicator() backend.IndicatorDevice { return b.indicator }
+func (b *Backend) Audio() backend.AudioDevice         { return b.audio }
+func (b *Backend) Touch() backend.TouchDevice         { return b.touch }
+func (b *Backend) Sensors() backend.Sensors           { return b.sensors }
 
 func (b *Backend) Close() error {
 	if c, ok := b.ring.(interface{ Close() error }); ok {
+		c.Close()
+	}
+	if c, ok := b.indicator.(interface{ Close() error }); ok {
 		c.Close()
 	}
 	if c, ok := b.seg.(interface{ Close() error }); ok {

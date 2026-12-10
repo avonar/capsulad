@@ -279,6 +279,16 @@ func startupRingScale(level float64) backend.RGB {
 	}
 }
 
+// startupIndicatorColor follows the ring introduction with a single blue-teal
+// indicator pixel: it fades in over the sweep and out with the ring.
+func startupIndicatorColor(elapsed time.Duration) backend.RGB {
+	pixels := startupRingFrame(1, elapsed)
+	if len(pixels) == 0 {
+		return backend.RGB{}
+	}
+	return pixels[0]
+}
+
 // showStartupRing marks the boot with a blue-teal fill of the whole ring, then
 // releases its capture so the selected baseline (or the explicit blank of a
 // closed active window / no ring provider) is selected again. It is a
@@ -340,6 +350,22 @@ func (d *Daemon) showStartupRing() {
 		return
 	}
 	d.startupPres, d.startupCapture = pres, cap.ID
+	if topID := d.indicatorResourceID(); topID != "" {
+		topPres, topErr := d.openAppPresentation(routing.SystemAppID, "", topID)
+		if topErr != nil {
+			d.logs.Warnf("daemon", "", "startup top indication presentation: %v", topErr)
+		} else if topErr = d.updateAppPresentation(routing.SystemAppID, "", topPres,
+			presentations.IndicatorFrame(startupIndicatorColor(0))); topErr != nil {
+			d.logs.Warnf("daemon", "", "startup top indication: %v", topErr)
+			d.closeAppPresentation(routing.SystemAppID, "", topPres)
+		} else if topCap, topErr := d.acquireAppCapture(routing.SystemAppID, "", topID, topPres.ID, routing.TouchNone, false); topErr != nil {
+			d.logs.Warnf("daemon", "", "startup top indication capture: %v", topErr)
+			_ = d.updateAppPresentation(routing.SystemAppID, "", topPres, presentations.Blank())
+			d.closeAppPresentation(routing.SystemAppID, "", topPres)
+		} else {
+			d.startupTopPres, d.startupTopCapture = topPres, topCap.ID
+		}
+	}
 	gen := d.startupGen
 	d.logs.Infof("daemon", "", "startup ring introduction on %s (capture=%s)", resourceID, cap.ID)
 	go d.runStartupRing(gen, pixelCount)
@@ -387,6 +413,12 @@ func (d *Daemon) drawStartupRing(gen uint64, pixelCount int, elapsed time.Durati
 		d.logs.Warnf("daemon", "", "startup ring frame: %v", err)
 		return false
 	}
+	if d.startupTopPres != nil {
+		if err := d.updateAppPresentation(routing.SystemAppID, "", d.startupTopPres,
+			presentations.IndicatorFrame(startupIndicatorColor(elapsed))); err != nil {
+			d.logs.Warnf("daemon", "", "startup top indication frame: %v", err)
+		}
+	}
 	return true
 }
 
@@ -418,7 +450,7 @@ func (d *Daemon) stopStartupRing(reason string) {
 // A presentation obscured by a newer capture is still ours to destroy; nothing
 // here touches the newer owner.
 func (d *Daemon) releaseStartupRingLocked(reason string) {
-	if d.startupCapture == "" && d.startupPres == nil {
+	if d.startupCapture == "" && d.startupPres == nil && d.startupTopCapture == "" && d.startupTopPres == nil {
 		return
 	}
 	selected := false
@@ -431,6 +463,15 @@ func (d *Daemon) releaseStartupRingLocked(reason string) {
 		_ = d.updateAppPresentation(routing.SystemAppID, "", d.startupPres, presentations.Blank())
 		d.closeAppPresentation(routing.SystemAppID, "", d.startupPres)
 		d.startupPres = nil
+	}
+	if d.startupTopCapture != "" {
+		d.releaseAppCapture(routing.SystemAppID, "", d.startupTopCapture)
+		d.startupTopCapture = ""
+	}
+	if d.startupTopPres != nil {
+		_ = d.updateAppPresentation(routing.SystemAppID, "", d.startupTopPres, presentations.Blank())
+		d.closeAppPresentation(routing.SystemAppID, "", d.startupTopPres)
+		d.startupTopPres = nil
 	}
 	if selected {
 		d.logs.Infof("daemon", "", "startup ring %s; selected ring baseline restored", reason)

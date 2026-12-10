@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -336,6 +337,8 @@ type Daemon struct {
 	selMu            sync.Mutex
 	micCaptureID     string
 	micIndicator     *presentations.Presentation
+	micTopCaptureID  string
+	micIndicatorTop  *presentations.Presentation
 	recCaptureID     string
 	recIndicator     *presentations.Presentation
 	micParams        presets.Params
@@ -356,16 +359,22 @@ type Daemon struct {
 	// startupMu guards the boot introduction's presentation, capture and
 	// generation. Its fade callback must never outlive or overwrite a newer
 	// ring owner.
-	startupMu      sync.Mutex
-	startupPres    *presentations.Presentation
-	startupCapture string
-	startupGen     uint64
-	cueMu          sync.Mutex
-	lastCue        time.Time
-	micGen         uint64
-	micTimer       *time.Timer
-	lastMuted      bool
-	lastApplied    *settings.UserSettings
+	startupMu         sync.Mutex
+	startupPres       *presentations.Presentation
+	startupCapture    string
+	startupTopPres    *presentations.Presentation
+	startupTopCapture string
+	startupGen        uint64
+	// ringIndicatorExtend mirrors the Ring app's rendered effect by one extra
+	// logical pixel on the top indicator. It is a fallback below any selected
+	// indicator presentation.
+	ringIndicatorExtend atomic.Bool
+	cueMu               sync.Mutex
+	lastCue             time.Time
+	micGen              uint64
+	micTimer            *time.Timer
+	lastMuted           bool
+	lastApplied         *settings.UserSettings
 	// volumeMu serializes the canonical master-volume path. Physical keys,
 	// Bluetooth sync, the Web UI's audio control and the AirPlay 2 receiver's
 	// sender volume can arrive together; the durable write and the mixer apply
@@ -683,6 +692,8 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 			d.router.SetResourceClass(resourceID, "display")
 		case frameworkv1.ResourceKind_RESOURCE_LED_RING:
 			d.router.SetResourceClass(resourceID, "ring")
+		case frameworkv1.ResourceKind_RESOURCE_INDICATOR:
+			d.router.SetResourceClass(resourceID, "indicator")
 		case frameworkv1.ResourceKind_RESOURCE_TOUCH:
 			d.router.SetResourceClass(resourceID, "touch")
 		case frameworkv1.ResourceKind_RESOURCE_VOICE_ASSISTANT_ROLE:
@@ -1292,6 +1303,17 @@ func (d *Daemon) buildResources() {
 			}},
 		})
 	}
+	if indicator := d.dev.Indicator(); indicator != nil {
+		caps := indicator.Caps()
+		add(&frameworkv1.ResourceInfo{
+			ResourceId: indicator.ResourceID(), Kind: frameworkv1.ResourceKind_RESOURCE_INDICATOR,
+			Routing:   frameworkv1.ResourceRouting_ROUTING_CAPTURE_ONLY,
+			Available: true, BackendName: "backend.indicator",
+			Details: &frameworkv1.ResourceInfo_Indicator{Indicator: &frameworkv1.IndicatorCapabilities{
+				SupportsRgb: caps.SupportsRGB,
+			}},
+		})
+	}
 	if touch := d.dev.Touch(); touch != nil {
 		caps := touch.Caps()
 		add(&frameworkv1.ResourceInfo{
@@ -1351,6 +1373,8 @@ func resourceForSubsystem(subsystem string) string {
 		return "display.segment.front"
 	case "ring":
 		return "light.ring.main"
+	case "indicator":
+		return "light.indicator.top"
 	case "touch":
 		return "touch.panel.main"
 	case "audio":

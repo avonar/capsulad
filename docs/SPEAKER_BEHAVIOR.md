@@ -34,8 +34,15 @@ segment OSD path in place (Fat has no segment display). The vendor's 360-frame d
 selected by integer volume; zero uses its mute animation. To align progress with
 the calibrated ring, asset entries 0–11 map clockwise from pixel 0 (12:30)
 and the wrap companion entry 12 is omitted. This differs from the stock
-channel table, which directs entry 8 to the separate indicator; the framework
-does not drive that indicator.
+channel table, which directs entry 8 to the separate indicator; the framework's
+volume overlay does not reproduce that entry.
+The separate top indicator is the capture-only resource `light.indicator.top`.
+It has no default app; any app may publish a raw RGB frame, and the built-in
+Ring app can extend its rendered effect to it by one logical pixel. The
+indicator is red while the microphone is effectively muted and follows the
+boot ring's blue-teal fade. Its brightness follows the ring. Raw app
+presentations, mute and boot captures take priority over the Ring app
+extension.
 The ring uses the recovered 330 ms fill, 270 ms hold and 730 ms fade defaults; the sole output
 loop samples at the assets' 16.6 ms cadence, subject to hardware write latency. A new step
 preserves the current frame and retargets from it; a repeated level extends the indication.

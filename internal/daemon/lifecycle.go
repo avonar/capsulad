@@ -743,6 +743,8 @@ func (d *Daemon) presentationKind(resourceID string) (presentations.Kind, bool) 
 		return presentations.Segment, true
 	case frameworkv1.ResourceKind_RESOURCE_LED_RING:
 		return presentations.Ring, true
+	case frameworkv1.ResourceKind_RESOURCE_INDICATOR:
+		return presentations.Indicator, true
 	default:
 		return 0, false
 	}

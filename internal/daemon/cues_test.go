@@ -331,19 +331,31 @@ func TestMiniVolumeBackendFrames(t *testing.T) {
 	d.showVolumeOSD(50)
 	waitFor(t, time.Second, "50% volume ring frame", func() bool {
 		pixels := ring.Snapshot().Pixels
-		if len(pixels) != 12 { return false }
+		if len(pixels) != 12 {
+			return false
+		}
 		for i, pixel := range pixels {
 			want := backend.RGB{}
-			if i < 6 { want.G = 255 }
-			if pixel != want { return false }
+			if i < 6 {
+				want.G = 255
+			}
+			if pixel != want {
+				return false
+			}
 		}
 		return true
 	})
 	d.showVolumeOSD(0)
 	waitFor(t, time.Second, "zero volume ring frame", func() bool {
 		pixels := ring.Snapshot().Pixels
-		if len(pixels) != 12 { return false }
-		for _, pixel := range pixels { if pixel != (backend.RGB{}) { return false } }
+		if len(pixels) != 12 {
+			return false
+		}
+		for _, pixel := range pixels {
+			if pixel != (backend.RGB{}) {
+				return false
+			}
+		}
 		return true
 	})
 	waitFor(t, 2*time.Second, "volume ring release", func() bool {
@@ -875,5 +887,17 @@ func TestStartupRingReleasedOnShutdown(t *testing.T) {
 	}
 	if sel := d.router.Current(ringID); sel.SelectedCaptureID == capture {
 		t.Fatalf("startup capture %s is still selected after shutdown", capture)
+	}
+}
+
+func TestStartupIndicatorFollowsRingEnvelope(t *testing.T) {
+	if got := startupIndicatorColor(0); got != (backend.RGB{}) {
+		t.Fatalf("indicator at start = %v, want black", got)
+	}
+	if got := startupIndicatorColor(startupRingSweep + startupRingHold/2); got != startupRingColor {
+		t.Fatalf("indicator at hold = %v, want %v", got, startupRingColor)
+	}
+	if got := startupIndicatorColor(startupRingTotal); got != (backend.RGB{}) {
+		t.Fatalf("indicator after fade = %v, want black", got)
 	}
 }

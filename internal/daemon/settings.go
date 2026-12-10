@@ -360,6 +360,15 @@ func (d *Daemon) ringResourceID() string {
 	return ""
 }
 
+func (d *Daemon) indicatorResourceID() string {
+	for _, info := range d.resources {
+		if info.Kind == frameworkv1.ResourceKind_RESOURCE_INDICATOR {
+			return info.ResourceId
+		}
+	}
+	return ""
+}
+
 // updateMicIndicator implements the user-selected muted-indication lifetime as
 // a temporary system capture over the ring baseline. It never changes mute
 // state and is distinct from the app microphone watchdog.
@@ -459,7 +468,39 @@ func (d *Daemon) startMicIndicator() {
 		d.micCaptureID = cap.ID
 		d.logs.Infof("daemon", "", "microphone muted indication active (capture=%s mode=%d)", cap.ID, snap.MutedIndicator)
 	}
+	d.startMicTopIndicatorLocked()
 	d.armMicIndicatorLocked(snap)
+}
+
+// startMicTopIndicatorLocked lights the separate top indicator red for the
+// same mute period as the ring indication. It is best-effort: a device without
+// the resource keeps the ring-only indication.
+func (d *Daemon) startMicTopIndicatorLocked() {
+	topID := d.indicatorResourceID()
+	if topID == "" {
+		return
+	}
+	if d.micIndicatorTop == nil {
+		pres, err := d.openAppPresentation(routing.SystemAppID, "", topID)
+		if err != nil {
+			d.logs.Warnf("daemon", "", "muted top indication presentation: %v", err)
+			return
+		}
+		d.micIndicatorTop = pres
+	}
+	if err := d.updateAppPresentation(routing.SystemAppID, "", d.micIndicatorTop,
+		presentations.IndicatorFrame(backend.RGB{R: 255})); err != nil {
+		d.logs.Warnf("daemon", "", "muted top indication: %v", err)
+		return
+	}
+	if d.micTopCaptureID == "" {
+		cap, err := d.acquireAppCapture(routing.SystemAppID, "", topID, d.micIndicatorTop.ID, routing.TouchNone, false)
+		if err != nil {
+			d.logs.Warnf("daemon", "", "muted top indication capture: %v", err)
+			return
+		}
+		d.micTopCaptureID = cap.ID
+	}
 }
 
 // armMicIndicatorLocked applies the configured indication lifetime to the
@@ -537,10 +578,15 @@ func (d *Daemon) fadeOutMicIndicatorGen(gen uint64, reason string) {
 			return
 		}
 		intensity, _ := base["intensity"].(float64)
+		level := intensity * (1 - float64(i)/steps)
 		params := cloneParams(base)
-		params["intensity"] = intensity * (1 - float64(i)/steps)
+		params["intensity"] = level
 		params["fade_in"] = 0.0
 		_ = d.updateAppPresentation(routing.SystemAppID, "", p, presentations.RingEffect("system.ring.indicator", params))
+		if d.micIndicatorTop != nil {
+			_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicatorTop,
+				presentations.IndicatorFrame(scaleColor(backend.RGB{R: 255}, level)))
+		}
 		d.indicatorMu.Unlock()
 		time.Sleep(40 * time.Millisecond)
 	}
@@ -558,21 +604,33 @@ func (d *Daemon) releaseMicIndicatorLocked(reason string) {
 		d.micTimer.Stop()
 		d.micTimer = nil
 	}
-	if d.micCaptureID == "" {
+	if d.micCaptureID == "" && d.micTopCaptureID == "" && d.micIndicator == nil && d.micIndicatorTop == nil {
 		return
 	}
 	ringID := d.ringResourceID()
-	sel := d.router.Current(ringID)
-	selected := sel.SelectedCaptureID == d.micCaptureID
-	d.releaseAppCapture(routing.SystemAppID, "", d.micCaptureID)
-	d.micCaptureID = ""
+	selected := false
+	if d.micCaptureID != "" {
+		sel := d.router.Current(ringID)
+		selected = sel.SelectedCaptureID == d.micCaptureID
+		d.releaseAppCapture(routing.SystemAppID, "", d.micCaptureID)
+		d.micCaptureID = ""
+	}
 	if d.micIndicator != nil {
 		_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicator, presentations.Blank())
 		d.closeAppPresentation(routing.SystemAppID, "", d.micIndicator)
 		d.micIndicator = nil
 	}
+	if d.micTopCaptureID != "" {
+		d.releaseAppCapture(routing.SystemAppID, "", d.micTopCaptureID)
+		d.micTopCaptureID = ""
+	}
+	if d.micIndicatorTop != nil {
+		_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicatorTop, presentations.Blank())
+		d.closeAppPresentation(routing.SystemAppID, "", d.micIndicatorTop)
+		d.micIndicatorTop = nil
+	}
 	if !selected {
-		d.logs.Infof("daemon", "", "muted indication %s but was obscured by another capture (%s)", reason, sel.SelectedAppID)
+		d.logs.Infof("daemon", "", "muted indication %s but was obscured by another capture (%s)", reason, d.router.Current(ringID).SelectedAppID)
 	} else {
 		d.logs.Infof("daemon", "", "muted indication %s; selected ring baseline restored", reason)
 	}

@@ -208,7 +208,7 @@ func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode T
 		if mode != TouchNone || presentationID != "" {
 			return nil, fmt.Errorf("assistant-role captures take no mode or presentation")
 		}
-	case "display", "ring":
+	case "display", "ring", "indicator":
 		if mode != TouchNone {
 			return nil, fmt.Errorf("touch_mode must be unset for %s captures", resourceID)
 		}
@@ -225,6 +225,8 @@ func (r *Router) acquire(resourceID, appID, runID, presentationID string, mode T
 		want := presentations.Segment
 		if r.class(resourceID) == "ring" {
 			want = presentations.Ring
+		} else if r.class(resourceID) == "indicator" {
+			want = presentations.Indicator
 		}
 		if p.Kind != want {
 			return nil, fmt.Errorf("presentation %s is not valid for %s", presentationID, resourceID)
@@ -351,7 +353,7 @@ func (r *Router) recomputeSelection(resourceID string) Selection {
 		sel.Reason = "default"
 		return sel
 	}
-	if class != "display" && class != "ring" {
+	if class != "display" && class != "ring" && class != "indicator" {
 		sel.Reason = "not_routable"
 		return sel
 	}

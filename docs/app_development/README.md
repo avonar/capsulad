@@ -42,11 +42,16 @@ when told. The platform handles installation, sandboxing, identity, routing and 
 | Fat Capsula, jailbroken stock firmware (Capsule-14 operator-tested; Capsule-15 hardware-match gated, not verified) | `fat-capsula-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, aarch64, glibc 2.33. No Alpine path, segment display or built-in Clock. No known software-controlled microphone GPIO gate. Query resources rather than assuming availability. |
 | Capsula Mini, Amlogic A113X stock firmware | `amlogic-stock` | aarch64, **glibc 2.28**. Same framework contract; the clock panel's vendor ABI is unrecovered, so it reports `UNVERIFIED`. |
 | Capsula Mini, Amlogic A113X on Alpine Linux | `amlogic-alpine` | aarch64, musl. Package ABIs must contain `musl`; a glibc-linked native package is rejected at install/launch. |
-| Host simulator | `simulator` | Full virtual segment display, LED ring, five-key panel, microphone and speaker. Runs on a development host, accepts every package a device accepts. |
+| Host simulator | `simulator` | Full virtual segment display, LED ring, top indicator, five-key panel, microphone and speaker. Runs on a development host, accepts every package a device accepts. |
 
-On Fat Capsula, the ring resource uses only channels 1–36; the separate indicator has no
-runtime/app output contract. Microphone capture follows the normal policy requiring the
-visible routed ring and audible cue. These contracts do not establish end-to-end device output.
+On Fat Capsula, the ring resource uses only channels 1–36. The separate top
+indicator is the capture-only resource `light.indicator.top`: it has no default
+app and accepts raw RGB presentations from any app. The built-in Ring app can
+extend its rendered effect to it by one logical pixel. Mute, boot and direct app
+presentations on the indicator take priority over that extension, and its
+brightness follows the ring. Microphone capture follows the normal policy
+requiring the visible routed ring and audible cue. These contracts do not
+establish end-to-end device output.
 
 An Amlogic app sees the same framework contract as on the Rockchip unit; only the advertised
 subsystem backends and their status details differ. Do not assume a resource exists because the
@@ -68,6 +73,7 @@ Resource identifiers are stable across targets:
 |---|---|---|
 | `display.segment.front` | segment display | default app plus captures |
 | `light.ring.main` | LED ring | default app plus captures |
+| `light.indicator.top` | separate RGB indicator | capture only, no default app |
 | `touch.panel.main` | touch panel | default app plus captures |
 | `audio.input.microphone` | microphone | shared fan-out streams |
 | `audio.output.speaker` | speaker | shared mixed streams |

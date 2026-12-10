@@ -94,6 +94,7 @@ enum ResourceKind {
   RESOURCE_SENSOR = 6;
   RESOURCE_VOICE_ASSISTANT_ROLE = 7;
   RESOURCE_OTHER = 8;
+  RESOURCE_INDICATOR = 9;
 }
 
 enum ResourceRouting {
@@ -101,6 +102,7 @@ enum ResourceRouting {
   ROUTING_DEFAULT_WITH_CAPTURE = 1; // Display, ring, touch, assistant role.
   ROUTING_SHARED_STREAMS = 2;       // Speaker mixer and microphone fan-out.
   ROUTING_READ_ONLY = 3;            // Sensors, capability/state reads.
+  ROUTING_CAPTURE_ONLY = 4;         // Presentation resources with no default app.
 }
 
 message SegmentCapabilities {
@@ -111,6 +113,9 @@ message SegmentCapabilities {
 message RingCapabilities {
   uint32 pixel_count = 1;
   bool supports_rgb = 2;
+}
+message IndicatorCapabilities {
+  bool supports_rgb = 1;
 }
 
 message TouchCapabilities {
@@ -135,6 +140,7 @@ message ResourceInfo {
     SegmentCapabilities segment = 7;
     RingCapabilities ring = 8;
     TouchCapabilities touch = 9;
+    IndicatorCapabilities indicator = 10;
   }
 }
 message ListResourcesResponse {
@@ -348,6 +354,9 @@ message RgbPixel {
   uint32 blue = 3;
 }
 message RingFrame { repeated RgbPixel pixels = 1; }
+// IndicatorFrame drives a single separate RGB indicator. Channels are raw
+// 0-255 PWM values; the framework applies the routed hardware brightness.
+message IndicatorFrame { RgbPixel color = 1; }
 // Effect and face are CONTENT of an existing presentation, not new
 // resources or captures. The SDK method apply_effect() sends this update.
 message PresetValue {
@@ -379,6 +388,7 @@ message PresentationFrame {
     RingEffect ring_effect = 3;
     SegmentFace segment_face = 4;
     BlankPresentation blank = 5;
+    IndicatorFrame indicator = 6;
   }
 }
 enum PresetKind {

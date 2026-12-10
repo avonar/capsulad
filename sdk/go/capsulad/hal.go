@@ -197,6 +197,11 @@ func (p *Presentation) Ring(pixels []RGB) error {
 	return p.send(&presentationFrame{Ring: &ringFrame{Pixels: pixels}})
 }
 
+// Indicator sends one raw RGB colour to a separate indicator presentation.
+func (p *Presentation) Indicator(color RGB) error {
+	return p.send(&presentationFrame{Indicator: &indicatorFrame{Color: color}})
+}
+
 // Effect shows a built-in ring effect with named parameters.
 func (p *Presentation) Effect(effectID string, params map[string]any) error {
 	arguments, err := presetArgs(params)

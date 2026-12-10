@@ -34,6 +34,8 @@
         </div>
       </div>
       <small class="text-xs text-base-content/60" id="effect-hint">A static effect shows one solid colour; other effects sample the palette while animating.</small>
+      <label class="flex cursor-pointer items-center gap-2 text-sm"><input class="checkbox checkbox-sm" type="checkbox" id="extend-indicator"> <span>Extend this effect to the top indicator</span></label>
+      <small class="text-xs text-base-content/60">Appends one logical pixel to the rendered ring effect and shows it on the separate top indicator. Mute, boot and raw app presentations on that indicator still take priority.</small>
     </div>
   </section>
 
@@ -189,6 +191,7 @@
       adoptPalette(palette);
     }
     $('schedule-enabled').checked = jsonValue('schedule_enabled') === true;
+    $('extend-indicator').checked = jsonValue('extend_to_indicator') === true;
     if (!scheduleDirty.start) $('schedule-start').value = String(jsonValue('schedule_start') || '22:00');
     if (!scheduleDirty.end) $('schedule-end').value = String(jsonValue('schedule_end') || '07:00');
     renderStaticMode();
@@ -448,6 +451,12 @@
 
   $('schedule-enabled').addEventListener('change', () => {
     patch([{ key: 'schedule_enabled', valueJson: JSON.stringify(!!$('schedule-enabled').checked) }], (result) => {
+      if (!result.ok) applyState();
+    });
+  });
+
+  $('extend-indicator').addEventListener('change', () => {
+    patch([{ key: 'extend_to_indicator', valueJson: JSON.stringify(!!$('extend-indicator').checked) }], (result) => {
       if (!result.ok) applyState();
     });
   });

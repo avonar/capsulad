@@ -309,3 +309,64 @@ func TestChannelRingRejectsUntrustworthyOwnershipScan(t *testing.T) {
 		t.Fatal("vendor wrapper was not detected")
 	}
 }
+
+func TestFatIndicatorChannelsAndTriggerClaim(t *testing.T) {
+	root := t.TempDir()
+	makeChannelLEDs(t, root, 39)
+	for _, channel := range []int{37, 38, 39} {
+		trigger := filepath.Join(root, "sys/class/leds", "led"+strconv.Itoa(channel), "trigger")
+		if err := os.WriteFile(trigger, []byte("[default-on] none"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := ConfigFor(profile.RK3308FatStock)
+	cfg.RootPrefix = root
+	b, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	indicator := b.Indicator()
+	if indicator == nil || !indicator.Caps().SupportsRGB || indicator.ResourceID() != "light.indicator.top" {
+		t.Fatalf("unexpected indicator: %v", indicator)
+	}
+	cases := []struct {
+		color backend.RGB
+		want  [3]string
+	}{
+		{backend.RGB{R: 255}, [3]string{"255", "0", "0"}},
+		{backend.RGB{G: 255}, [3]string{"0", "255", "0"}},
+		{backend.RGB{B: 255}, [3]string{"0", "0", "255"}},
+		{backend.RGB{R: 255, G: 255, B: 255}, [3]string{"255", "255", "255"}},
+	}
+	for _, tc := range cases {
+		if err := indicator.WriteIndicator(backend.IndicatorFrame{Color: tc.color, Brightness: 1}); err != nil {
+			t.Fatal(err)
+		}
+		for i, channel := range []int{37, 38, 39} {
+			if got := readChannel(t, root, channel); got != tc.want[i] {
+				t.Fatalf("color %v channel %d = %q, want %q", tc.color, channel, got, tc.want[i])
+			}
+			got, err := os.ReadFile(filepath.Join(root, "sys/class/leds", "led"+strconv.Itoa(channel), "trigger"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "none" {
+				t.Fatalf("channel %d trigger = %q, want none", channel, got)
+			}
+		}
+	}
+	if err := indicator.WriteIndicator(backend.IndicatorFrame{Color: backend.RGB{R: 255, G: 255, B: 255}, Brightness: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+	for _, channel := range []int{37, 38, 39} {
+		if got := readChannel(t, root, channel); got != "127" {
+			t.Fatalf("half-brightness channel %d = %q, want 127", channel, got)
+		}
+	}
+	for channel := 1; channel <= 36; channel++ {
+		if got := readChannel(t, root, channel); got != "77" {
+			t.Fatalf("ring channel %d changed to %q", channel, got)
+		}
+	}
+}

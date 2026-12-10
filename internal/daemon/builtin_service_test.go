@@ -111,17 +111,22 @@ func TestRingUpdateSettingsValidatesAndPreservesUnrelatedFields(t *testing.T) {
 	req := &ringv1.UpdateSettingsRequest{
 		ExpectedRevision: storeRev,
 		Values: &ringv1.RingSettings{
-			Effect:  "static",
-			Palette: "#FF0000",
+			Effect:            "static",
+			Palette:           "#FF0000",
+			ExtendToIndicator: true,
 		},
-		UpdateFields: []string{"effect", "palette"},
+		UpdateFields: []string{"effect", "palette", "extend_to_indicator"},
 	}
 	snap, err := app.updateSettings(context.Background(), req)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if snap.GetValues().GetEffect() != "static" || snap.GetValues().GetPalette() != "#FF0000" {
+	if snap.GetValues().GetEffect() != "static" || snap.GetValues().GetPalette() != "#FF0000" ||
+		!snap.GetValues().GetExtendToIndicator() {
 		t.Fatalf("updated = %+v", snap.GetValues())
+	}
+	if !d.ringIndicatorExtend.Load() {
+		t.Fatal("indicator extension was not applied")
 	}
 	if snap.GetRevision() != storeRev+1 {
 		t.Fatalf("revision = %d, want %d", snap.GetRevision(), storeRev+1)

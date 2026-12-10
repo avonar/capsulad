@@ -159,13 +159,15 @@ an invocation instead of a second process; inspect that run. If the launch fails
    mask of `0` and a black ring frame are valid content but invisible; `BlankPresentation` is
    valid and deliberately blank.
 2. **The app is not the configured default and holds no capture.** Set the default app for the
-   resource in the Web UI, or acquire a capture referencing this presentation.
-3. **Another capture is newer.** Display and ring select the newest acquired capture whose
-   presentation is ready. Release yours or accept the selection change.
+   resource in the Web UI, or acquire a capture referencing this presentation. The top indicator
+   has no default app, so it always needs a capture.
+3. **Another capture is newer.** Display, ring and indicator select the newest acquired capture
+   whose presentation is ready. Release yours or accept the selection change.
 4. **Brightness is zero.** Check the resource's brightness and `brightness_mode`. A zero effective
-   brightness also disables microphone indication.
+   brightness also disables microphone indication. The indicator follows the ring's brightness.
 5. **Wrong resource kind.** Segment frames require `display.segment.front`; ring frames require
-   `light.ring.main`. A mismatched payload is `INVALID_ARGUMENT`.
+   `light.ring.main`; indicator frames require `light.indicator.top`. A mismatched payload is
+   `INVALID_ARGUMENT`.
 6. **A newer capture is unready.** An unready newer capture is skipped; the previous ready capture
    stays selected. Fix content readiness rather than reordering captures.
 7. **The run exited.** Process exit closes every presentation it owned.

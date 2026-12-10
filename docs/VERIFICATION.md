@@ -807,12 +807,40 @@ This does not certify other revisions or cover every gesture, audio route, insta
 recovery path, or subsequent build.
 
 Operator observations establish EV_SW bit 4 = 0 muted and 1 unmuted; a clockwise
-twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a separate G/R/B
+twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a separate R/G/B
 indicator (`led37`–`led39`); and normalized touch `x = rawY`, `y = 1 - rawX`.
 The mappings are assumed for hardware-matched Capsule-15, not device-verified there.
 The framework fails closed on unknown switch state and keeps software mute independent.
 There is no built-in Clock on Fat and no known software-controlled microphone GPIO gate.
 No published release is claimed.
+
+**Separate indicator sweep (Capsule-14, digital write + operator visual).**
+`tools/fat-led-sweep.sh` drove the AW2013 LED-class channels with trigger `none` at
+brightness 0, 64 and 255. The operator observed red for `led37`, green for `led38` and
+blue for `led39`, plus neutral white with a slight blue cast when all three matched. The
+run reported no failed writes and restored the original brightness and trigger. No process
+held `/dev/led_multi_ctrl` while the framework ran. This establishes channel order and the
+public sysfs path; it is not a photometric measurement, a boot-state test, or proof against
+a concurrent writer.
+
+**Top indicator application path (host, simulator).** The framework advertises
+`light.indicator.top` as a capture-only `RESOURCE_INDICATOR` with raw RGB
+`PresentationFrame.indicator` content and no default app or presets. Host tests cover the
+resource and capabilities, indicator frame conversion, sysfs channel order and trigger
+claim, routing selection, the red microphone-mute indication and its release, the boot fade
+envelope, and the Ring app's `extend_to_indicator` mirror of the extra rendered pixel
+(`TestFatIndicatorChannelsAndTriggerClaim`, `TestIndicatorSystemPresentationWritesColor`,
+`TestMicMuteLightsIndicatorRedAndReleases`, `TestRingAppExtensionMirrorsExtraPixel`,
+`TestStartupIndicatorFollowsRingEnvelope`). The indicator follows the ring brightness.
+This is host evidence; no deployed daemon or optical output for this path has been
+recorded, and Capsule-15 remains unverified.
+
+**Indicator backend writer (Capsule-14, digital read-back).** A cross-compiled
+`TestLiveIndicator` from `internal/backend/rockchip` drove the real LED-class channels with
+the framework's `channelIndicator` writer and read each `brightness` attribute back. Red,
+green, blue, white and off all matched the submitted channel values with no write error.
+This exercises the production pwrite path and trigger claim on the device; it is not a
+deployed daemon/API run, an optical measurement, or a boot-state test.
 
 **Stock microphone mute (Capsule-14, digital capture).** The operator streamed mono S16LE
 at 16 kHz from the stock PulseAudio `speex` source with `parec` and measured sample peaks.

@@ -301,11 +301,12 @@ func (b *Backend) Info() backend.DeviceInfo   { return b.info }
 func (b *Backend) Capabilities() []backend.SubsystemStatus {
 	return append([]backend.SubsystemStatus(nil), b.caps...)
 }
-func (b *Backend) Segment() backend.SegmentDevice { return b.seg }
-func (b *Backend) Ring() backend.RingDevice       { return b.ring }
-func (b *Backend) Audio() backend.AudioDevice     { return b.audio }
-func (b *Backend) Touch() backend.TouchDevice     { return b.touch }
-func (b *Backend) Sensors() backend.Sensors       { return b.sensors }
+func (b *Backend) Segment() backend.SegmentDevice     { return b.seg }
+func (b *Backend) Ring() backend.RingDevice           { return b.ring }
+func (b *Backend) Indicator() backend.IndicatorDevice { return nil }
+func (b *Backend) Audio() backend.AudioDevice         { return b.audio }
+func (b *Backend) Touch() backend.TouchDevice         { return b.touch }
+func (b *Backend) Sensors() backend.Sensors           { return b.sensors }
 
 func (b *Backend) Close() error {
 	if c, ok := b.ring.(interface{ Close() error }); ok {

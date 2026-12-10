@@ -81,21 +81,23 @@ func emptyDash(s string) string {
 }
 
 type lastWrite struct {
-	cells        []uint16
-	pixels       []backend.RGB
-	blankCells   []uint16
-	blankPixels  []backend.RGB
-	stockPixels  [12]backend.RGB
-	stockLast    [12]backend.RGB
-	colonTop     bool
-	colonBottom  bool
-	brightness   float64
-	presentation string
-	updateNS     uint64
-	capture      string
-	valid        bool
-	errAt        time.Time
-	traceAt      time.Time
+	cells          []uint16
+	pixels         []backend.RGB
+	indicatorColor backend.RGB
+	indicatorSet   bool
+	blankCells     []uint16
+	blankPixels    []backend.RGB
+	stockPixels    [12]backend.RGB
+	stockLast      [12]backend.RGB
+	colonTop       bool
+	colonBottom    bool
+	brightness     float64
+	presentation   string
+	updateNS       uint64
+	capture        string
+	valid          bool
+	errAt          time.Time
+	traceAt        time.Time
 }
 
 // ringSubmission identifies exactly the routed content and brightness that
@@ -162,7 +164,8 @@ func (d *Daemon) wakeOutput(resourceID string) {
 	if resourceID != "" {
 		info := d.resources[resourceID]
 		if info == nil || (info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING &&
-			info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY) {
+			info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY &&
+			info.Kind != frameworkv1.ResourceKind_RESOURCE_INDICATOR) {
 			return
 		}
 	}
@@ -214,11 +217,13 @@ func (d *Daemon) outputLoop() {
 		if d.stockVolume != nil && d.advanceStockVolume(renderedAt) {
 			next = interval
 		}
+		loopNow := d.clock.NowNS()
 		for _, info := range d.resources {
 			var (
-				key  string
-				seg  backend.SegmentDevice
-				ring backend.RingDevice
+				key       string
+				seg       backend.SegmentDevice
+				ring      backend.RingDevice
+				indicator backend.IndicatorDevice
 			)
 			switch info.Kind {
 			case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
@@ -227,14 +232,26 @@ func (d *Daemon) outputLoop() {
 			case frameworkv1.ResourceKind_RESOURCE_LED_RING:
 				ring = d.dev.Ring()
 				key = info.ResourceId
+			case frameworkv1.ResourceKind_RESOURCE_INDICATOR:
+				indicator = d.dev.Indicator()
+				key = info.ResourceId
 			default:
 				continue
 			}
-			if seg == nil && ring == nil {
+			if seg == nil && ring == nil && indicator == nil {
 				continue
 			}
 			b, present := d.effectiveBrightness(key)
-			if !present {
+			if indicator != nil {
+				// The top indicator has no brightness setting of its own; it
+				// follows the ring so both light surfaces dim together.
+				b = 1
+				if ringID := d.ringResourceID(); ringID != "" {
+					if level, ok := d.effectiveBrightness(ringID); ok {
+						b = level
+					}
+				}
+			} else if !present {
 				b = 1 // missing entries default to full brightness
 			}
 			sel := d.router.Current(info.ResourceId)
@@ -290,7 +307,7 @@ func (d *Daemon) outputLoop() {
 					if p.Animated() {
 						next = interval
 					}
-					pixels, rendered = p.RenderRing(ring.Caps(), d.clock.NowNS())
+					pixels, rendered = p.RenderRing(ring.Caps(), loopNow)
 				}
 				if !rendered {
 					if lw.blankPixels == nil {
@@ -328,6 +345,33 @@ func (d *Daemon) outputLoop() {
 					lw.pixels = pixels
 				}
 			}
+			if indicator != nil {
+				var color backend.RGB
+				var rendered bool
+				if p != nil {
+					color, rendered = p.RenderIndicator()
+				}
+				if !rendered {
+					color = backend.RGB{}
+					if p == nil && d.ringIndicatorExtend.Load() {
+						color, _ = d.indicatorExtensionColor(loopNow)
+					}
+				}
+				if !ownershipChanged && !brightnessChanged && lw.indicatorSet && lw.indicatorColor == color {
+					continue
+				}
+				if err := indicator.WriteIndicator(backend.IndicatorFrame{Color: color, Brightness: b}); err != nil {
+					lw.valid = false
+					lw.indicatorSet = false
+					if next == 0 {
+						next = 250 * time.Millisecond
+					}
+					d.logWriteError(lw, info.ResourceId, err)
+					continue
+				}
+				lw.indicatorColor = color
+				lw.indicatorSet = true
+			}
 			lw.valid = true
 			lw.brightness = b
 			lw.updateNS = updateNS
@@ -337,7 +381,11 @@ func (d *Daemon) outputLoop() {
 			// the normal rotating log remains bounded on the device.
 			if ownershipChanged || brightnessChanged || (d.cfg.OutputTrace && time.Since(lw.traceAt) >= 250*time.Millisecond) {
 				lw.traceAt = time.Now()
-				if ring != nil {
+				if indicator != nil {
+					d.logs.Infof("output", sel.SelectedAppID,
+						"%s wrote presentation=%s capture=%s brightness=%.4f color=%v",
+						key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.indicatorColor)
+				} else if ring != nil {
 					d.logs.Infof("output", sel.SelectedAppID,
 						"%s wrote presentation=%s capture=%s brightness=%.4f pixels=%v",
 						key, emptyDash(sel.SelectedPresentation), emptyDash(sel.SelectedCaptureID), b, lw.pixels)
@@ -361,6 +409,44 @@ func (d *Daemon) logWriteError(lw *lastWrite, resourceID string, err error) {
 	}
 	lw.errAt = time.Now()
 	d.logs.Warnf("output", "", "write %s failed: %v", resourceID, err)
+}
+
+// setRingIndicatorExtend toggles the Ring app's indicator extension and wakes
+// the output loop so the change applies immediately.
+func (d *Daemon) setRingIndicatorExtend(on bool) {
+	d.ringIndicatorExtend.Store(on)
+	d.wakeOutput("")
+}
+
+// indicatorExtensionColor renders one pixel beyond the advertised ring
+// geometry for the built-in Ring app's selected baseline. The extra pixel is
+// shown on the top indicator when that resource has no selected presentation
+// of its own. Other ring owners are not mirrored.
+func (d *Daemon) indicatorExtensionColor(nowNS uint64) (backend.RGB, bool) {
+	ringID := d.ringResourceID()
+	if ringID == "" || d.dev == nil {
+		return backend.RGB{}, false
+	}
+	ring := d.dev.Ring()
+	if ring == nil {
+		return backend.RGB{}, false
+	}
+	sel := d.router.Current(ringID)
+	if sel.SelectedAppID != ringAppID || sel.SelectedPresentation == "" {
+		return backend.RGB{}, false
+	}
+	p, ok := d.pres.Get(sel.SelectedPresentation)
+	if !ok || p == nil {
+		return backend.RGB{}, false
+	}
+	caps := ring.Caps()
+	pixels, rendered := p.RenderRing(backend.RingCaps{
+		PixelCount: caps.PixelCount + 1, SupportsRGB: caps.SupportsRGB,
+	}, nowNS)
+	if !rendered || len(pixels) <= caps.PixelCount {
+		return backend.RGB{}, false
+	}
+	return pixels[caps.PixelCount], true
 }
 
 // indicationActive implements the microphone watchdog's visible-indication

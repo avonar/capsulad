@@ -9,11 +9,12 @@ the behavioral contract.
 |---|---|---|---|
 | `display.segment.front` | segment display | default app plus captures | any app |
 | `light.ring.main` | LED ring | default app plus captures | any app |
+| `light.indicator.top` | separate RGB indicator | capture only, no default app | any app |
 | `touch.panel.main` | `up/down/left/right/center` functional key contract | captures only | no presentations |
 | `role.voice_assistant` | assistant role | captures only | no presentations |
 
 Discover what the device actually offers with `DeviceService.ListResources`. A resource that is
-absent has no backend; do not assume a display, ring or panel exists.
+absent has no backend; do not assume a display, ring, indicator or panel exists.
 
 ## Presentation stream
 
@@ -32,9 +33,9 @@ replace the presentation's content in place; they do not create new resources.
 
 | Request / event | Fields | Rules |
 |---|---|---|
-| `OpenPresentation` | `resource_id` | Required. Only a segment or ring resource accepts it. |
+| `OpenPresentation` | `resource_id` | Required. Only a segment, ring or indicator resource accepts it. |
 | `PresentationReady` | `presentation_id`, `resource_id`, `has_valid_frame` | Sent immediately after open, before any content. `presentation_id` is runtime-only. |
-| `PresentationFrame` | one of `segment`, `ring`, `ring_effect`, `segment_face`, `blank` | Content must match the resource kind. |
+| `PresentationFrame` | one of `segment`, `ring`, `ring_effect`, `segment_face`, `indicator`, `blank` | Content must match the resource kind. |
 | `ClosePresentation` | — | Releases the presentation and every capture that references it. |
 | `PresentationVisibility` | `visible`, `reason` | `reason` is diagnostic: `routing: <cause>`, `closed`, `already selected`. |
 
@@ -46,6 +47,7 @@ replace the presentation's content in place; they do not create new resources.
 | `RingFrame` | `pixels[{red, green, blue}]` | Each channel is clamped to 0–255. Mini and Fat have 12 pixels; extra pixels are dropped and missing pixels stay dark. |
 | `RingEffect` | `effect_id`, `arguments[{name, value}]` | The ID must be a built-in ring effect returned by `ListPresets`; arguments are validated against its typed parameters. |
 | `SegmentFace` | `face_id`, `arguments` | The ID must be a built-in segment face returned by `ListPresets`. |
+| `IndicatorFrame` | `color{red, green, blue}` | Raw 0–255 PWM channels for `light.indicator.top`. The framework applies the ring's routed brightness. An indicator has no presets; `ListPresets` returns an empty list. |
 | `BlankPresentation` | — | Explicit blank. It counts as valid content. |
 
 On both Mini and Fat, physical pixel 0 is centered at 12:30, exactly 15° clockwise from
@@ -122,6 +124,13 @@ A ring frame and a built-in effect on the same presentation lifetime:
 → {"frame":{"ringEffect":{"effectId":"system.ring.spinner","arguments":[{"name":"color","value":{"color":{"red":0,"green":255,"blue":128}}},{"name":"speed","value":{"number":1.5}}]}}}
 ```
 
+A raw frame on the separate top indicator:
+
+```json
+→ {"open":{"resourceId":"light.indicator.top"}}
+→ {"frame":{"indicator":{"color":{"red":0,"green":0,"blue":255}}}}
+```
+
 ## Captures and routing priority
 
 A capture is a **temporary routing selection**, not a permission. `RoutingService.Capture` is a
@@ -130,8 +139,8 @@ stream is cancelled, the capture is released, or its presentation/run disappears
 
 | Request field | Meaning |
 |---|---|
-| `resource_id` | Required. Segment, ring, touch or assistant role. |
-| `presentation_id` | Required for segment/ring and must be owned by the caller's run. Must be empty for touch and assistant role. |
+| `resource_id` | Required. Segment, ring, indicator, touch or assistant role. |
+| `presentation_id` | Required for segment/ring/indicator and must be owned by the caller's run. Must be empty for touch and assistant role. |
 | `touch_mode` | Required and non-`TOUCH_CAPTURE_MODE_UNSPECIFIED` for touch; must be `TOUCH_CAPTURE_MODE_UNSPECIFIED` (or absent) for every other resource. |
 
 ```json
@@ -145,15 +154,23 @@ stream is cancelled, the capture is released, or its presentation/run disappears
 `acquired_monotonic_ns`, `selected`, `ready`, `touch_mode`. `ready` is true only when the
 referenced presentation has valid content.
 
-Selection rules for display and ring, in priority order:
+Selection rules for display, ring and indicator, in priority order:
 
 1. The **newest acquired eligible live capture** wins. A capture whose presentation has no valid
    content is skipped; an older ready capture stays selected.
 2. With no eligible capture, the configured default app's baseline presentation wins. Only the
-   default app's earliest eligible presentation is used as its baseline.
+   default app's earliest eligible presentation is used as its baseline. The indicator has no
+   default app, so this tier does not apply to it.
 3. With no default, a ready framework fallback presentation owned by `capsulad.system` wins (for
    example a volume overlay).
 4. Otherwise nothing is selected (`selected_app_id` empty) and the resource is dark.
+
+The top indicator additionally falls back to the built-in Ring app's effect
+extension when it has no selected presentation of its own: the rendered ring
+effect is evaluated with one extra logical pixel and that pixel is shown on the
+indicator. Mute and boot cues are ordinary system captures and therefore win
+over the extension. Its brightness follows the ring resource; it has no
+independent brightness setting.
 
 For touch and the assistant role the **newest capture** wins; with no capture, the framework
 keeps the panel (`selected_capture_id` empty).

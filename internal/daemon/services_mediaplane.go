@@ -250,6 +250,14 @@ func contentFromProto(frame *frameworkv1.PresentationFrame, kind presentations.K
 			px = append(px, backend.RGB{R: clamp8(c.Red), G: clamp8(c.Green), B: clamp8(c.Blue)})
 		}
 		return presentations.RingFrame(px), nil
+	case *frameworkv1.PresentationFrame_Indicator:
+		if kind != presentations.Indicator {
+			return presentations.Content{}, fmt.Errorf("indicator frames are only valid on indicator presentations")
+		}
+		color := p.Indicator.GetColor()
+		return presentations.IndicatorFrame(backend.RGB{
+			R: clamp8(color.GetRed()), G: clamp8(color.GetGreen()), B: clamp8(color.GetBlue()),
+		}), nil
 	case *frameworkv1.PresentationFrame_RingEffect:
 		if kind != presentations.Ring {
 			return presentations.Content{}, fmt.Errorf("ring effects are only valid on ring presentations")
@@ -327,6 +335,8 @@ func (s *presentationService) ListPresets(ctx context.Context, req *frameworkv1.
 				kind = presets.KindRingEffect
 			case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
 				kind = presets.KindSegmentFace
+			case frameworkv1.ResourceKind_RESOURCE_INDICATOR:
+				return &frameworkv1.ListPresentationPresetsResponse{}, nil
 			default:
 				return nil, status.Error(codes.NotFound, "resource does not accept presentations")
 			}

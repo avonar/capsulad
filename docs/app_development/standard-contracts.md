@@ -210,6 +210,7 @@ does not reset the baseline presentation.
 | `speed` | float | `[0.1,4]`. |
 | `schedule_enabled` | bool | Enables the active window. |
 | `schedule_start`, `schedule_end` | string | `HH:MM` in the device timezone. The window may cross midnight; equal bounds mean all day. |
+| `extend_to_indicator` | bool | Append one logical pixel to the rendered effect and show it on `light.indicator.top`. Raw indicator presentations, mute and boot cues take priority. |
 
 `RingSettingsSnapshot` = `{revision, values:RingSettings}`.
 `UpdateSettingsRequest` = `{expected_revision, values:RingSettings, update_fields[]}`. Only the
@@ -225,6 +226,7 @@ listed paths change; a stale revision is `ABORTED`; validation matches generic a
 | `settings_revision` | uint64 | Revision the rendering reflects. |
 | `schedule_enabled`, `schedule_start`, `schedule_end` | matching types | Schedule as configured. |
 | `pixel_count` | uint32 | Pixel count from the advertised ring capability. |
+| `extend_to_indicator` | bool | Whether the effect extension is enabled. |
 
 ### Palette grammar
 

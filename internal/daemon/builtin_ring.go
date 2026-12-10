@@ -43,6 +43,7 @@ type builtinRing struct {
 	gradient   ringpalette.Gradient
 	brightness float64
 	speed      float64
+	extend     bool
 
 	// The optional active window is local wall-clock time. Outside it the app
 	// keeps its normal baseline presentation but presents an explicit blank
@@ -213,6 +214,7 @@ func (r *builtinRing) stop() {
 	r.runGen++
 	r.settingsLoaded = false
 	r.settingsRevision = 0
+	r.extend = false
 	cancel := r.cancel
 	r.cancel = nil
 	pres := r.pres
@@ -230,6 +232,7 @@ func (r *builtinRing) stop() {
 	}
 	r.mu.Unlock()
 	r.settingsMu.Unlock()
+	r.d.setRingIndicatorExtend(false)
 	if cancel != nil {
 		cancel()
 	}
@@ -295,6 +298,7 @@ func (r *builtinRing) applySettingsGen(gen, revision uint64, values []settings.A
 	r.mu.Lock()
 	effect, palette := r.effect, r.palette
 	brightness, speed := r.brightness, r.speed
+	extend := r.extend
 	scheduleEnabled := r.scheduleEnabled
 	activeFrom, activeUntil := r.activeFrom, r.activeUntil
 	r.mu.Unlock()
@@ -312,6 +316,10 @@ func (r *builtinRing) applySettingsGen(gen, revision uint64, values []settings.A
 	}
 	if decodeSetting(values, "speed", &rate) {
 		speed = clampRange(rate, 0.1, 4)
+	}
+	var extendOn bool
+	if decodeSetting(values, "extend_to_indicator", &extendOn) {
+		extend = extendOn
 	}
 	var enabled bool
 	if decodeSetting(values, "schedule_enabled", &enabled) {
@@ -347,10 +355,12 @@ func (r *builtinRing) applySettingsGen(gen, revision uint64, values []settings.A
 	r.effect, r.palette = effect, palette
 	r.gradient = parsed
 	r.brightness, r.speed = brightness, speed
+	r.extend = extend
 	r.scheduleEnabled = scheduleEnabled
 	r.activeFrom, r.activeUntil = activeFrom, activeUntil
 	r.mu.Unlock()
 	r.settingsMu.Unlock()
+	r.d.setRingIndicatorExtend(extend)
 	r.refreshSchedule()
 	r.signalSchedule()
 	r.notifySettings()
@@ -760,6 +770,8 @@ func (r *builtinRing) updateSettings(ctx context.Context, req *ringv1.UpdateSett
 			changes = append(changes, settings.Change{Key: field, Value: float64(values.GetBrightness())})
 		case "speed":
 			changes = append(changes, settings.Change{Key: field, Value: float64(values.GetSpeed())})
+		case "extend_to_indicator":
+			changes = append(changes, settings.Change{Key: field, Value: values.GetExtendToIndicator()})
 		case "schedule_enabled":
 			changes = append(changes, settings.Change{Key: field, Value: values.GetScheduleEnabled()})
 		case "schedule_start":
@@ -868,13 +880,14 @@ func (r *builtinRing) stateSnapshotLocked() *ringv1.RingState {
 	return &ringv1.RingState{
 		Effect: r.effect, Palette: r.palette,
 		Brightness: float32(r.brightness), Speed: float32(r.speed),
-		PresentationId:   r.presentationIDLocked(),
-		Active:           r.active,
-		SettingsRevision: r.settingsRevision,
-		ScheduleEnabled:  r.scheduleEnabled,
-		ScheduleStart:    formatClockTime(r.activeFrom),
-		ScheduleEnd:      formatClockTime(r.activeUntil),
-		PixelCount:       r.pixelCount,
+		PresentationId:    r.presentationIDLocked(),
+		Active:            r.active,
+		SettingsRevision:  r.settingsRevision,
+		ScheduleEnabled:   r.scheduleEnabled,
+		ScheduleStart:     formatClockTime(r.activeFrom),
+		ScheduleEnd:       formatClockTime(r.activeUntil),
+		PixelCount:        r.pixelCount,
+		ExtendToIndicator: r.extend,
 	}
 }
 
@@ -884,9 +897,10 @@ func (r *builtinRing) settingsSnapshotLocked() *ringv1.RingSettingsSnapshot {
 		Values: &ringv1.RingSettings{
 			Effect: r.effect, Palette: r.palette,
 			Brightness: float32(r.brightness), Speed: float32(r.speed),
-			ScheduleEnabled: r.scheduleEnabled,
-			ScheduleStart:   formatClockTime(r.activeFrom),
-			ScheduleEnd:     formatClockTime(r.activeUntil),
+			ScheduleEnabled:   r.scheduleEnabled,
+			ScheduleStart:     formatClockTime(r.activeFrom),
+			ScheduleEnd:       formatClockTime(r.activeUntil),
+			ExtendToIndicator: r.extend,
 		},
 	}
 }

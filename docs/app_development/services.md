@@ -87,12 +87,12 @@ is authoritative in the protocol, but apps whose native runtime predates this fi
 | Field | Type | Meaning |
 |---|---|---|
 | `resource_id` | string | Stable identifier, for example `display.segment.front`. |
-| `kind` | enum | `RESOURCE_SEGMENT_DISPLAY`, `RESOURCE_LED_RING`, `RESOURCE_TOUCH`, `RESOURCE_AUDIO_INPUT`, `RESOURCE_AUDIO_OUTPUT`, `RESOURCE_SENSOR`, `RESOURCE_VOICE_ASSISTANT_ROLE`, `RESOURCE_OTHER`. |
-| `routing` | enum | `ROUTING_DEFAULT_WITH_CAPTURE`, `ROUTING_SHARED_STREAMS` or `ROUTING_READ_ONLY`. |
+| `kind` | enum | `RESOURCE_SEGMENT_DISPLAY`, `RESOURCE_LED_RING`, `RESOURCE_INDICATOR`, `RESOURCE_TOUCH`, `RESOURCE_AUDIO_INPUT`, `RESOURCE_AUDIO_OUTPUT`, `RESOURCE_SENSOR`, `RESOURCE_VOICE_ASSISTANT_ROLE`, `RESOURCE_OTHER`. |
+| `routing` | enum | `ROUTING_DEFAULT_WITH_CAPTURE`, `ROUTING_SHARED_STREAMS`, `ROUTING_READ_ONLY` or `ROUTING_CAPTURE_ONLY`. |
 | `available` | bool | Usable now. |
 | `features` | string[] | Backend and framework hints, for example `fanout`, `preroll`, `mixing`, `ducking`, `unit:°C`, `backend_unverified`. |
 | `backend_name` | string | Diagnostics only; never assume its ABI. |
-| `segment` / `ring` / `touch` | oneof details | `SegmentCapabilities{digit_count, supports_colon, supports_decimal_points}`, `RingCapabilities{pixel_count, supports_rgb}`, `TouchCapabilities{partial_gestures_available, full_raw_available, coordinates_available, pressure_available, semantic_gestures[], full_panel_available}`. |
+| `segment` / `ring` / `touch` / `indicator` | oneof details | `SegmentCapabilities{digit_count, supports_colon, supports_decimal_points}`, `RingCapabilities{pixel_count, supports_rgb}`, `TouchCapabilities{partial_gestures_available, full_raw_available, coordinates_available, pressure_available, semantic_gestures[], full_panel_available}`, `IndicatorCapabilities{supports_rgb}`. |
 
 `ListResourcesResponse` adds `revision` (uint64). `ResourceChange` carries `revision`,
 `resource` and `removed`.
@@ -163,7 +163,7 @@ other fields saves the whole settings snapshot before returning.
 | Field | Type | Rule |
 |---|---|---|
 | `resource_id` | string | Required. |
-| `presentation_id` | string | Required for display/ring; must be the caller's own presentation of the matching kind. Must be empty for touch and assistant-role. |
+| `presentation_id` | string | Required for display/ring/indicator; must be the caller's own presentation of the matching kind. Must be empty for touch and assistant-role. |
 | `touch_mode` | enum | Required for touch; must be `TOUCH_CAPTURE_MODE_UNSPECIFIED` otherwise. `TOUCH_PARTIAL_GESTURES` keeps the system volume and microphone gestures; `TOUCH_FULL_RAW` suspends all default touch controls. |
 
 `CaptureInfo` = `{capture_id, resource_id, app_id, run_id, presentation_id,
@@ -193,13 +193,14 @@ non-touch resource `INVALID_ARGUMENT`; full capture on a panel without full supp
 
 `PresentationRequest` is a oneof: `open{resource_id}`, `frame{...}`, `close{}`. The first
 message must be `open`. `PresentationFrame` is a oneof `segment`, `ring`, `ring_effect`,
-`segment_face`, `blank`. `PresentationEvent` is a oneof `ready{presentation_id, resource_id,
+`segment_face`, `indicator`, `blank`. `PresentationEvent` is a oneof `ready{presentation_id, resource_id,
 has_valid_frame}` or `visibility{visible, reason}`.
 
 `ListPresets` takes `{resource_id}` and returns `presets[]` of
 `{preset_id, kind, display_name, description, parameters[], supported_resource_ids}`; `kind` is
 `PRESET_RING_EFFECT` or `PRESET_SEGMENT_FACE`, and each parameter is
-`{name, description, value_type, default_value, min?, max?}`.
+`{name, description, value_type, default_value, min?, max?}`. An indicator resource accepts
+presentations but has no presets; its response is an empty list.
 
 ## AudioService
 

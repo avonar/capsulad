@@ -130,7 +130,7 @@ Detailed LED and display evidence is owned by the sibling document:
 observations kept here: `/dev/topleds` is absent, the SPI controller is disabled,
 `/dev/led_multi_ctrl` exists, a separate AW2013 3-channel controller is
 present, and no segment display is present. Operator observations establish a 12-pixel
-clockwise G/R/B ring and separate G/R/B indicator; see the sibling evidence for pixel
+clockwise G/R/B ring and separate R/G/B indicator; see the sibling evidence for pixel
 zero and channel order. Gamma and framework driver output remain unverified.
 
 ## Audio

@@ -3,8 +3,9 @@
 Scope: stock-state probe evidence and subsequent operator observations on one Capsule-14.
 The original probes were read-only against an authorized USB serial (referred to below as
 `$FAT_ADB_SERIAL`); the ADB-reported `Nexus_4`/`occam`/`mako` alias is not trusted.
-A network ADB endpoint was present and was reconnected after the USB device dropped; no
-device reads were intentionally performed against it.
+A network ADB endpoint was present and was reconnected after the USB device dropped; the
+original probes did not read through it. A later operator-led indicator sweep used that
+endpoint after confirming the `rockchip,rk3308-evb-dmic-pdm-v13` compatible string.
 
 Proof levels used below: `probe` (kernel/device state), `vendor` (stock vendor payload or FD),
 `inference` (backend/reuse reasoning), `unverified` (not yet measured).
@@ -24,11 +25,15 @@ Subsequent operator calibration identified `led1`–`led36` as twelve clockwise 
 each consecutive triplet ordered green, red, blue. The physical LED centers are offset exactly
 15° clockwise from 12:00: pixel 0 is at 12:30, and 12:00 lies between pixels 11 and 0
 (channels 7–9 and 10–12). Pixel 0 is channels 10–12 and subsequent pixels advance clockwise,
-wrapping after 34–36 to 1–3. The separate indicator has `led37` = green, `led38` = red
-and `led39` = blue. The ring driver writes only channels 1–36; there is no runtime/app
-output contract or inferred mute indication for the separate indicator. These are physical
-observations, not photometric measurements or proof of framework driver output. The same
-mapping is assumed for hardware-matched Capsule-15, but has not been device-verified there.
+wrapping after 34–36 to 1–3. A direct LED-class sweep (brightness 0, 64 and 255 with
+trigger `none`) showed the separate indicator as `led37` = red, `led38` = green and
+`led39` = blue. Equal channel values appeared neutral white with a slight blue cast to the
+operator. An earlier calibration had `led37`/`led38` reversed; the sweep contradicted it.
+The ring driver writes only channels 1–36. The separate indicator is exposed as
+`light.indicator.top`; the framework drives it red for microphone mute and follows the
+boot ring introduction, and apps may present raw RGB to it. These are physical observations,
+not photometric measurements or proof of framework driver output. The same mapping is assumed
+for hardware-matched Capsule-15, but has not been device-verified there.
 
 ## Stock-state / kernel / proc / config evidence (probe)
 
@@ -39,7 +44,7 @@ mapping is assumed for hardware-matched Capsule-15, but has not been device-veri
 | Node | Compatible | Address | Children | Role (inference) |
 |---|---|---|---|---|
 | `led-controller@3c` | `issi,is31fl3236` | `0x3c` | `led@1` .. `led@36` (36 channels) | Ring: twelve G/R/B triplets (operator observation) |
-| `led-controller@45` | `awinic,aw2013` | `0x45` | `led@37` .. `led@39` (3 channels) | Separate G/R/B indicator (operator observation) |
+| `led-controller@45` | `awinic,aw2013` | `0x45` | `led@37` .. `led@39` (3 channels) | Separate R/G/B indicator (operator observation) |
 
 `/proc/device-tree/spi@ff120000` is `status = disabled`; there is no WS2812B SPI chain and no
 `/dev/topleds` node on this unit. This is a real platform difference from Capsula Mini, which
@@ -186,8 +191,8 @@ is separate physical feedback, not an optical capture of the stock effect.
 For framework ring progress, entries 0–11 therefore map in order to calibrated
 logical pixels 0–11 and entry 12 is omitted as the wrap companion. This
 deliberately differs from the stock physical table: entry 8 contributes to
-the ring instead of the separate indicator, which the framework does not
-drive. The global hardware map is unchanged. The corrected effect still
+the ring instead of the separate indicator, which the framework's volume
+overlay does not reproduce. The global hardware map is unchanged. The corrected effect still
 needs a device check; this is not literal stock channel parity.
 
 The assistant effects optionally read `ready.json`, `listening.json`,
@@ -196,7 +201,8 @@ filesystem, never packaging them. Capsule-14 44.90 contains respectively 141,
 100, 75, 101 and 101 frames; `speaking.json` uses per-frame `duration`, while
 `ready`, `listening` and `thinking_loop` use absolute `seconds`. The recovered
 channel table above applies (including the final red/green reversal), omitting
-entry 8 because the separate indicator has no framework output. The runtime
+entry 8 because the assistant ring effect keeps the indicator free for mute,
+boot and direct app output. The runtime
 accepts bounded 13-color tables; a fully dark listening frame is replaced with
 a dim teal safety frame, while other states retain their dark frames. The writer
 samples each effect and loops it; for timestamped files its final hold is
@@ -212,16 +218,31 @@ top indicator. Missing or malformed stock assets do not provide a Fat volume
 ring. Output arbitration uses a framework system capture, not concurrent writes
 alongside the vendor process.
 
+### Framework indicator path (host-verified; optical output not measured)
+
+The framework exposes the three AW2013 channels as the capture-only resource
+`light.indicator.top` (`RESOURCE_INDICATOR`); the backend claims the trigger and writes raw
+RGB through the public LED class. Microphone mute opens a red system presentation,
+the boot introduction mirrors the ring's blue-teal fade, the built-in Ring app can append
+one logical pixel of its rendered effect, and app presentations use the normal routing
+contract. Host tests cover the resource, frame conversion, routing, mute release, boot
+envelope and Ring extension; the production writer was also exercised on Capsule-14 with
+sysfs read-back. No deployed daemon or optical measurement of this path is recorded here.
+
 
 ## Backend considerations
 
 1. **No Mini ring path.** Use the observed Fat-specific mapping above, not the Mini
    WS2812B interface or channel map.
 2. **No segment display.** The `display.segment.front` surface from Mini is not applicable.
-3. **Separate indicator.** The AW2013 exposes three LED class channels; its private ioctl ABI
-   and the vendor's use of a possible thirteenth animation entry remain unverified.
+3. **Separate indicator.** The AW2013 exposes three LED class channels. Public LED-class
+   brightness writes with trigger `none` drive red, green and blue on channels 37, 38 and 39;
+   the private ioctl ABI is not needed for static output. The vendor's use of a possible
+   thirteenth animation entry remains unverified.
 4. **Public LED class on both controllers.** Both arrays are exposed as public LED class
-   devices. Output ownership must be resolved before writing.
+   devices. During the indicator sweep no process held `/dev/led_multi_ctrl` while the
+   framework ran. The vendor fallback path restores `voice-agent`, which must own the
+   indicator again before any framework write.
 
 ## Unverified electrical / optical behavior
 
@@ -231,27 +252,33 @@ alongside the vendor process.
   photometric or electrical measurement was taken.
 - Whether `/dev/led_multi_ctrl` on AW2013 accepts the same ioctl constants as Mini's
   `LEDS_MULTI_CTRL_IOCTL_GET_COUNT` / `LEDS_MULTI_CTRL_IOCTL_MULTI_SET`, and its reported
-  count (expected 3).
-- The AW2013 private ioctl ABI and vendor animation mapping.
-- LED class trigger state after vendor boot animation; `S59disable_led_animation.sh` behavior
-  on this unit was not exercised.
+  count (expected 3). The public LED-class path worked, so the private ABI is not required
+  for static output.
+- The AW2013 private ioctl ABI, hardware blink/breathe patterns and the vendor animation
+  mapping.
+- LED class trigger state after vendor boot animation; the sweep observed and restored
+  `none`, but `S59disable_led_animation.sh` behavior was not exercised.
+- White balance at equal channel brightness: the operator saw neutral white with a slight
+  blue cast; no photometric measurement exists.
 - Any optical output was not measured (no photometer, no camera capture in this evidence).
 
 ## Open gates
 
 1. **Ring output.** Verify the observed channel mapping through the deployed framework driver;
    do not reuse Mini's `multiCtrlChannelMap` or WS2812B ring map.
-2. **Top indicator ABI.** Confirm whether the AW2013 misc device uses the same ioctl numbers
-   and record layout as Mini, or a different ABI. Static inspection of
-   `/usr/bin/voice-agent` or driver source is preferred; opening the device is not required
-   for this gate and was not done.
-3. **Vendor asset mapping.** Interpret both 12- and 13-entry stock frames and determine whether
-   the thirteenth entry targets the top indicator or another surface, using controlled LED class
-   writes (read-back/visual) or vendor binary inspection.
-4. **Output ownership.** Resolve whether the stock daemon or framework owns each LED surface before
-   authorizing LED writes; do not suggest sharing or joint stock/framework writes.
-5. **Optional AW2013 ioctl.** Confirm AW2013 misc-device ABI only if the public LED class path
-   cannot deliver confirmed requirements.
+2. **Top indicator ABI (not blocking).** Public LED-class brightness writes worked with
+   trigger `none`; the private AW2013 misc ABI remains unverified and is not needed unless a
+   feature requires hardware blink/breathe patterns or the vendor frame format.
+3. **Vendor asset mapping.** Channel order is now known (R/G/B). Interpret both 12- and
+   13-entry stock frames and determine whether the thirteenth entry targets the top
+   indicator or another surface, using controlled LED class writes (read-back/visual) or
+   vendor binary inspection.
+4. **Output ownership.** The framework-owned sweep found no process holding
+   `/dev/led_multi_ctrl` and no write failures. The implemented backend scopes writes to the
+   framework-owned period and the vendor fallback still restores the stock owner; do not
+   share writes.
+5. **Optional AW2013 ioctl (not needed).** The public LED class delivered the observed static
+   colors. Revisit only if a requirement cannot be met through sysfs.
 
 ## Reuse and public interface recommendations
 

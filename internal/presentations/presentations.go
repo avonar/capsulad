@@ -21,6 +21,7 @@ type Kind int
 const (
 	Segment Kind = iota + 1
 	Ring
+	Indicator
 )
 
 func (k Kind) String() string {
@@ -29,6 +30,8 @@ func (k Kind) String() string {
 		return "segment"
 	case Ring:
 		return "ring"
+	case Indicator:
+		return "indicator"
 	default:
 		return "unknown"
 	}
@@ -42,6 +45,7 @@ const (
 	ContentRingFrame
 	ContentRingEffect
 	ContentSegmentFace
+	ContentIndicatorFrame
 	ContentBlank
 )
 
@@ -53,6 +57,7 @@ type Content struct {
 	ColonTop    bool
 	ColonBottom bool
 	Pixels      []backend.RGB
+	Color       backend.RGB
 	PresetID    string
 	Params      presets.Params
 }
@@ -78,6 +83,10 @@ func RingFrame(pixels []backend.RGB) Content {
 
 func RingEffect(id string, params presets.Params) Content {
 	return Content{Type: ContentRingEffect, PresetID: id, Params: params}
+}
+
+func IndicatorFrame(color backend.RGB) Content {
+	return Content{Type: ContentIndicatorFrame, Color: color}
 }
 
 func SegmentFace(id string, params presets.Params) Content {
@@ -260,6 +269,24 @@ func (p *Presentation) RenderRing(caps backend.RingCaps, nowNS uint64) ([]backen
 	}
 }
 
+// RenderIndicator resolves the single indicator colour. Blank is explicit
+// zero; ring effects and faces are not valid on an indicator presentation.
+func (p *Presentation) RenderIndicator() (backend.RGB, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hasContent || p.closed {
+		return backend.RGB{}, false
+	}
+	switch p.content.Type {
+	case ContentIndicatorFrame:
+		return p.content.Color, true
+	case ContentBlank:
+		return backend.RGB{}, true
+	default:
+		return backend.RGB{}, false
+	}
+}
+
 // ContentKind describes the current content for diagnostics.
 func (p *Presentation) ContentKind() ContentType {
 	p.mu.Lock()
@@ -410,6 +437,8 @@ func validFor(kind Kind, c Content) bool {
 		return c.Type == ContentSegmentFrame || c.Type == ContentSegmentFace || c.Type == ContentBlank
 	case Ring:
 		return c.Type == ContentRingFrame || c.Type == ContentRingEffect || c.Type == ContentBlank
+	case Indicator:
+		return c.Type == ContentIndicatorFrame || c.Type == ContentBlank
 	default:
 		return false
 	}
