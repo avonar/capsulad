@@ -61,11 +61,14 @@ func TestManagedUpdateWorker(t *testing.T) {
 					return tc.finalPlatform, tc.finalVersion, nil
 				},
 				space: func(string, int64) error { return nil },
-				deploy: func(path, platform string) error {
+				deploy: func(path, platform, fromVersion, toVersion string) error {
 					calls++
 					b, err := os.ReadFile(path)
 					if err != nil || string(b) != "bundle" || platform != "rockchip-stock" {
 						t.Fatalf("deploy got %q %q: %v", b, platform, err)
+					}
+					if fromVersion != "1.0.0" || toVersion != tc.requested {
+						t.Fatalf("deploy migration versions = %q -> %q", fromVersion, toVersion)
 					}
 					if tc.deployErr {
 						return errors.New("health failed and rollback attempted")

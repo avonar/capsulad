@@ -58,8 +58,10 @@ var (
 	feederArgvMarker       = "capsulad-watchdog-feeder"
 	legacyFeederArgvMarker = "__capsulad_watchdog_feeder"
 
-	daemonBinaryName = "capsulad"
-	cliBinaryName    = "capsulad-cli"
+	daemonBinaryName    = "capsulad"
+	cliBinaryName       = "capsulad-cli"
+	migrationDirName    = "migration"
+	migrationScriptName = "migrate.sh"
 
 	// extractionRatio estimates the unpacked size of a bundle archive as a
 	// multiple of its compressed size. Deploy bundles are Go binaries, which
@@ -85,6 +87,10 @@ var bundleLimits = artifact.Limits{
 	MaxTotalBytes: int64(deployProfile.BundleMaxTotalBytes),
 	MaxEntries:    deployProfile.BundleMaxEntries,
 }
+
+// migrationTimeout bounds a bundle's custom migration script so a hung script
+// cannot leave the daemon stopped indefinitely.
+var migrationTimeout = 5 * time.Minute
 
 // deployProfiles maps a -platform selection to its deployment contract. The
 // bundle format is identical on every target; only the boot service, the hook
@@ -238,6 +244,9 @@ type deployment struct {
 	daemonStaged  string
 	cliStaged     string
 	libSrc        string
+	migrationSrc  string
+	migrationFrom string
+	migrationTo   string
 	bootSrc       string
 	dispatcherSrc string
 	dispatcher    *activation
@@ -301,6 +310,8 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	migrate := fs.Bool("migrate-capsdemo", false, "migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh")
 	discardArchive := fs.Bool("discard-staged-archive", false, "remove a disposable input archive after extraction to free staging memory")
 	rearmStartupCue := fs.Bool("rearm-startup-cue", false, "clear the one-shot startup cue marker after activation; restore it if deployment rolls back")
+	migrationFrom := fs.String("migration-from-version", "", "version the migration script is upgrading from (exported as CAPSULAD_FROM_VERSION)")
+	migrationTo := fs.String("migration-to-version", "", "version the migration script is upgrading to (exported as CAPSULAD_TO_VERSION)")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -314,6 +325,8 @@ PATH is a bundle directory or a .tar.gz containing:
                         by BUNDLE_CLI=0; installed as <data-dir>/capsulad-cli, 0755)
   lib/                  shared native runtime and headers (replaces managed files)
   apps/*.tar.gz         application packages (installed or atomically updated)
+  migration/migrate.sh  optional POSIX-shell data migration; runs once with the
+                        daemon stopped, after files are installed and before restart
   boot/%s       boot hook (installed as -init-script when present)
 
 Only those top-level entries are meaningful; anything else is reported and
@@ -391,6 +404,8 @@ Flags:
 		timeout:         *timeout,
 		discardArchive:  *discardArchive,
 		rearmStartupCue: *rearmStartupCue,
+		migrationFrom:   *migrationFrom,
+		migrationTo:     *migrationTo,
 	}
 	d.legacy = legacy
 	// Staging lives outside the data directory. An archive has to be unpacked
@@ -558,6 +573,11 @@ func (d *deployment) prepare() error {
 			return err
 		}
 	}
+	if d.migrationSrc != "" {
+		if err := validateShellScriptAt(d.migrationSrc, "migration script"); err != nil {
+			return err
+		}
+	}
 	if d.platform != "amlogic-alpine" && (d.bootSrc != "" || d.dispatcherSrc != "") && (d.bootSrc == "" || d.dispatcherSrc == "") {
 		return fmt.Errorf("stock deployment requires both boot/S99capsulad.sh and boot/S99sysmon.sh; legacy bundles are not supported")
 	}
@@ -574,6 +594,9 @@ func (d *deployment) prepare() error {
 		// The daemon opens the registry once at startup; new binaries, a new
 		// native runtime or new packages are only active after a restart.
 		d.needRestart = d.daemonSrc != "" || d.libSrc != "" || len(d.packages) > 0
+	}
+	if d.migrationSrc != "" && !d.needRestart {
+		return fmt.Errorf("bundle migration script %s requires a daemon restart so it runs with the daemon stopped", d.migrationSrc)
 	}
 	if d.needRestart {
 		if err := requireBootService(d.initScript); err != nil && !(d.platform != "amlogic-alpine" && d.bootSrc != "" && errors.Is(err, fs.ErrNotExist)) {
@@ -804,7 +827,8 @@ func (d *deployment) scanBundle() error {
 		return fmt.Errorf("deployment bundle %s: %w", d.bundleRoot, err)
 	}
 	known := map[string]bool{
-		daemonBinaryName: true, cliBinaryName: true, "lib": true, "apps": true, "boot": true,
+		daemonBinaryName: true, cliBinaryName: true, "lib": true, "apps": true,
+		migrationDirName: true, "boot": true,
 	}
 	for _, e := range entries {
 		name := e.Name()
@@ -871,6 +895,41 @@ func (d *deployment) scanBundle() error {
 				return nil
 			}); err != nil {
 				return err
+			}
+		case migrationDirName:
+			if !info.IsDir() {
+				return fmt.Errorf("bundle entry %q must be a directory", p)
+			}
+			script := filepath.Join(p, migrationScriptName)
+			scriptInfo, err := os.Lstat(script)
+			if errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("bundle migration directory %q has no %s", p, migrationScriptName)
+			}
+			if err != nil {
+				return err
+			}
+			if scriptInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("bundle migration script %q: symlinks are not supported; copy the script into the bundle instead", script)
+			}
+			if !scriptInfo.Mode().IsRegular() {
+				return fmt.Errorf("bundle migration script %q must be a regular file", script)
+			}
+			d.migrationSrc = script
+			migrationEntries, err := os.ReadDir(p)
+			if err != nil {
+				return err
+			}
+			for _, entry := range migrationEntries {
+				if isAppleDouble(entry.Name()) {
+					continue
+				}
+				entryPath := filepath.Join(p, entry.Name())
+				if entry.Type()&os.ModeSymlink != 0 {
+					return fmt.Errorf("bundle migration entry %q: symlinks are not supported; copy the target into the bundle instead", entryPath)
+				}
+				if entry.Name() != migrationScriptName {
+					fmt.Fprintf(os.Stderr, "deploy: ignoring unknown migration entry %q\n", entryPath)
+				}
 			}
 		case "apps":
 			if !info.IsDir() {
@@ -1032,6 +1091,13 @@ func (d *deployment) printPlan(w io.Writer) {
 	}
 	if d.libSrc != "" {
 		fmt.Fprintf(w, "lib: %d files -> %s\n", d.libFiles, filepath.Join(d.dataDir, "lib"))
+	}
+	if d.migrationSrc != "" {
+		versions := ""
+		if d.migrationFrom != "" || d.migrationTo != "" {
+			versions = fmt.Sprintf(" [%s -> %s]", d.migrationFrom, d.migrationTo)
+		}
+		fmt.Fprintf(w, "migration: %s%s (runs with the daemon stopped, after files are installed and before restart)\n", d.migrationSrc, versions)
 	}
 	if d.rearmStartupCue {
 		fmt.Fprintln(w, "startup cue: rearm once after activation (restored on rollback)")
@@ -1291,6 +1357,12 @@ func (d *deployment) apply() error {
 	if d.daemonStaged != "" {
 		fmt.Printf("installed daemon %s\n", d.daemonPath())
 	}
+	// The migration runs against the installed stack while the daemon is
+	// stopped: packages, lib/ and the new binaries are in place, so the script
+	// may use them, and the daemon has not yet read any migrated state.
+	if err := d.runMigration(); err != nil {
+		return fail(err)
+	}
 	// Activation succeeded, including its free-space checks, so the new daemon
 	// is now the one that will boot. Clear the one-shot cue only here; a
 	// rollback below restores the previous marker.
@@ -1373,6 +1445,65 @@ func (d *deployment) apply() error {
 	// needed for recovery.
 	d.accept(activated)
 	return nil
+}
+
+// runMigration executes the bundle's optional custom migration script once,
+// with the daemon stopped and after packages, runtime files and binaries are
+// installed. It runs through /bin/sh so an archive extracted without an
+// execute bit still works. The script sees the deployment's own data
+// directory, platform and versions, never a CAPSULAD_* value inherited from
+// the operator.
+func (d *deployment) runMigration() error {
+	if d.migrationSrc == "" {
+		return nil
+	}
+	if err := os.MkdirAll(d.dataDir, 0o750); err != nil {
+		return fmt.Errorf("create data directory for migration: %w", err)
+	}
+	// A directory bundle may have been named relatively; cmd.Dir changes the
+	// child's working directory, so resolve the script against the current one.
+	script, err := filepath.Abs(d.migrationSrc)
+	if err != nil {
+		return fmt.Errorf("resolve migration script %s: %w", d.migrationSrc, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", script)
+	cmd.Dir = d.dataDir
+	cmd.Env = migrationEnv(d.dataDir, d.platform, d.migrationFrom, d.migrationTo)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("migration script %s timed out after %s", d.migrationSrc, migrationTimeout)
+		}
+		return fmt.Errorf("migration script %s failed: %w", d.migrationSrc, err)
+	}
+	fmt.Printf("migration script %s completed\n", d.migrationSrc)
+	return nil
+}
+
+// migrationEnv inherits the operator's environment but replaces the identity
+// values this deployment defines, so a stale shell setting cannot redirect the
+// script to another installation.
+func migrationEnv(dataDir, platform, fromVersion, toVersion string) []string {
+	env := os.Environ()
+	kept := env[:0]
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CAPSULAD_DATA_DIR=") || strings.HasPrefix(kv, "CAPSULAD_PLATFORM=") ||
+			strings.HasPrefix(kv, "CAPSULAD_FROM_VERSION=") || strings.HasPrefix(kv, "CAPSULAD_TO_VERSION=") {
+			continue
+		}
+		kept = append(kept, kv)
+	}
+	kept = append(kept, "CAPSULAD_DATA_DIR="+dataDir, "CAPSULAD_PLATFORM="+platform)
+	if fromVersion != "" {
+		kept = append(kept, "CAPSULAD_FROM_VERSION="+fromVersion)
+	}
+	if toVersion != "" {
+		kept = append(kept, "CAPSULAD_TO_VERSION="+toVersion)
+	}
+	return kept
 }
 
 // rearmStartupCue clears <data-dir>/startup-sound.played only after activation
@@ -2549,9 +2680,13 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 }
 
 func validateShellScript(path string) error {
+	return validateShellScriptAt(path, "boot hook")
+}
+
+func validateShellScriptAt(path, kind string) error {
 	out, err := exec.Command("sh", "-n", path).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("boot hook %s is not a valid POSIX shell script: %v (%s)", path, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s %s is not a valid POSIX shell script: %v (%s)", kind, path, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

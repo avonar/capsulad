@@ -108,7 +108,7 @@ func runUpdateWorker(args []string, dataDir, socket string) error {
 			}
 			return nil
 		},
-		deploy: func(archive, platform string) error {
+		deploy: func(archive, platform, fromVersion, toVersion string) error {
 			preflight := func(path string) error { return checkStagedRelease(path, args[0]) }
 			gate := func() error {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -127,7 +127,14 @@ func runUpdateWorker(args []string, dataDir, socket string) error {
 			}
 			// Deployment owns a separate sibling staging directory. It preserves that
 			// directory only when recovery needs it; the helper and archive can go.
-			if err := runDeployWithCheck([]string{archive, "-platform", platform, "-restart", "always", "-staging", "/tmp"}, dir, socket, preflight, gate); err != nil {
+			deployArgs := []string{archive, "-platform", platform, "-restart", "always", "-staging", "/tmp"}
+			if fromVersion != "" {
+				deployArgs = append(deployArgs, "-migration-from-version", fromVersion)
+			}
+			if toVersion != "" {
+				deployArgs = append(deployArgs, "-migration-to-version", toVersion)
+			}
+			if err := runDeployWithCheck(deployArgs, dir, socket, preflight, gate); err != nil {
 				return fmt.Errorf("deployment failed (rollback may have been attempted): %w", err)
 			}
 			return nil
@@ -142,7 +149,7 @@ type updateWorkerDeps struct {
 	client   *firstparty.Client
 	identity func(context.Context) (string, string, error)
 	space    func(string, int64) error
-	deploy   func(string, string) error
+	deploy   func(archive, platform, fromVersion, toVersion string) error
 }
 
 func executeUpdate(ctx context.Context, dir, staging, version string, deps updateWorkerDeps) (result error) {
@@ -181,7 +188,7 @@ func executeUpdate(ctx context.Context, dir, staging, version string, deps updat
 	if err := updater.Store(dir, s); err != nil {
 		return err
 	}
-	if err := deps.deploy(archive, platform); err != nil {
+	if err := deps.deploy(archive, platform, current, version); err != nil {
 		return err
 	}
 	verifyCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

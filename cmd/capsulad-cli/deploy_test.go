@@ -303,6 +303,7 @@ func TestDeployDryRunChangesNothing(t *testing.T) {
 	writeTestFile(t, bundle, "lib/capsulad-native.json", `{"abi_major":1,"abi_minor":0,"library":"libcapsulad.so.1"}`, 0o644)
 	writeTestFile(t, bundle, "boot/S99capsulad.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\ntouch \"$CAPSULAD_DATA_DIR/migrated\"\n", 0o755)
 	dataDir := t.TempDir()
 	initScript := filepath.Join(t.TempDir(), "S99btctl.sh")
 	writeTestFile(t, filepath.Dir(initScript), filepath.Base(initScript), "#!/bin/sh\nexit 0\n", 0o755)
@@ -609,6 +610,17 @@ func TestDeployRejectsSymlinkedBundleEntries(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(payload, filepath.Join(bundle, "boot", bootHookName)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "migration script",
+			set: func(t *testing.T, bundle string) {
+				if err := os.MkdirAll(filepath.Join(bundle, migrationDirName), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(payload, filepath.Join(bundle, migrationDirName, migrationScriptName)); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1577,6 +1589,181 @@ func TestDeployStopsInstallsAndRestarts(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".prev") || strings.HasSuffix(e.Name(), ".prev.gz") || e.Name() == ".deploy-staging" {
 			t.Fatalf("deploy left %q in the data directory", e.Name())
 		}
+	}
+}
+
+// A bundle migration script runs once after files are installed and with the
+// daemon still stopped; the daemon restarts only after it succeeds.
+func TestDeployRunsMigrationAfterInstallation(t *testing.T) {
+	sameFilesystemHook(t, false)
+	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, dataDir, daemonBinaryName, "#!/bin/sh\n# old daemon\n", 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+
+	calls := filepath.Join(dataDir, "calls")
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName,
+		"#!/bin/sh\necho \"$1\" >> \"$CAPSULAD_DATA_DIR/calls\"\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", `#!/bin/sh
+content=$(cat "$CAPSULAD_DATA_DIR/capsulad") || exit 9
+case "$content" in
+*"old daemon"*) exit 9 ;;
+*"capsulad test"*) ;;
+*) exit 9 ;;
+esac
+printf 'migration %s %s %s->%s\n' "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CAPSULAD_FROM_VERSION" "$CAPSULAD_TO_VERSION" >> "$CAPSULAD_DATA_DIR/calls"
+`, 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
+	t.Setenv("CAPSULAD_FROM_VERSION", "stale")
+	t.Setenv("CAPSULAD_TO_VERSION", "stale")
+
+	out, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript,
+			"-migration-from-version", "1.0.0", "-migration-to-version", "1.2.0"}, dataDir, "")
+	})
+	if err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "migration script") || !strings.Contains(out, "completed") {
+		t.Fatalf("deploy output does not report the migration:\n%s", out)
+	}
+	logged, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "stop\nmigration " + dataDir + " rockchip-stock 1.0.0->1.2.0\nrestart\n"
+	if string(logged) != want {
+		t.Fatalf("calls = %q, want %q", logged, want)
+	}
+	if body, err := os.ReadFile(filepath.Join(dataDir, daemonBinaryName)); err != nil || string(body) != deployFakeScript {
+		t.Fatalf("installed daemon = %q, %v", body, err)
+	}
+}
+
+// A directory bundle may be named relative to the operator's working
+// directory; the migration must still run after the child changes into the
+// data directory.
+func TestDeployRunsMigrationFromRelativeBundlePath(t *testing.T) {
+	sameFilesystemHook(t, false)
+	root := t.TempDir()
+	bundle := filepath.Join(root, "bundle")
+	dataDir, initDir := t.TempDir(), t.TempDir()
+	writeTestFile(t, dataDir, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\ntouch migrated\n", 0o755)
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
+
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+	if _, err := captureStdout(t, func() error {
+		return runDeploy([]string{"bundle", "-init-script", initScript}, dataDir, "")
+	}); err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "migrated")); err != nil {
+		t.Fatalf("migration did not run in the data directory: %v", err)
+	}
+}
+
+// A failing migration restores the replaced files and restarts the previous
+// stack.
+func TestDeployMigrationFailureRestartsPreviousStack(t *testing.T) {
+	sameFilesystemHook(t, false)
+	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	old := "#!/bin/sh\n# old daemon\n"
+	writeTestFile(t, dataDir, daemonBinaryName, old, 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+
+	calls := filepath.Join(initDir, "calls")
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName,
+		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\necho migration-failed >&2\nexit 7\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
+
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "migration script") || !strings.Contains(err.Error(), "failed") {
+		t.Fatalf("deploy error = %v, want the migration failure", err)
+	}
+	logged, err := os.ReadFile(calls)
+	if err != nil || string(logged) != "stop\nrestart\n" {
+		t.Fatalf("boot service calls = %q, %v", logged, err)
+	}
+	if body, err := os.ReadFile(filepath.Join(dataDir, daemonBinaryName)); err != nil || string(body) != old {
+		t.Fatalf("previous daemon not left in place: %q, %v", body, err)
+	}
+}
+
+func TestDeployRejectsMigrationWithoutRestart(t *testing.T) {
+	sameFilesystemHook(t, false)
+	bundle := t.TempDir()
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	err := runDeploy([]string{bundle, "-restart", "never"}, t.TempDir(), "")
+	if err == nil || !strings.Contains(err.Error(), "requires a daemon restart") {
+		t.Fatalf("deploy error = %v, want a restart requirement", err)
+	}
+}
+
+func TestDeployRejectsInvalidMigrationScript(t *testing.T) {
+	sameFilesystemHook(t, false)
+	bundle := t.TempDir()
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nif [ -f x ]; then\n", 0o755)
+	err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
+	if err == nil || !strings.Contains(err.Error(), "migration script") || !strings.Contains(err.Error(), "not a valid POSIX shell script") {
+		t.Fatalf("deploy error = %v, want a shell validation failure", err)
+	}
+}
+
+func TestDeployRejectsMigrationDirectoryWithoutScript(t *testing.T) {
+	sameFilesystemHook(t, false)
+	bundle := t.TempDir()
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	if err := os.MkdirAll(filepath.Join(bundle, migrationDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
+	if err == nil || !strings.Contains(err.Error(), "has no "+migrationScriptName) {
+		t.Fatalf("deploy error = %v, want a missing migration script", err)
+	}
+}
+
+func TestDeployBoundsMigrationRuntime(t *testing.T) {
+	sameFilesystemHook(t, false)
+	old := migrationTimeout
+	migrationTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { migrationTimeout = old })
+
+	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, dataDir, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	calls := filepath.Join(initDir, "calls")
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName,
+		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nexec sleep 5\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
+
+	_, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deploy error = %v, want the migration timeout", err)
+	}
+	logged, err := os.ReadFile(calls)
+	if err != nil || string(logged) != "stop\nrestart\n" {
+		t.Fatalf("boot service calls = %q, %v", logged, err)
 	}
 }
 

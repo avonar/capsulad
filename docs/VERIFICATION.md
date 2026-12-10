@@ -42,7 +42,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | MCP frontend | Host only | No third-party client, no device run, no maximum-size staged upload | [MCP.md](MCP.md#proof-level-and-limits) |
 | Script hosts | Device: QuickJS run; MicroPython reached `APP_READY` | What a MicroPython app does after readiness on the unit | [app_development/manifest.md](app_development/manifest.md) |
 | Personal wakewords | Device: native training and replay | Per-word acoustic acceptance, daily false-alarm rate, multi-word cadence on the RK3308 | [WAKEWORD.md](WAKEWORD.md#numerical-and-device-evidence) |
-| Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY` | Radio playback, real MQTT broker, install-while-stopped | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
+| Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY`; host: bundle migration ordering, environment and failure rollback | Radio playback, real MQTT broker, install-while-stopped, on-device migration script | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
 | Online provenance verifier | Host: verifier and deployment-tooling tests, byte-identical prebuilt archives, signed packaged-handler smoke, Go-to-Node signature and nonce exchange, live GitHub/Sigstore evidence fixtures | No Vercel deployment or physical-device signing check observed; response signatures are not remote-execution proof | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
 | Install-time provenance and consent | Host: digest-bound confirmation and receipt regressions, CLI terminal acceptance/decline, signed-in Chromium simulator upload and daemon restart with the fixture verifier stopped | No physical-device install or production-verifier result | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation) |
 | AirPlay 2 receiver | Host only | No real sender, no acoustic output, no device run | [apps/airplay/README.md](../apps/airplay/README.md) |
@@ -409,7 +409,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   selection, TCP Connect and Back navigation, byte-exact legacy password migration, and continuing
   setup when an older CLI or a settings error prevents saving the startup-jingle preference.
   CLI deploy fixtures verify that a free-space rejection leaves the one-shot marker intact and
-  rollback restores it. The revised installer paths have not been retested on a speaker.
+  rollback restores it. They also cover a bundled `migration/migrate.sh`: it runs after the
+  verified daemon stop and after file installation, receives the deployment's
+  `CAPSULAD_DATA_DIR`/`CAPSULAD_PLATFORM` and the supplied from/to versions, and a failing
+  script restores the replaced daemon and restarts the previous stack; `-restart never` is
+  refused. No migration script has been run on a speaker. The revised installer paths have
+  not been retested on a speaker.
 - `make installer-artifacts PLATFORM=rockchip-stock` on macOS finished the GNU core
   build and Docker accepted the AirPlay build platform. The bounded check stopped
   during AirPlay's dependency download; final offline artifact staging was not verified.

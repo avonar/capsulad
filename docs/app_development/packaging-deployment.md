@@ -83,13 +83,15 @@ capsulad-cli app package ./my-app -out build/apps/my-app.tar.gz
 | `make dumbassistant` | Builds the first-party assistant for the selected `GOOS`/`GOARCH`, stages `build/apps/org.capsulad.dumbassistant/` and runs `app package` there, producing `build/apps/org.capsulad.dumbassistant-<version>.tar.gz`. |
 | `make deploy-bundle` | Assembles `build/deploy-bundle/` and `build/deploy-bundle.tar.gz` from already-built artifacts. It builds or reuses the daemon, the CLI and the native runtime, but never packages an app. |
 | `BUNDLE_CLI=0 make deploy-bundle` | Writes the same bundle without `capsulad-cli`: the CLI is not built and not copied. A separately installed `<data-dir>/capsulad-cli` is left untouched. |
+| `MIGRATION_SCRIPT=FILE make deploy-bundle` | Adds the POSIX-shell file as `migration/migrate.sh`. Without the variable the bundle has no migration entry. |
 
 `BUNDLE_CLI` accepts only `0` and `1`; the default is `1` and any other value is rejected.
 `make deploy-bundle` requires every app directory under `build/apps/` to have a matching
 `<id>-*.tar.gz`; otherwise it fails and tells you which build target to run. The default bundle
 contains `capsulad`, `capsulad-cli`, `lib/` (the native runtime plus headers), `apps/*.tar.gz`
 and, on stock, `boot/S99capsulad.sh` and `boot/S99sysmon.sh`; `BUNDLE_CLI=0`
-writes the same layout without `capsulad-cli`. Alpine carries `boot/capsulad` instead.
+writes the same layout without `capsulad-cli`, and `MIGRATION_SCRIPT=FILE` adds
+`migration/migrate.sh`. Alpine carries `boot/capsulad` instead.
 
 ### Cross builds
 
@@ -240,6 +242,7 @@ A deployment bundle moves a whole stack onto an existing device. It is a directo
 | `capsulad-cli` | Optional CLI binary; the default bundle carries it and `BUNDLE_CLI=0` omits it. Installed as `<data-dir>/capsulad-cli`, mode `0755`, when present. |
 | `lib/` | Shared native runtime and headers. Replaces managed runtime files in `<data-dir>/lib`. |
 | `apps/*.tar.gz` | Application packages. Installed or atomically updated. Other names are reported and ignored. |
+| `migration/migrate.sh` | Optional custom POSIX-shell data migration. Runs once with the daemon stopped, after packages, `lib/` and binaries are installed and before the restart. |
 | `boot/S99capsulad.sh`, `boot/S99sysmon.sh` | Stock service and rcS dispatcher; both are required for a stock daemon bundle and installed only on restart. Alpine uses `boot/capsulad` instead. |
 
 Unknown top-level entries are reported and ignored. `._*` files from BSD tar are ignored.
@@ -247,6 +250,21 @@ Symlinks anywhere in the bundle are rejected. The bundle itself is capped at 64 
 128 MiB unpacked and 8192 entries. The bundle is staged outside the data directory (the
 temporary directory unless `-staging` says otherwise), so unpacking an archive never needs free
 space on the 78.5 MiB partition that already holds the daemon.
+
+`migration/migrate.sh` is validated with `sh -n` before the daemon is stopped and executed
+through `/bin/sh` as root once the installed stack is in place, with the daemon still stopped.
+Its working directory is the data directory and it receives `CAPSULAD_DATA_DIR` and
+`CAPSULAD_PLATFORM`; `CAPSULAD_FROM_VERSION` and `CAPSULAD_TO_VERSION` are added when the
+caller supplies them. `update apply` supplies the running version and the requested release
+automatically; a manual `deploy` can pass `-migration-from-version` and
+`-migration-to-version`. Helper files beside it stay accessible through `$0`. It has a 5-minute
+timeout and its output goes to the deployment log (and
+therefore to `<data-dir>/update.log` during an official update). A non-zero exit aborts the
+deployment, restores the replaced files and restarts the previous stack, but data the script
+already changed is not rolled back: write migrations to be idempotent or self-recovering. A
+bundle with a migration script requires a restart, so `-restart never` is refused.
+`tools/release.sh core --migration-script FILE` stages the same entry for an official release
+bundle.
 
 ### CLI-free bundles
 
@@ -278,6 +296,8 @@ capsulad-cli -data-dir /data/capsulad deploy build/deploy-bundle -dry-run
 | `-dry-run` | off | Validate and print the plan; change nothing. |
 | `-staging DIR` | temporary directory | Parent of the staging tree (`capsulad-deploy-*`). Never inside the data directory; on the same filesystem only with room for the largest staged tree beside both reserves. |
 | `-timeout DURATION` | `45s` | Time allowed for the restarted daemon to report healthy. |
+| `-migration-from-version VERSION` | empty | Exported to `migration/migrate.sh` as `CAPSULAD_FROM_VERSION`. |
+| `-migration-to-version VERSION` | empty | Exported to `migration/migrate.sh` as `CAPSULAD_TO_VERSION`. |
 
 `-restart` values:
 
@@ -293,8 +313,9 @@ through the boot service and its pid is verified gone (`-restart never` instead 
 the apps the bundle replaces, if the daemon is reachable); packages are installed or updated and
 `lib/` is synced with nothing running; on stock, the original vendor supervisor is preserved
 and the service and dispatcher are installed (the Bluetooth hook is left unchanged); a bundled
-CLI is installed or replaced; the daemon is replaced last; the daemon is restarted through the
-boot service; and `capsulad -health` must succeed within the timeout. A replaced binary is kept
+CLI is installed or replaced; the daemon is replaced last; a bundled `migration/migrate.sh` runs
+once with the daemon still stopped; the daemon is restarted through the boot service; and
+`capsulad -health` must succeed within the timeout. A replaced binary is kept
 recoverable only until the health gate passes: as a sibling `<file>.prev` when the staged file
 is on the data filesystem, otherwise gzip-compressed in the staging tree after the target was
 removed, because `/data` cannot hold the old and new daemon at once. Boot files are copied in

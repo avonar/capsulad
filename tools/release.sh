@@ -4,6 +4,7 @@
 # platform/boot-hook mapping, flat GitHub asset names and manifest staging.
 #
 #   tools/release.sh core      --libc gnu|musl --platform P --out DIR [--version V] [--profile release|debug]
+#                              [--migration-script FILE]
 #   tools/release.sh apps      --libc gnu|musl --platform P --out DIR [--version V] [--core V] [--profile ...]
 #   tools/release.sh installer --out DIR [--version V]
 #   tools/release.sh checksums --out DIR
@@ -24,6 +25,7 @@ OUT=dist
 VERSION=
 CORE=
 PROFILE=${PROFILE:-release}
+MIGRATION_SCRIPT=${MIGRATION_SCRIPT:-}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -33,6 +35,7 @@ while [ "$#" -gt 0 ]; do
     --version) VERSION=${2:-}; shift 2 ;;
     --core) CORE=${2:-}; shift 2 ;;
     --profile) PROFILE=${2:-}; shift 2 ;;
+    --migration-script) MIGRATION_SCRIPT=${2:-}; shift 2 ;;
     *)
         echo "release: unknown argument $1" >&2
         exit 2
@@ -173,6 +176,15 @@ core)
     if [ "$PLATFORM" != amlogic-alpine ]; then
         cp "$ROOT/deploy/S99sysmon.sh" "$tmp/bundle/boot/S99sysmon.sh"
         chmod 0755 "$tmp/bundle/boot/S99sysmon.sh"
+    fi
+    if [ -n "$MIGRATION_SCRIPT" ]; then
+        [ -f "$MIGRATION_SCRIPT" ] || {
+            echo "release: MIGRATION_SCRIPT=$MIGRATION_SCRIPT is not a regular file" >&2
+            exit 1
+        }
+        mkdir -p "$tmp/bundle/migration"
+        cp "$MIGRATION_SCRIPT" "$tmp/bundle/migration/migrate.sh"
+        chmod 0755 "$tmp/bundle/migration/migrate.sh"
     fi
     (cd "$tmp/bundle" && COPYFILE_DISABLE=1 tar -czf "$tmp/deploy-bundle.tar.gz" .)
 

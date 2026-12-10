@@ -62,6 +62,17 @@ in_tar capsulad || fail "default tarball has no daemon"
 in_tar lib/capsulad-waketrain || fail "default tarball has no on-demand trainer"
 in_tar boot/S99capsulad.sh || fail "default tarball has no service"
 in_tar boot/S99sysmon.sh || fail "default tarball has no dispatcher"
+if in_tar migration/migrate.sh; then
+	fail "default tarball unexpectedly contains a migration script"
+fi
+
+# An optional custom migration script travels as migration/migrate.sh.
+printf '#!/bin/sh\nexit 0\n' > "$work/migrate.sh"
+assemble MIGRATION_SCRIPT="$work/migrate.sh" > "$work/migration.log" 2>&1
+[ -f "$work/bundle/migration/migrate.sh" ] || fail "bundle has no migration script"
+in_tar migration/migrate.sh || fail "tarball has no migration script"
+grep -qF "migration script: $work/migrate.sh" "$work/migration.log" ||
+	fail "bundle did not report the migration script"
 
 # Ambiguous values are rejected up front: the old mixed predicate built the CLI
 # and then omitted it.
