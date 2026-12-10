@@ -32,12 +32,12 @@ var (
 	srpPadLen  = (srpN.BitLen() + 7) / 8
 )
 
-func srpHash(parts ...[]byte) *big.Int {
+func srpHash(parts ...[]byte) []byte {
 	hash := sha512.New()
 	for _, part := range parts {
 		hash.Write(part)
 	}
-	return new(big.Int).SetBytes(hash.Sum(nil))
+	return hash.Sum(nil)
 }
 
 func srpPadded(value *big.Int) []byte {
@@ -65,10 +65,10 @@ func srpClientProof(username, password string, salt, serverPublic []byte) (publi
 	a := new(big.Int).SetBytes(secret)
 	publicAInt := new(big.Int).Exp(srpG, a, srpN)
 	usernameHash := srpHash([]byte(username), []byte(":"), []byte(password))
-	x := srpHash(salt, usernameHash.Bytes())
+	x := new(big.Int).SetBytes(srpHash(salt, usernameHash))
 	verifier := new(big.Int).Exp(srpG, x, srpN)
-	k := srpHash(srpPadded(srpN), srpPadded(srpG))
-	u := srpHash(srpPadded(publicAInt), srpPadded(bPublic))
+	k := new(big.Int).SetBytes(srpHash(srpPadded(srpN), srpPadded(srpG)))
+	u := new(big.Int).SetBytes(srpHash(srpPadded(publicAInt), srpPadded(bPublic)))
 	base := new(big.Int).Sub(bPublic, new(big.Int).Mul(k, verifier))
 	base.Mod(base, srpN)
 	exponent := new(big.Int).Add(a, new(big.Int).Mul(u, x))
@@ -82,9 +82,9 @@ func srpClientProof(username, password string, salt, serverPublic []byte) (publi
 		xor[i] = hN[i] ^ hG[i]
 	}
 	usernameDigest := srpHash([]byte(username))
-	m1 := srpHash(xor[:], usernameDigest.Bytes(), salt, srpMinimal(publicAInt), srpMinimal(bPublic), sessionKey)
-	m2 := srpHash(srpMinimal(publicAInt), m1.Bytes(), sessionKey)
-	return srpMinimal(publicAInt), m1.Bytes(), m2.Bytes(), sessionKey, nil
+	m1 := srpHash(xor[:], usernameDigest, salt, srpMinimal(publicAInt), srpMinimal(bPublic), sessionKey)
+	m2 := srpHash(srpMinimal(publicAInt), m1, sessionKey)
+	return srpMinimal(publicAInt), m1, m2, sessionKey, nil
 }
 
 // pairSetup runs the full controller side of pair-setup with the given setup
