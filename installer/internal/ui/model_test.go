@@ -38,8 +38,12 @@ func TestDeviceSelectsRouteToFirmwareAndAddress(t *testing.T) {
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace}); !m.fatCapsula || m.screen != screenDevice {
 		t.Fatalf("select Fat Capsula: screen=%v fatCapsula=%v", m.screen, m.fatCapsula)
 	}
-	if view := m.View(); !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
-		t.Fatalf("Fat Capsula limitations are missing from the device select: %q", view)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "[x] "+m.cat.deviceOriginal) || !strings.Contains(view, "[ ] "+m.cat.deviceMini) {
+		t.Fatalf("the device select does not reflect the checked product: %q", view)
+	}
+	if !strings.Contains(view, "jailbroken") {
+		t.Fatalf("the jailbroken-firmware note is missing from the device select: %q", view)
 	}
 
 	// The product select never submits, including on Enter.
@@ -96,7 +100,7 @@ func TestDeviceSelectsRouteToFirmwareAndAddress(t *testing.T) {
 	}
 }
 
-func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
+func TestFatCapsulaRouteShowsDetectedPlatformBeforeInstall(t *testing.T) {
 	m := newModel(Options{ConfigDir: t.TempDir()})
 	m.width, m.height = 100, 40
 	m.devFocus = 1
@@ -128,9 +132,9 @@ func TestFatCapsulaRouteShowsLimitationsBeforeInstall(t *testing.T) {
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
 		t.Fatalf("continue -> %v, want installation summary", m.screen)
 	}
-	view := m.View()
-	if !strings.Contains(view, "Fat Capsula") || !strings.Contains(view, "microphone") || !strings.Contains(view, "ring") {
-		t.Fatalf("Fat limitations missing before install: %q", view)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, m.platformLabel(device.PlatformFatCapsulaStock)) {
+		t.Fatalf("installation summary does not show the detected Fat Capsula platform: %q", view)
 	}
 }
 
